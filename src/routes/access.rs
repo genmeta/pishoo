@@ -396,6 +396,17 @@ pub(crate) async fn authorize(
     } else {
         None
     };
+    // This header is rejected on ingress (including on older hosts). Its
+    // presence in the guest proves the host understands delegated-send policy.
+    if request.method() == http::Method::PUT
+        && request.headers().contains_key("pishoo-message-delegation")
+        && request.uri().path().starts_with("/std/comm/message/")
+    {
+        request.headers_mut().insert(
+            "pishoo-act-as",
+            http::HeaderValue::from_static("message-delegation-v1"),
+        );
+    }
     let mut response = next.run(request).await;
     if let Some((path, snapshot)) = stream
         && response.status().is_success()

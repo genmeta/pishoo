@@ -220,6 +220,7 @@ fn current_router(server: &Server) -> Router {
             )),
         )
         .layer(axum::Extension(server.sandbox.clone()))
+        .layer(axum::middleware::from_fn_with_state(server.access.clone(), crate::routes::delegation::cors))
         .layer(axum::Extension(server.profile.clone()))
         .layer(axum::Extension(server.endpoint.clone()))
         .layer(axum::middleware::from_fn(crate::routes::normalize_method))

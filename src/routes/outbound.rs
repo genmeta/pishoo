@@ -46,6 +46,9 @@ pub(crate) async fn forward_dhttp(
         }
 
         let (uri, authority) = outbound_uri(request.uri())?;
+        if request.headers().contains_key("pishoo-message-delegation") {
+            return Err(Error::Denied);
+        }
         let (mut parts, body) = request.into_parts();
         parts.uri = uri;
         parts.extensions.clear();

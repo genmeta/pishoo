@@ -9,6 +9,7 @@ use self::proxy::proxy;
 use crate::{Error, Result, setup::ProxyLocation};
 mod access;
 mod capabilities;
+pub(crate) mod delegation;
 mod outbound;
 mod resource;
 pub(crate) use resource::{canonical as canonical_communication_path, identity_segment};
