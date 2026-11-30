@@ -1,11 +1,12 @@
 [package]
 name = "pishoo-sdk"
-version = "0.1.0-preview.2"
+version = "0.1.0"
 edition = "2024"
 description = "Guest bindings for Pishoo WASM identity interfaces"
 license = "Apache-2.0"
+repository = "https://github.com/genmeta/pishoo"
 readme = "README.md"
-include = ["src/pishoo_sdk.rs", "pishoo.wit", "README.md", "Cargo.lock", "LICENSE"]
+include = ["/src/pishoo_sdk.rs", "/pishoo.wit", "/README.md", "/Cargo.lock", "/LICENSE"]
 
 [workspace]
 

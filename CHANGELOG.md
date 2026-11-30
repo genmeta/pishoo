@@ -1,6 +1,14 @@
 # Changelog
 
-## [0.9.2-preview.3] - Unreleased
+## [0.9.2] - 2026-11-30
+
+This release promotes the features shipped through 0.9.2-preview.3, including signed WAZ v2 packages, versioned App and Lib installs, device administration, and personal file imports up to 1 GiB.
+
+- Linux DEB and RPM builds link the bundled SQLite library so native file operations can open Message databases that use SQLite JSON functions.
+- At identity startup, refresh the cached OCSP response when it has 72 hours or less before its next update.
+- Publish `pishoo-sdk` 0.1.0 to crates.io with the read-only `context::caller_service()` binding. Libs can identify their direct caller within the same hosted identity using the interface shipped in 0.9.2-preview.3.
+
+## [0.9.2-preview.3] - 2026-11-24
 
 - Admit reads between verified local standard libraries using their running package identities. Allow local standard libraries to read Contact group bindings.
 

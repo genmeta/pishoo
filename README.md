@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.9.2--preview.3-1f6feb?style=flat-square" alt="Version 0.9.2-preview.3">
+  <img src="https://img.shields.io/badge/version-0.9.2-1f6feb?style=flat-square" alt="Version 0.9.2">
   <img src="https://img.shields.io/badge/Rust-2024-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4c956c?style=flat-square" alt="Apache-2.0 license"></a>
 </p>
@@ -28,15 +28,15 @@ Pishoo takes its name from Pixiu (貔貅), an auspicious creature in ancient Chi
 Pishoo 0.9 uses per-identity SQLite configuration, name-based access control,
 and WASM components. See the [Pishoo documentation](https://docs.dhttp.net/en/docs/core-components/pishoo) for configuration and usage.
 
-The next preview is **0.9.2-preview.3**, based on 0.9.2-preview.2. See the
-[preview release notes](CHANGELOG.md#092-preview3---unreleased) for App layout, Message recovery and 1 GiB attachment support.
+The stable **0.9.2** release adds Linux packaging and OCSP startup fixes to
+0.9.2-preview.3. See the [release notes](CHANGELOG.md#092---2026-11-30).
 
 ### Local development build
 
 Dependencies are resolved from Cargo.lock, including the crates.io release of daccess 0.2.0; no sibling checkouts are required. Use Rust 1.97.1, Bun 1.4.2 and Node.js 23.11.0 (the tested tool versions) on PATH, plus a native C/C++ build toolchain, then run:
 
 ```sh
-git clone --branch v0.9.1 https://github.com/genmeta/pishoo.git
+git clone --branch v0.9.2 https://github.com/genmeta/pishoo.git
 cd pishoo
 cargo build --locked -p pishoo --bin pishoo
 cargo test --locked --workspace -- --test-threads=1
@@ -169,7 +169,7 @@ The same-identity DHTTP forwarding route streams request bytes through the nativ
 
 Start the development build as the account that owns the identities in `~/.dhttp`. Identities and configuration load at startup; the running process automatically discovers new identities and applies listen and proxy changes. Setting listen to off stops hosting and preserves mounts and business data. Loaded identities require restart or disable/enable to replace certificate/key credentials. Libs load at startup, while online installation/update/removal changes the running Lib collection immediately. SIGHUP requests the existing serial identity/configuration reconciliation. Pishoo checks OCSP proofs for loaded identities every 72 hours. If the system sleeps through a check, Pishoo checks once after it wakes. It validates both the in-memory proof and the actual profile's cache and skips fetching when the longer-lived proof has more than 144 hours remaining, leaving at least one full refresh period after the next check. Within that window, it fetches and validates a response and replaces the existing proof only if its `nextUpdate` is later; equal or shorter lifetimes retain the existing proof. Changed caches are written atomically, and changed credentials refresh TLS registration, DNS publishers, and application outbound credentials. Cache writes and TLS reloads use each loaded identity's actual profile directory, including when a root service hosts identities from other accounts or the global home. A failed refresh logs the identity and reason and retains its previous in-memory credentials; the next attempt is at the next scheduled refresh. Refreshes do not renew expired identity certificates.
 
-Startup skips identities with invalid credentials, including expired certificates, and logs the identity name and reason. Other identities continue loading. A skipped identity is retried by the periodic identity scan. Per-identity configuration, database, Lib and listener failures are logged and retried without stopping healthy identities. Missing or invalid local OCSP caches are prepared during startup; the running process checks OCSP every 72 hours, while certificate/key changes require restart.
+Startup skips identities with invalid credentials, including expired certificates, and logs the identity name and reason. Other identities continue loading. A skipped identity is retried by the periodic identity scan. Per-identity configuration, database, Lib and listener failures are logged and retried without stopping healthy identities. When an identity starts, Pishoo fetches an OCSP response if the cached response is missing, invalid, or has 72 hours or less before its next update. The running process checks OCSP every 72 hours. Certificate and key changes require a restart.
 
 The `pishoo` executable appends runtime diagnostics to `<identity-home>/log/error.log` (Linux root default `/etc/dhttp/log/error.log`; other runs `~/.dhttp/log/error.log`) and also writes them to stderr. This process-wide log includes shared network diagnostics and identity failures. The default level is `warn`; set `RUST_LOG=debug` for more detail in the same file. New log directories and files use permissions 0700 and 0600 on Unix. Failure to open the log stops startup with a stderr diagnostic. Each listening identity appends request records to its own `log/access.log`, including the timestamp, server and verified peer names (or anonymous), HTTP version, method, path, and response status. These records are written when response headers are ready, independently of `RUST_LOG`; request bodies and query strings are not logged. HTTP 5xx responses and access-log write failures also produce diagnostics in the global `error.log`. Failure to open an identity’s access log fails its listener setup. Per-identity `log/cert.log` remains the certificate-operation history written by gmutils.
 
@@ -221,7 +221,7 @@ anonymous authorization rules. Older named clients that omit OCSP must upgrade.
 
 A Lib exports a standard WASI HTTP backend. Package metadata and exact runtime dependencies belong to one manifest. A package may contain a backend, static pages, or both; its OpenAPI describes business APIs and is embedded in the backend component.
 
-Rust components can use the [Pishoo SDK](wit/README.md) for verified identity and signature interfaces. Run `python3 tools/package-sdk.py` to produce a verified SDK `.crate` and a standalone archive containing SDK source, WIT and documentation. The SDK is not yet published to crates.io.
+Pishoo 0.9.2 ships with `pishoo-sdk` 0.1.0 on crates.io. Rust components can use it to read the verified caller identity, identify a directly calling Lib, and work with signatures. Run `python3 tools/package-sdk.py` to build a verified `.crate` and a standalone archive containing the SDK source, WIT and documentation. See the [SDK guide](wit/README.md).
 
 1. Build the WASI HTTP backend and separate browser frontend, with the required package metadata and exact package dependencies.
 2. Use `jade build` to create a signed .waz release locally.
