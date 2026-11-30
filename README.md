@@ -221,7 +221,7 @@ anonymous authorization rules. Older named clients that omit OCSP must upgrade.
 
 A Lib exports a standard WASI HTTP backend. Package metadata and exact runtime dependencies belong to one manifest. A package may contain a backend, static pages, or both; its OpenAPI describes business APIs and is embedded in the backend component.
 
-Rust components can use the [Pishoo SDK](wit/README.md) for verified identity and signature interfaces. Run `python3 tools/package-sdk.py` to produce a verified SDK `.crate` and a standalone archive containing SDK source, WIT and documentation. The SDK is not yet published to crates.io.
+Pishoo 0.9.2 ships with `pishoo-sdk` 0.1.0 on crates.io. Rust components can use it to read the verified caller identity, identify a directly calling Lib, and work with signatures. Run `python3 tools/package-sdk.py` to build a verified `.crate` and a standalone archive containing the SDK source, WIT and documentation. See the [SDK guide](wit/README.md).
 
 1. Build the WASI HTTP backend and separate browser frontend, with the required package metadata and exact package dependencies.
 2. Use `jade build` to create a signed .waz release locally.

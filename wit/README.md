@@ -38,14 +38,17 @@ Both name and hash must match. Anonymous HTTP requests and background runs retur
 `None` for caller. Invalid SKI on a named identity traps rather than returning an
 empty hash. Outgoing calls do not change these invocation facts.
 
-The SDK is currently distributed as source and a Cargo `.crate` archive; it has
-not been published to crates.io. For a Lib beside an extracted SDK crate, use:
+For a Rust Lib targeting Pishoo 0.9.2, add the SDK dependency from crates.io to
+the Lib's `Cargo.toml`.
 
 ```toml
 [dependencies]
-pishoo-sdk = { version = "=0.1.0-preview.2", path = "../sdk" }
+pishoo-sdk = "=0.1.0"
 wasip2 = "=1.0.4"
 ```
+
+When building against an extracted developer bundle, add `path = "../sdk"` to
+the `pishoo-sdk` dependency if the Lib and SDK directories are siblings.
 
 ```rust
 use pishoo_sdk::{request_identity, signatures};
