@@ -61,7 +61,6 @@ async fn identity_management_uses_explicit_path_acl_for_verified_delegates() {
             offers: Default::default(),
             created_at: now,
             updated_at: now,
-            expired_after: i64::MAX,
         })
         .await
         .unwrap();

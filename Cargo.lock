@@ -1123,7 +1123,7 @@ dependencies = [
 name = "daccess"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "023c71dd980df8af8dcd931d033142bdfbf7f30e069e7b1ad64a610fdb10c172"
+checksum = "b63061a6111d7e093fc33f666dcf859f7ac8014411c94e04e48dfba2f99b0323"
 dependencies = [
  "axum",
  "chrono",

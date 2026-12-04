@@ -234,7 +234,6 @@ async fn communication_workspace_two_identities() {
         eprintln!("{short} browser backend ready on 127.0.0.1:{port}");
         servers.push(server);
     }
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     let lifetime = std::env::var("PISHOO_WORKSPACE_FIXTURE_SECONDS").map_or(1200, |value| {
@@ -244,14 +243,9 @@ async fn communication_workspace_two_identities() {
     });
     let finish = tokio::time::sleep(Duration::from_secs(lifetime));
     tokio::pin!(finish);
-    loop {
-        tokio::select! {
-            _ = &mut finish => break,
-            _ = &mut interrupt => break,
-            _ = tick.tick() => for server in &servers {
-                crate::contact::contact_jobs(&server.profile, &server.endpoint, &server.access, &server.contact_db).await.unwrap();
-            }
-        }
+    tokio::select! {
+        _ = &mut finish => {}
+        _ = &mut interrupt => {}
     }
     for mut server in servers {
         server.close().await.unwrap();

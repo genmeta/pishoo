@@ -864,7 +864,7 @@ fn local_configuration_initializes_v3_and_preserves_data_on_repeat() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names, ["access", "contact", "pkg", "setting"]);
+    assert_eq!(names, ["access", "pkg", "setting"]);
     let pkg = Connection::open(profile.join(".volume/sys/pkg/database")).unwrap();
     assert_eq!(
         pkg.query_row("SELECT count(*) FROM package", [], |r| r.get::<_, i64>(0))

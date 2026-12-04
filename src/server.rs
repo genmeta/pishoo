@@ -34,7 +34,6 @@ struct Server {
     endpoint: dhttp::Endpoint,
     config: ServerConfig,
     config_db: Mutex<rusqlite::Connection>,
-    contact_db: Arc<Mutex<rusqlite::Connection>>,
     access: Arc<access_control::AccessService>,
     router: Arc<RwLock<axum::Router>>,
     sandbox: Arc<RwLock<Sandbox>>,
@@ -70,7 +69,6 @@ fn native_router(server: &Server) -> Router {
             Arc::downgrade(&server.router),
         ))
         .merge(crate::contact::contact_router(
-            server.contact_db.clone(),
             server.profile.clone(),
             server.endpoint.clone(),
             server.access.clone(),
@@ -347,20 +345,11 @@ impl Server {
             &profile,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?);
-        let contact_db = Arc::new(Mutex::new(
-            crate::contact::database(&profile)
-                .map_err(|(_, message)| Error::InvalidConfig(message))?,
-        ));
-        if rustix::process::geteuid().is_root() {
-            let directory = std::fs::File::open(profile.path())?;
-            repair_identity_ownership(&directory, &directory.metadata()?)?;
-        }
         let server = Self {
             profile,
             endpoint,
             config,
             config_db,
-            contact_db,
             access,
             router: Arc::new(RwLock::new(Router::new())),
             sandbox: Arc::new(RwLock::new(sandbox)),

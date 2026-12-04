@@ -271,8 +271,9 @@ async fn selected_permission_titles_resolve_to_actual_operations() {
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     db.execute_batch("INSERT INTO package (has_lib,has_app,name, author, version) VALUES (1,0,'message', 'dev.dhttp.net', '1.0.0');
-        INSERT INTO lib_capability VALUES ('message', 'read', 'read message'), ('message', 'history', 'read message');
-        INSERT INTO lib_capability_operation VALUES ('message', 'read', 'GET', '/std/message'), ('message', 'read', 'HEAD', '/std/message'), ('message', 'history', 'GET', '/std/message/history');").unwrap();
+        INSERT INTO lib_capability VALUES
+        ('message','read','read message',json_array(json_object('method','GET','path','/std/message'),json_object('method','HEAD','path','/std/message'))),
+        ('message','history','read message',json_array(json_object('method','GET','path','/std/message/history')));").unwrap();
     assert_eq!(
         catalog(&profile).unwrap(),
         json!({"dev.dhttp.net/message · read message":{"/message/message":["GET","HEAD"],"/message/message/history":["GET"]}})
@@ -335,8 +336,7 @@ async fn selected_permission_titles_resolve_to_actual_operations() {
         400
     );
     db.execute_batch("INSERT INTO package (has_lib,has_app,name, author, version) VALUES (1,0,'archive', 'other.dhttp.net', '1.0.0');
-        INSERT INTO lib_capability VALUES ('archive', 'read', 'read message');
-        INSERT INTO lib_capability_operation VALUES ('archive', 'read', 'GET', '/archive/entries');").unwrap();
+        INSERT INTO lib_capability VALUES ('archive','read','read message',json_array(json_object('method','GET','path','/archive/entries')));").unwrap();
     assert_eq!(
         selected(
             &profile,
@@ -358,8 +358,7 @@ async fn selected_permission_titles_resolve_to_actual_operations() {
     );
     db.execute_batch("INSERT INTO package (has_lib,has_app,name,author,version)
         VALUES (1,1,'std/calendar','dev.genmeta.tech.dhttp.net','1.0.0');
-        INSERT INTO lib_capability VALUES ('std/calendar','open','open calendar');
-        INSERT INTO lib_capability_operation VALUES ('std/calendar','open','GET','/app/std/calendar');").unwrap();
+        INSERT INTO lib_capability VALUES ('std/calendar','open','open calendar',json_array(json_object('method','GET','path','/app/std/calendar')));").unwrap();
     let calendar = selected(
         &profile,
         &endpoint,

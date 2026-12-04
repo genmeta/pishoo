@@ -1,62 +1,28 @@
 use super::*;
 
 #[test]
-fn changed_acl_rejects_the_saved_plan_and_new_plan_keeps_concrete_sources() {
+fn changed_acl_rejects_the_saved_plan_and_new_plan_preserves_effects() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch("ATTACH ':memory:' AS acl;
         CREATE TABLE acl.contacts(name TEXT PRIMARY KEY,subject_id BLOB NOT NULL,status INTEGER);
-        CREATE TABLE acl.access_rules(id INTEGER PRIMARY KEY,method TEXT,api TEXT,effect TEXT,grantee_type INTEGER,grantee TEXT);
+        CREATE TABLE acl.access_rules(grantee TEXT,method TEXT,api TEXT,effect TEXT,
+            grantee_subject BLOB,created_at INTEGER,updated_at INTEGER,PRIMARY KEY(grantee,method,api));
         INSERT INTO acl.contacts VALUES('member.dhttp.net',x'61',2);
-        INSERT INTO acl.access_rules VALUES(1,'POST','/std/comm/group','allow',0,'member.dhttp.net');
-        INSERT INTO acl.access_rules VALUES(2,'POST','/std/comm/group/dev/broadcast','review',0,'member.dhttp.net');").unwrap();
+        INSERT INTO acl.access_rules VALUES('member.dhttp.net','POST','/std/comm/group','allow',x'61',1,1);
+        INSERT INTO acl.access_rules VALUES('member.dhttp.net','POST','/std/comm/group/dev/broadcast','review',x'61',1,1);").unwrap();
     let plan = revision(&db).unwrap();
-    db.execute("UPDATE acl.access_rules SET effect='deny' WHERE id=2", [])
-        .unwrap();
+    db.execute("UPDATE acl.access_rules SET effect='deny' WHERE api='/std/comm/group/dev/broadcast'", []).unwrap();
     let group = format!("{AUTHOR}/std/comm/group");
-    assert_eq!(
-        transition(&db, &group, "0.1.4", "0.1.5", Some(&plan))
-            .unwrap_err()
-            .status(),
-        http::StatusCode::CONFLICT
-    );
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM acl.sqlite_master WHERE name='communication_grant'",
-            [],
-            |r| r.get::<_, usize>(0)
-        )
-        .unwrap(),
-        0
-    );
+    assert_eq!(transition(&db, &group, "0.1.4", "0.1.5", Some(&plan)).unwrap_err().status(),
+        http::StatusCode::CONFLICT);
+    assert_eq!(db.query_row("SELECT count(*) FROM acl.access_rules", [], |r|r.get::<_, i64>(0)).unwrap(), 2);
     let plan = revision(&db).unwrap();
     transition(&db, &group, "0.1.4", "0.1.5", Some(&plan)).unwrap();
-    let contribution = |source: i64| {
-        db.query_row("SELECT pattern,effect,subject FROM acl.communication_grant WHERE operation='/std/comm/message/{own_group}' AND source_id=?",[source],
-        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?))).optional().unwrap()
-    };
-    assert_eq!(
-        contribution(1),
-        Some((
-            "/std/comm/message/{own_group}".into(),
-            "allow".into(),
-            b"a".to_vec()
-        ))
-    );
-    assert_eq!(
-        contribution(2),
-        Some((
-            "/std/comm/message/{owner}~%23dev".into(),
-            "deny".into(),
-            b"a".to_vec()
-        ))
-    );
-    db.execute("DELETE FROM acl.access_rules WHERE id=1", [])
-        .unwrap();
-    assert_eq!(contribution(1), None);
-    assert!(contribution(2).is_some());
-    db.execute("UPDATE acl.access_rules SET effect='review' WHERE id=2", [])
-        .unwrap();
-    assert_eq!(contribution(2).unwrap().1, "review");
+    let rule = |path: &str| db.query_row(
+        "SELECT effect,grantee_subject FROM acl.access_rules WHERE method='POST' AND api=?",
+        [path], |r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?))).unwrap();
+    assert_eq!(rule("/std/comm/message/{own_group}"), ("allow".into(), b"a".to_vec()));
+    assert_eq!(rule("/std/comm/message/{owner}~%23dev"), ("deny".into(), b"a".to_vec()));
 }
 
 #[tokio::test]
@@ -166,11 +132,11 @@ async fn published_acl_edit_rejects_the_frozen_plan_and_preserves_active_data() 
     )
     .unwrap();
     assert!(
-        document[member][page]["deny"]
+        document["items"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v == "GET")
+            .any(|v| v["grantee"] == member && v["api"] == page && v["method"] == "GET" && v["effect"] == "deny")
     );
     let new_revision = revision(&config()).unwrap();
     assert_ne!(planned, new_revision);
@@ -242,14 +208,6 @@ async fn published_acl_edit_rejects_the_frozen_plan_and_preserves_active_data() 
     );
     let accepted = commit.oneshot(submit(&new_revision)).await.unwrap();
     assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
-    let target: String = config()
-        .query_row(
-            "SELECT version FROM acl.communication_contract WHERE package='std/comm/group'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(target, "0.1.5");
     assert!(matches!(
         effective().await.unwrap(),
         access_control::AuthResult::Denied

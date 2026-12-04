@@ -177,7 +177,7 @@ async fn package_upgrades_replace_apis_and_capabilities_without_changing_or_bloc
         });
         install_packages(&profile, &[(id.clone(), build(&doc))], &mut sandbox).unwrap();
         assert_eq!(rules(), before);
-        let operations = db.prepare("SELECT capability_id,method,path FROM lib_capability_operation ORDER BY capability_id").unwrap()
+        let operations = db.prepare("SELECT c.capability_id,json_extract(o.value,'$.method'),json_extract(o.value,'$.path') FROM lib_capability c, json_each(c.operations) o ORDER BY c.capability_id").unwrap()
             .query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?))).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap();
         assert_eq!(
@@ -207,7 +207,7 @@ async fn package_upgrades_replace_apis_and_capabilities_without_changing_or_bloc
         }
         install_packages(&profile, &[(id.clone(), build(&doc))], &mut sandbox).unwrap();
         assert_eq!(rules(), before);
-        for table in ["lib_capability", "lib_capability_operation"] {
+        for table in ["lib_capability"] {
             assert_eq!(
                 db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
                     .get::<_, i64>(0))
@@ -289,8 +289,8 @@ async fn fresh_install_and_cross_author_reinstall_preserve_path_rules_and_data()
             db.query_row(
                 concat!(
                     "SELECT json_group_array(json_array(",
-                    "id,method,api,effect,grantee_type,grantee,updated_at,created_at)) ",
-                    "FROM (SELECT * FROM acl.access_rules ORDER BY id)"
+                    "grantee,method,api,effect,hex(grantee_subject),updated_at,created_at)) ",
+                    "FROM (SELECT * FROM acl.access_rules ORDER BY grantee,method,api)"
                 ),
                 [],
                 |r| r.get::<_, String>(0),

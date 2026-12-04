@@ -1,5 +1,5 @@
 //! One-time conversion of the published Message 0.3.7 and Group 0.1.4 grants.
-//! Each source contributes its own entry; an edit or revocation only changes that source.
+//! Rewrite the authority scopes into the same Access rules that the host evaluates.
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{Error, Result};
@@ -44,21 +44,21 @@ const MAP: &[(&str, &str, &str, &str, &str)] = &[
         "GET",
         "/{topic}/member/{member}/nickname",
         "GET",
-        "/std/comm/group/{own_group}/profile/{member}/nickname",
+        "/std/comm/group/{own_group}/member/{member}",
     ),
     (
         GROUP,
         "GET",
         "/{topic}/member/{member}/introduction",
         "GET",
-        "/std/comm/group/{own_group}/profile/{member}/introduction",
+        "/std/comm/group/{own_group}/member/{member}",
     ),
     (
         GROUP,
         "GET",
         "/{topic}/member",
         "GET",
-        "/std/comm/group/{own_group}/membership/{caller}",
+        "/std/comm/group/{own_group}/member/{caller}",
     ),
     (
         GROUP,
@@ -72,14 +72,14 @@ const MAP: &[(&str, &str, &str, &str, &str)] = &[
         "POST",
         "/{topic}/member",
         "PUT",
-        "/std/comm/group/{own_group}/requests/{caller}",
+        "/std/comm/group/{own_group}/member/{caller}",
     ),
     (
         GROUP,
         "POST",
         "/{topic}/member",
         "PUT",
-        "/std/comm/group/{peer_group}/inbox/invitation",
+        "/std/comm/group/{peer_group}/member/{owner}",
     ),
     (
         GROUP,
@@ -92,8 +92,8 @@ const MAP: &[(&str, &str, &str, &str, &str)] = &[
         GROUP,
         "POST",
         "/{topic}/member",
-        "PUT",
-        "/std/comm/group/{own_group}/leaves/{caller}",
+        "DELETE",
+        "/std/comm/group/{own_group}/member/{caller}",
     ),
     (MESSAGE, "POST", "", "POST", "/std/comm/message/{caller}"),
     (
@@ -144,7 +144,7 @@ const MAP: &[(&str, &str, &str, &str, &str)] = &[
 pub(super) fn revision(db: &Connection) -> Result<String> {
     let mut digest = blake3::Hasher::new();
     for sql in [
-        "SELECT json_array(id,method,api,effect,grantee_type,grantee) FROM acl.access_rules ORDER BY id",
+        "SELECT json_array(grantee,method,api,effect,hex(grantee_subject)) FROM acl.access_rules ORDER BY grantee,method,api",
         "SELECT json_array(name,hex(subject_id),status) FROM acl.contacts ORDER BY name",
     ] {
         let mut q = db.prepare(sql)?;
@@ -221,46 +221,28 @@ pub(super) fn transition(
             status: http::StatusCode::CONFLICT,
         });
     }
-    db.execute_batch(include_str!("../setup/sql/communication_grants.sql"))?;
-    if db
-        .query_row(
-            "SELECT 1 FROM acl.communication_contract WHERE package=?",
-            [package],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some()
-    {
-        return Ok(());
-    }
-    let mut rules=db.prepare("SELECT r.id,r.method,r.api,r.effect,r.grantee,c.subject_id FROM acl.access_rules r LEFT JOIN acl.contacts c ON c.name=r.grantee ORDER BY r.id")?;
-    let mut rows = rules.query([])?;
-    while let Some(row) = rows.next()? {
-        let (source, method, api, effect, grantee, subject) = (
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, Option<Vec<u8>>>(5)?,
-        );
-        for &(service, old_method, old, new_method, target) in MAP {
-            if service != root || (method != "*" && method != old_method) {
+    let mut rules = db.prepare("SELECT method,api,effect,grantee,grantee_subject,created_at,updated_at
+        FROM acl.access_rules ORDER BY CASE effect WHEN 'deny' THEN 0 WHEN 'review' THEN 1 ELSE 2 END,
+            length(api) DESC, (method<>'*') DESC, grantee, api")?;
+    let rows = rules.query_map([], |row| {
+        Ok((
+            row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,
+            row.get::<_,String>(3)?,row.get::<_,Option<Vec<u8>>>(4)?,row.get::<_,i64>(5)?,row.get::<_,i64>(6)?,
+        ))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (method,api,effect,grantee,subject,created,updated) in rows {
+        for &(service,old_method,old,new_method,target) in MAP {
+            if service!=root || (method!="*" && method!=old_method) {
                 continue;
             }
-            let Some(pattern) = pattern(&api, &format!("{service}{old}"), target) else {
-                continue;
-            };
-            let priority = (api.split('/').filter(|s| !s.is_empty()).count() * 2
-                + usize::from(method != "*")) as i64;
-            db.execute("INSERT INTO acl.communication_grant(source_id,operation,method,pattern,grantee,subject,effect,priority) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                 params![source,target,new_method,pattern,grantee,subject,effect,priority])?;
+            let Some(pattern)=pattern(&api,&format!("{service}{old}"),target) else {continue;};
+            db.execute(
+                "INSERT INTO acl.access_rules(grantee,method,api,effect,grantee_subject,created_at,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(grantee,method,api) DO NOTHING",
+                params![grantee,new_method,pattern,effect,subject,created,updated],
+            )?;
         }
     }
-    db.execute(
-        "INSERT INTO acl.communication_contract VALUES(?,?)",
-        params![package, to],
-    )?;
     Ok(())
 }
 

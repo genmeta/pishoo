@@ -38,12 +38,26 @@ pub(super) fn access_version(path: &std::path::Path) -> Result<Option<i64>> {
         if objects == 0 && user_version == 0 {
             return Ok(None);
         }
+        if user_version == 4 {
+            for sql in [
+                "SELECT name,subject_id,alias,class,description,offers,requests,status,created_at,updated_at FROM contacts LIMIT 0",
+                "SELECT grantee,method,api,effect,grantee_subject,updated_at,created_at FROM access_rules LIMIT 0",
+                "SELECT id,visitor,visitor_sid,method,api,stage,reason,expired_after,remember,consumed_at,invalidated_at FROM access_reviews LIMIT 0",
+            ] {
+                conn.prepare(sql)?;
+            }
+            return Ok(Some(4));
+        }
         let module: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_list WHERE type='table' AND name='module')",
             [],
             |row| row.get(0),
         )?;
-        if !module && conn.query_row("SELECT count(*)=2 FROM sqlite_master WHERE name IN ('lib_capability','lib_capability_operation')",[],|r|r.get::<_,bool>(0))? && objects==2 {
+        if !module && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lib_capability')
+             AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'
+                            AND name NOT IN ('lib_capability','lib_capability_operation'))",
+            [],|r|r.get::<_,bool>(0))? {
             return Ok(None);
         }
         if !module {
@@ -259,8 +273,10 @@ pub(crate) async fn load_access(
         }
         Ok(access)
     };
-    if version.is_some() {
-        canonicalize_communication_rules(&path)?;
+    if let Some(version) = version {
+        if version < 4 {
+            canonicalize_communication_rules(&path)?;
+        }
         return load().await;
     }
     // Nothing partially initialized is ever published at the application's database path.
@@ -367,28 +383,34 @@ CREATE TABLE IF NOT EXISTS lib_capability (
     lib_name TEXT NOT NULL,
     capability_id TEXT NOT NULL CHECK (length(capability_id) > 0),
     title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    operations TEXT NOT NULL CHECK (json_valid(operations) AND json_type(operations)='array'),
     PRIMARY KEY (lib_name, capability_id)
-);
-CREATE TABLE IF NOT EXISTS lib_capability_operation (
-    lib_name TEXT NOT NULL,
-    capability_id TEXT NOT NULL,
-    method TEXT NOT NULL CHECK (length(method) > 0 AND method = upper(method)),
-    path TEXT NOT NULL CHECK (substr(path, 1, 1) = '/' AND length(path) > 1),
-    PRIMARY KEY (lib_name, capability_id, method, path),
-    UNIQUE (method, path),
-    FOREIGN KEY (lib_name, capability_id)
-        REFERENCES lib_capability(lib_name, capability_id) ON DELETE CASCADE
 );
 "#,
             )?;
-            tx.execute_batch("INSERT INTO main.lib_capability SELECT * FROM pending.lib_capability; INSERT INTO main.lib_capability_operation SELECT * FROM pending.lib_capability_operation;")?;
+            let merged: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('lib_capability','pending') WHERE name='operations')",
+                [], |row| row.get(0),
+            )?;
+            if merged {
+                tx.execute_batch("INSERT INTO main.lib_capability SELECT * FROM pending.lib_capability;")?;
+            } else {
+                tx.execute_batch("INSERT INTO main.lib_capability
+                    SELECT c.lib_name,c.capability_id,c.title,(
+                      SELECT json_group_array(json_object('method',method,'path',path)) FROM (
+                        SELECT method,path FROM pending.lib_capability_operation
+                        WHERE lib_name=c.lib_name AND capability_id=c.capability_id
+                        ORDER BY method,path
+                      )
+                    ) FROM pending.lib_capability AS c;")?;
+            }
             tx.commit()?;
         }
     }
     let ready = tempfile::NamedTempFile::new_in(staging.path())?;
     inherit_identity_owner(ready.as_file(), profile)?;
     snapshot_access(working.path(), ready.path())?;
-    if access_version(ready.path())? != Some(3) {
+    if access_version(ready.path())? != Some(4) {
         return Err(Error::InvalidConfig(
             "initialized access database failed version validation".into(),
         ));

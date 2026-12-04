@@ -60,9 +60,6 @@ pub async fn run() -> Result<()> {
             std::time::Duration::from_secs(1),
         );
         config_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut contact_ticks = tokio::time::interval(std::time::Duration::from_secs(3));
-        contact_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut contact_runs = FuturesUnordered::new();
         let mut ocsp_ticks = ocsp_ticks();
         let mut ocsp_deadline = SystemTime::now() + OCSP_PERIOD;
         let mut ocsp_updates = FuturesUnordered::new();
@@ -109,20 +106,6 @@ pub async fn run() -> Result<()> {
                             next_due = Some(next_due.map_or(due, |previous| previous.min(due)));
                         }
                     }
-                    _ = contact_ticks.tick(), if contact_runs.is_empty() => {
-                        for server in servers.values() {
-                            let endpoint = server.endpoint.clone();
-                            let access = server.access.clone();
-                            let profile = server.profile.clone();
-                            let contact_db = server.contact_db.clone();
-                            contact_runs.push(async move {
-                                if let Err(error) = crate::contact::contact_jobs(&profile, &endpoint, &access, &contact_db).await {
-                                    tracing::warn!(identity = endpoint.name(), %error, "Contact delivery failed");
-                                }
-                            });
-                        }
-                    }
-                    _ = contact_runs.next(), if !contact_runs.is_empty() => {},
                     _ = async {
                         #[cfg(unix)]
                         { reload.recv().await; }

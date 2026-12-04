@@ -142,10 +142,6 @@ pub(crate) async fn authorize(
     }
     // Contact authorizes directory writes in its own handler.
     let contact_path = request.uri().path();
-    if service.is_some() && contact_path.starts_with("/std/contact/bindings/") {
-        // The binding handler checks the direct standard service for each method.
-        return next.run(request).await;
-    }
     let item = contact_path
         .strip_prefix("/std/contact/")
         .filter(|p| !p.contains('/') && !matches!(*p, "list" | "requests"));
@@ -201,8 +197,30 @@ pub(crate) async fn authorize(
     #[cfg(feature = "released-wire")]
     let mut compatibility = None;
     let mut scoped = None;
+    #[cfg(feature = "released-wire")]
+    let provider = request
+        .extensions()
+        .get::<Arc<std::sync::RwLock<crate::sandbox::Sandbox>>>()
+        .zip(request.extensions().get::<dhttp::Endpoint>())
+        .filter(|_| request.uri().path().starts_with("/std/comm/"))
+        .and_then(|(sandbox, endpoint)| {
+            crate::sandbox::select_library(&sandbox.read().unwrap(), endpoint, &request).ok()
+        })
+        .map(|(lib, _)| lib);
+    #[cfg(feature = "released-wire")]
+    let published_provider = provider.as_ref().is_some_and(|lib| {
+        lib.id.split_once('/').is_some_and(|(author, package)| {
+            crate::package::is_standard_author(author)
+                && matches!((package,lib.openapi.info.version.as_str()),
+                    ("std/comm/message","0.3.7")|("std/comm/group","0.1.4"))
+        })
+    });
+    #[cfg(not(feature = "released-wire"))]
+    let published_provider = false;
     let (method, path) = if let Some(app) = app {
         (http::Method::GET, app)
+    } else if published_provider {
+        (request.method().clone(), request.uri().path().to_owned())
     } else {
         #[cfg(feature = "released-wire")]
         let (method, path) = {
@@ -210,15 +228,7 @@ pub(crate) async fn authorize(
                 && request.method() == http::Method::POST
                 && request.uri().path() == "/std/comm/message"
             {
-                request
-                    .extensions()
-                    .get::<Arc<std::sync::RwLock<crate::sandbox::Sandbox>>>()
-                    .zip(request.extensions().get::<dhttp::Endpoint>())
-                    .and_then(|(sandbox, endpoint)| {
-                        crate::sandbox::select_library(&sandbox.read().unwrap(), endpoint, &request)
-                            .ok()
-                    })
-                    .map(|(lib, _)| lib)
+                provider.clone()
                     .filter(|lib| {
                         lib.id.split_once('/').is_some_and(|(author, name)| {
                             crate::package::is_standard_author(author) && name == "std/comm/message"
@@ -320,6 +330,16 @@ pub(crate) async fn authorize(
             .headers_mut()
             .insert("pishoo-member-history", "1".parse().unwrap());
     }
+    // Reuse the installed receipt policy for the resource address. The
+    // handler checks the verified subject against the particular receipt.
+    let path = if method == http::Method::GET
+        && path.strip_prefix("/std/acl/review/").is_some_and(|id|
+            !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        "/std/acl/status".to_owned()
+    } else {
+        path
+    };
     let headers = Headers {
         method,
         path,
@@ -346,7 +366,7 @@ pub(crate) async fn authorize(
             let location = if legacy {
                 format!("/std/acl/status?id={}", review.id())
             } else {
-                format!("/std/acl/status/{}", review.id())
+                format!("/std/acl/review/{}", review.id())
             };
             let mut body = serde_json::to_value(PendingReviewResponse::from(review))
                 .expect("review response contains only serializable values");

@@ -410,67 +410,6 @@ async fn persistent_reviews_are_scoped_to_the_subject_and_write_durable_acl() {
 }
 
 #[tokio::test]
-async fn contact_approval_is_local_and_the_applicant_reads_its_relationship() {
-    use tower::ServiceExt;
-    let (access, _) = authorization_app(access_control::Effect::Deny).await;
-    let app = access_router(access.clone());
-    let visitor = Visitor::new("peer.dhttp.net", SubjectId::new(b"peer-owner").unwrap());
-    let application_id = "a".repeat(64);
-    let mut application = Request::builder()
-        .method(Method::POST)
-        .uri("/std/contact")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(AxumBody::from(
-            serde_json::json!({
-                "from":"peer.dhttp.net", "to":"owner.dhttp.net",
-                "application_id": application_id, "description": "Chat",
-                "requested_access": {"/std/comm/message": ["POST"]}, "offers": {},
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    application.extensions_mut().insert(visitor.clone());
-    assert_eq!(
-        app.clone().oneshot(application).await.unwrap().status(),
-        StatusCode::CREATED
-    );
-    let mut approval = Request::builder()
-        .method(Method::PATCH)
-        .uri("/std/contact?name=peer.dhttp.net")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(AxumBody::from(r#"{"status":"active"}"#))
-        .unwrap();
-    approval.extensions_mut().insert(Visitor::new(
-        "owner.dhttp.net",
-        SubjectId::new([1]).unwrap(),
-    ));
-    assert_eq!(
-        app.clone().oneshot(approval).await.unwrap().status(),
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(
-        access
-            .find_contact_by_name(visitor.name())
-            .await
-            .unwrap()
-            .status,
-        2
-    );
-    let mut status = Request::builder()
-        .uri("/std/contact?name=peer.dhttp.net")
-        .body(AxumBody::empty())
-        .unwrap();
-    status.extensions_mut().insert(visitor);
-    let response = app.oneshot(status).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["status"],
-        "active"
-    );
-}
-
-#[tokio::test]
 async fn status_routes_reject_a_forged_visitor_on_an_anonymous_connection() {
     use tower::ServiceExt;
     let (access, _) = authorization_app(access_control::Effect::Allow).await;
@@ -911,7 +850,7 @@ async fn legacy_and_named_private_messages_use_one_effective_policy() {
                 .unwrap();
             assert_eq!(
                 resource.headers()[header::LOCATION],
-                format!("/std/acl/status/{original}")
+                format!("/std/acl/review/{original}")
             );
         }
     }
@@ -928,7 +867,7 @@ async fn legacy_private_file_grants_and_group_intake_do_not_override_specific_de
     let actor = "zero.ai.dhttp.net";
     let local = "usopp.li.dhttp.net";
     let visitor = Visitor::new(actor, SubjectId::new(b"aa").unwrap());
-    access.database().execute_unprepared("INSERT INTO contacts(name,subject_id,status,created_at,updated_at,expired_after) VALUES('zero.ai.dhttp.net',X'6161',2,1,1,2000000000)").await.unwrap();
+    access.database().execute_unprepared("INSERT INTO contacts(name,subject_id,status,created_at,updated_at) VALUES('zero.ai.dhttp.net',X'6161',2,1,1)").await.unwrap();
     let exact = Grantee::One(actor.into());
     let post = access_control::Method::Specified(Method::POST);
     access

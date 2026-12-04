@@ -1,6 +1,6 @@
 //! Published transport and authorization adapters. Remove together after old clients retire.
 use super::{
-    resource::{CONTACT, GROUP, MESSAGE, canonical, conversation, invalid, segment},
+    resource::{GROUP, MESSAGE, canonical, conversation, invalid, segment},
     *,
 };
 fn query(uri: &http::Uri, key: &str) -> Result<Option<String>> {
@@ -45,35 +45,6 @@ pub(super) async fn operation(
     let owner = actor.is_some() && actor == local.as_deref();
     let actor_or_local = actor.unwrap_or("");
     match (path.as_str(), &method) {
-        (CONTACT, &Method::GET | &Method::PATCH | &Method::DELETE) => {
-            if let Some(id) = query(request.uri(), "application_id")? {
-                return Ok(Some((method, format!("{CONTACT}/requests/{id}"))));
-            }
-            if let Some(name) = query(request.uri(), "name")? {
-                return Ok(Some((
-                    method,
-                    format!(
-                        "{CONTACT}/{}",
-                        wire_name(&name, &["list", "requests", "bindings"])?
-                    ),
-                )));
-            }
-        }
-        (CONTACT, &Method::POST) => {
-            let doc = json_request(request, 65536).await?;
-            let name = if owner {
-                doc["to"].as_str().ok_or_else(invalid)?
-            } else {
-                actor.ok_or(Error::Denied)?
-            };
-            return Ok(Some((
-                if owner { Method::PUT } else { Method::POST },
-                format!(
-                    "{CONTACT}/{}",
-                    identity_segment(name, &["list", "requests", "bindings"])?
-                ),
-            )));
-        }
         (GROUP, &Method::GET) => {
             if let (Some(group), Some(person)) =
                 (query(request.uri(), "membership")?, local.as_deref())
@@ -96,7 +67,7 @@ pub(super) async fn operation(
                     identity_segment(local.as_deref().ok_or(Error::MissingHandshake)?, &["list"])?;
                 return Ok(Some((
                     Method::PUT,
-                    format!("{GROUP}/{group}/requests/{member}"),
+                    format!("{GROUP}/{group}/member/{member}"),
                 )));
             }
         }
@@ -207,6 +178,7 @@ pub(super) async fn operation(
     if let (Some(slug), Some(local)) = (path.strip_prefix("/std/comm/group/"), local.as_deref()) {
         let parts: Vec<_> = slug.split('/').collect();
         if !parts[0].contains("%23") {
+            let recipient = identity_segment(local, &["list"])?;
             let local = identity_segment(local, &[])?;
             let mut group = wire_name(&format!("{local}~#{}", parts[0]), &[])?;
             let root = format!("{GROUP}/{group}");
@@ -257,21 +229,19 @@ pub(super) async fn operation(
                 }
                 if parts.len() == 2 && parts[1] == "member" {
                     let (verb, collection, member) = match action {
-                        "apply" => (Method::PUT, "requests", actor),
+                        "apply" => (Method::PUT, "member", actor),
                         "invite" => {
                             group = wire_name(doc["group"].as_str().ok_or_else(invalid)?, &[])?;
                             return Ok(Some((
                                 Method::PUT,
-                                format!("{GROUP}/{group}/inbox/invitation"),
+                                format!("{GROUP}/{group}/member/{recipient}"),
                             )));
                         }
                         "approve" | "add" | "resend" => {
-                            (Method::PUT, "invitations", doc["name"].as_str())
+                            (Method::PUT, "member", doc["name"].as_str())
                         }
-                        "dismiss" => (Method::DELETE, "requests", doc["name"].as_str()),
-                        "cancel" => (Method::DELETE, "invitations", doc["name"].as_str()),
-                        "remove" => (Method::DELETE, "member", doc["name"].as_str()),
-                        "leave" => (Method::PUT, "leaves", actor),
+                        "dismiss" | "cancel" | "remove" => (Method::DELETE, "member", doc["name"].as_str()),
+                        "leave" => (Method::DELETE, "member", actor),
                         "nickname" => (Method::PATCH, "member", actor),
                         _ => return Ok(Some((method, path))),
                     };

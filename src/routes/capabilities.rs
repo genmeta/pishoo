@@ -81,7 +81,7 @@ pub(crate) fn permission_catalog(profile: &IdentityProfile, details: bool) -> Re
     let mut db = crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = db.transaction()?;
     let ready: bool = tx.query_row(
-        "SELECT count(*)=2 FROM pragma_table_list WHERE type='table' AND name IN ('lib_capability','lib_capability_operation')",
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('lib_capability','acl') WHERE name='operations')",
         [], |row| row.get(0),
     )?;
     if !ready {
@@ -387,17 +387,24 @@ pub(crate) fn permissions(
     groups: &[(String, String, Vec<(String, String)>)],
 ) -> Result<()> {
     tx.execute("DELETE FROM acl.lib_capability WHERE lib_name=?1", [name])?;
+    let mut declared = BTreeSet::new();
     for (id, title, endpoints) in groups {
-        tx.execute(
-            "INSERT INTO acl.lib_capability VALUES(?1,?2,?3)",
-            rusqlite::params![name, id, title],
-        )?;
-        for (method, path) in endpoints {
-            tx.execute(
-                "INSERT INTO acl.lib_capability_operation VALUES(?1,?2,?3,?4)",
-                rusqlite::params![name, id, method, path],
+        for (method,path) in endpoints {
+            let used = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM acl.lib_capability c, json_each(c.operations) o
+                  WHERE json_extract(o.value,'$.method')=?1 AND json_extract(o.value,'$.path')=?2)",
+                rusqlite::params![method,path], |row| row.get::<_,bool>(0),
             )?;
+            if used || !declared.insert((method,path)) {
+                return Err(Error::BadRequest(format!("operation {method} {path} already belongs to a capability")));
+            }
         }
+        let operations: Vec<_> = endpoints.iter().map(|(method,path)|
+            serde_json::json!({"method":method,"path":path})).collect();
+        tx.execute(
+            "INSERT INTO acl.lib_capability (lib_name,capability_id,title,operations) VALUES(?1,?2,?3,?4)",
+            rusqlite::params![name,id,title,serde_json::Value::Array(operations).to_string()],
+        )?;
     }
     Ok(())
 }

@@ -60,6 +60,24 @@ pub(super) fn segment(raw: &str) -> Result<String> {
     Ok(output)
 }
 
+fn file_segment(raw: &str) -> Result<String> {
+    let name = percent_encoding::percent_decode_str(raw).decode_utf8().map_err(|_|invalid())?;
+    if name.is_empty() || name.len()>255 || matches!(name.as_ref(),"."|"..")
+        || name.chars().any(|ch| ch.is_control() || matches!(ch,'/'|'\\')) {
+        return Err(invalid());
+    }
+    let mut encoded = String::with_capacity(raw.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            write!(&mut encoded,"%{byte:02X}").unwrap();
+        }
+    }
+    Ok(encoded)
+}
+
 pub(super) fn conversation(value: &str, reserved: &[&str]) -> Result<String> {
     if let Some((host, topic)) = value.split_once("~%23") {
         if topic.is_empty()
@@ -149,7 +167,14 @@ pub(crate) fn canonical(path: &str) -> Result<String> {
     if tail.is_empty() {
         return Ok(format!("{prefix}{base}"));
     }
-    let mut parts: Vec<_> = tail.split('/').map(segment).collect::<Result<_>>()?;
+    let raw: Vec<_> = tail.split('/').collect();
+    let mut parts: Vec<_> = raw.iter().enumerate().map(|(index,part)| {
+        if base == MESSAGE && raw.len()==3 && raw[1]=="file" && index==2 {
+            file_segment(part)
+        } else {
+            segment(part)
+        }
+    }).collect::<Result<_>>()?;
     match base {
         MESSAGE if !matches!(parts[0].as_str(), "list" | "history") => {
             parts[0] = conversation(&parts[0], &["list", "history"])?

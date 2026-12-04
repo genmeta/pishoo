@@ -491,7 +491,6 @@ async fn server(root: &std::path::Path) -> Server {
             crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .unwrap(),
         ),
-        contact_db: Arc::new(Mutex::new(crate::contact::database(&profile).unwrap())),
         profile,
         endpoint,
         config,
@@ -1099,7 +1098,7 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
     let db =
         crate::setup::open_config(&server.profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .unwrap();
-    db.execute_batch("DROP TABLE lib_capability_operation; DROP TABLE lib_capability;")
+    db.execute_batch("DROP TABLE lib_capability;")
         .unwrap();
     let router = server.router.read().unwrap().clone();
     let response = router.oneshot(request()).await.unwrap();
@@ -1507,32 +1506,29 @@ async fn permission_catalog_qualifies_group_titles_and_preserves_legacy_registra
         crate::setup::load_server_config(&profile).unwrap();
         let db = crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .unwrap();
+        db.execute_batch("INSERT INTO package (has_lib,has_app,name,author,version) VALUES
+            (1,0,'message','dev.dhttp.net','1.0.0'),(1,0,'archive','other.dhttp.net','1.0.0');").unwrap();
         if legacy {
-            db.execute_batch("DROP TABLE acl.lib_capability_operation; DROP TABLE acl.lib_capability; DROP VIEW temp.lib; DROP TABLE pkg_registry.package_dependency; DROP TABLE pkg_registry.package;").unwrap();
-            db.execute_batch("CREATE TABLE lib (id TEXT PRIMARY KEY, name TEXT, version TEXT);
-                CREATE TABLE lib_capability (lib_id TEXT, capability_id TEXT, title TEXT);
-                CREATE TABLE lib_capability_operation (lib_id TEXT, capability_id TEXT, path TEXT, method TEXT);
-                INSERT INTO lib VALUES ('dev.dhttp.net/message', 'message', '1.0.0');
-                INSERT INTO lib_capability VALUES ('dev.dhttp.net/message', 'read', 'read message'), ('dev.dhttp.net/message', 'details', 'read message'), ('dev.dhttp.net/message', 'empty', 'empty');
-                INSERT INTO lib_capability_operation VALUES ('dev.dhttp.net/message', 'read', '/std/message', 'GET'), ('dev.dhttp.net/message', 'read', '/std/message', 'HEAD'), ('dev.dhttp.net/message', 'details', '/std/message', 'GET'), ('dev.dhttp.net/message', 'details', '/std/message/history', 'GET');").unwrap();
-        } else {
+            db.execute_batch("DROP TABLE acl.lib_capability;").unwrap();
             db.execute_batch(include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/fixtures/package/v3/schema.sql"
-            )))
-            .unwrap();
-            db.execute_batch("INSERT INTO package (has_lib,has_app,name, author, version) VALUES (1,0,'message', 'dev.dhttp.net', '1.0.0');
-                INSERT INTO lib_capability VALUES ('message', 'read', 'read message'), ('message', 'details', 'read message'), ('message', 'empty', 'empty');
-                INSERT INTO lib_capability_operation VALUES ('message', 'read', 'GET', '/std/message'), ('message', 'read', 'HEAD', '/std/message'), ('message', 'details', 'GET', '/std/message/history');").unwrap();
-        }
-        if legacy {
-            db.execute_batch("INSERT INTO lib VALUES ('other.dhttp.net/archive', 'archive', '1.0.0');
-                INSERT INTO lib_capability VALUES ('other.dhttp.net/archive', 'read', 'read message');
-                INSERT INTO lib_capability_operation VALUES ('other.dhttp.net/archive', 'read', '/archive/entries', 'GET');").unwrap();
+            ))).unwrap();
+            db.execute_batch("INSERT INTO lib_capability VALUES
+                ('message','read','read message'),('message','details','read message'),
+                ('message','empty','empty'),('archive','read','read message');
+                INSERT INTO lib_capability_operation VALUES
+                ('message','read','GET','/std/message'),('message','read','HEAD','/std/message'),
+                ('message','details','GET','/std/message/history'),('archive','read','GET','/archive/entries');").unwrap();
+            drop(db);
+            crate::setup::load_server_config(&profile).unwrap();
         } else {
-            db.execute_batch("INSERT INTO package (has_lib,has_app,name, author, version) VALUES (1,0,'archive', 'other.dhttp.net', '1.0.0');
-                INSERT INTO lib_capability VALUES ('archive', 'read', 'read message');
-                INSERT INTO lib_capability_operation VALUES ('archive', 'read', 'GET', '/archive/entries');").unwrap();
+            db.execute_batch("INSERT INTO lib_capability VALUES
+                ('message','read','read message',json_array(json_object('method','GET','path','/std/message'),
+                    json_object('method','HEAD','path','/std/message'))),
+                ('message','details','read message',json_array(json_object('method','GET','path','/std/message/history'))),
+                ('message','empty','empty','[]'),
+                ('archive','read','read message',json_array(json_object('method','GET','path','/archive/entries')));").unwrap();
         }
         let router = capabilities_router(profile.clone());
         let response = router
@@ -1635,19 +1631,19 @@ mod review;
 
 #[tokio::test]
 async fn existing_communication_rule_aliases_merge_without_widening_conflicting_decisions() {
-    use sea_orm::ConnectionTrait;
     let temp = tempfile::tempdir().unwrap();
     let profile = IdentityProfile::try_from(temp.path().join("usopp.li")).unwrap();
     std::fs::create_dir_all(profile.join(".volume/sys/access")).unwrap();
     let subject = access_control::SubjectId::new("a".repeat(64).as_bytes()).unwrap();
-    let original = load_access(&profile, &subject).await.unwrap();
-    original.database().execute_unprepared(
+    let original = rusqlite::Connection::open(profile.join(".volume/sys/access/database")).unwrap();
+    original.execute_batch(include_str!("../../fixtures/access/v3/schema.sql")).unwrap();
+    original.execute_batch(
         "INSERT INTO access_rules(method,api,effect,grantee_type,grantee,updated_at,created_at) VALUES
         ('POST','/std/comm/message/zero.ai.dhttp.net','deny',2,'**',1,1),
         ('POST','/std/comm/message/zero.ai','allow',0,'zero.ai.dhttp.net',1,1),
         ('GET','/std/comm/message/%7Aero.ai/file','review',4,'*?',1,1),
         ('GET','/std/comm/message/zero.ai/file','allow',2,'**',1,1)"
-    ).await.unwrap();
+    ).unwrap();
     drop(original);
     for _ in 0..2 {
         let service = load_access(&profile, &subject).await.unwrap();

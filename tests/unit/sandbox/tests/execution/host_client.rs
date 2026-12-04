@@ -69,8 +69,8 @@ async fn service_can_lookup_a_person_without_a_directory_grant() {
     access
         .database()
         .execute_unprepared(
-            "INSERT INTO contacts(name,subject_id,status,created_at,updated_at,expired_after)
-         VALUES('bob.dhttp.net',X'626F62',2,1,2,3)",
+            "INSERT INTO contacts(name,subject_id,status,created_at,updated_at)
+         VALUES('bob.dhttp.net',X'626F62',2,1,2)",
         )
         .await
         .unwrap();
@@ -82,9 +82,6 @@ async fn service_can_lookup_a_person_without_a_directory_grant() {
         dhttp_home::identity::IdentityProfile::try_from(root.path().join("alice")).unwrap();
     let service = host_lib(&root.path().join("service"));
     let router = crate::contact::contact_router(
-        std::sync::Arc::new(std::sync::Mutex::new(
-            crate::contact::database(&profile).unwrap(),
-        )),
         profile,
         endpoint,
         access,
@@ -99,7 +96,7 @@ async fn service_can_lookup_a_person_without_a_directory_grant() {
 
     let person = router
         .clone()
-        .oneshot(get("/std/contact?name=bob.dhttp.net"))
+        .oneshot(get("/std/contact/bob.dhttp.net"))
         .await
         .unwrap();
     assert_eq!(person.status(), 200);
@@ -109,7 +106,7 @@ async fn service_can_lookup_a_person_without_a_directory_grant() {
         json!({"name":"bob.dhttp.net","status":"active","subject_id":"bob"})
     );
     let group = router
-        .oneshot(get("/std/contact?name=alice~%23team"))
+        .oneshot(get("/std/contact/alice~%23team"))
         .await
         .unwrap();
     assert_eq!(group.status(), 403);
