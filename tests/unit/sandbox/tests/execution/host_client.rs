@@ -81,11 +81,7 @@ async fn service_can_lookup_a_person_without_a_directory_grant() {
     let profile =
         dhttp_home::identity::IdentityProfile::try_from(root.path().join("alice")).unwrap();
     let service = host_lib(&root.path().join("service"));
-    let router = crate::contact::contact_router(
-        profile,
-        endpoint,
-        access,
-    );
+    let router = crate::contact::contact_router(profile, endpoint, access);
     let get = |target: &str| {
         Request::get(target)
             .extension(owner.clone())

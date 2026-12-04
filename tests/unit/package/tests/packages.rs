@@ -918,8 +918,7 @@ async fn released_capabilities_are_merged_without_changing_acl() {
     crate::setup::load_server_config(&profile).unwrap();
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute_batch("DROP TABLE acl.lib_capability")
-        .unwrap();
+    db.execute_batch("DROP TABLE acl.lib_capability").unwrap();
     db.execute_batch(
         &include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -939,13 +938,15 @@ async fn released_capabilities_are_merged_without_changing_acl() {
     remove_lib(&profile, "missing").unwrap();
     let response = crate::routes::capabilities_router(profile.clone())
         .oneshot(
-            Request::builder().uri("/std/acl/permissions")
-                .body(axum::body::Body::empty()).unwrap(),
+            Request::builder()
+                .uri("/std/acl/permissions")
+                .body(axum::body::Body::empty())
+                .unwrap(),
         )
-        .await.unwrap();
-    let value: Value = serde_json::from_slice(
-        &response.into_body().collect().await.unwrap().to_bytes()
-    ).unwrap();
+        .await
+        .unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(
         value,
         json!({"alice.dhttp.net/journal · Journal":{"/journal/entries":["POST"]},"std.dhttp.net/message · Message":{"/std/comm/message":["POST"]}})
@@ -956,13 +957,19 @@ async fn released_capabilities_are_merged_without_changing_acl() {
     ).unwrap();
     assert_eq!(stored, "/journal/entries");
     assert_eq!(
-        acl.query_row("SELECT api FROM preserved_rules", [], |row| row.get::<_,String>(0)).unwrap(),
+        acl.query_row("SELECT api FROM preserved_rules", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
         "/std/entries"
     );
-    assert!(!acl.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='lib_capability_operation')",
-        [], |row| row.get::<_,bool>(0),
-    ).unwrap());
+    assert!(
+        !acl.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='lib_capability_operation')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    );
     assert_eq!(
         db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
             row.get::<_, i64>(0)
@@ -973,9 +980,18 @@ async fn released_capabilities_are_merged_without_changing_acl() {
     // The declaration write still rejects a method/path claimed by another Lib.
     let mut db = db;
     let tx = db.transaction().unwrap();
-    assert!(crate::routes::permissions(
-        &tx, "message", &[("read".into(),"Conflicting".into(),vec![("POST".into(),"/journal/entries".into())])],
-    ).is_err());
+    assert!(
+        crate::routes::permissions(
+            &tx,
+            "message",
+            &[(
+                "read".into(),
+                "Conflicting".into(),
+                vec![("POST".into(), "/journal/entries".into())]
+            )],
+        )
+        .is_err()
+    );
     tx.rollback().unwrap();
 }
 
@@ -1495,14 +1511,15 @@ async fn std_capabilities_are_atomic_persistent_and_routes_have_one_provider() {
         0
     );
     assert_eq!(
-        db.query_row("SELECT count(*) FROM lib_capability c, json_each(c.operations)", [], |r| {
-            r.get::<_, i64>(0)
-        })
+        db.query_row(
+            "SELECT count(*) FROM lib_capability c, json_each(c.operations)",
+            [],
+            |r| { r.get::<_, i64>(0) }
+        )
         .unwrap(),
         0
     );
-    db.execute_batch("DROP TABLE acl.lib_capability;")
-        .unwrap();
+    db.execute_batch("DROP TABLE acl.lib_capability;").unwrap();
     let access = access_control::AccessService::load_from_db(
         &format!(
             "sqlite://{}?mode=rwc",

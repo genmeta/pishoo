@@ -11,18 +11,42 @@ fn changed_acl_rejects_the_saved_plan_and_new_plan_preserves_effects() {
         INSERT INTO acl.access_rules VALUES('member.dhttp.net','POST','/std/comm/group','allow',x'61',1,1);
         INSERT INTO acl.access_rules VALUES('member.dhttp.net','POST','/std/comm/group/dev/broadcast','review',x'61',1,1);").unwrap();
     let plan = revision(&db).unwrap();
-    db.execute("UPDATE acl.access_rules SET effect='deny' WHERE api='/std/comm/group/dev/broadcast'", []).unwrap();
+    db.execute(
+        "UPDATE acl.access_rules SET effect='deny' WHERE api='/std/comm/group/dev/broadcast'",
+        [],
+    )
+    .unwrap();
     let group = format!("{AUTHOR}/std/comm/group");
-    assert_eq!(transition(&db, &group, "0.1.4", "0.1.5", Some(&plan)).unwrap_err().status(),
-        http::StatusCode::CONFLICT);
-    assert_eq!(db.query_row("SELECT count(*) FROM acl.access_rules", [], |r|r.get::<_, i64>(0)).unwrap(), 2);
+    assert_eq!(
+        transition(&db, &group, "0.1.4", "0.1.5", Some(&plan))
+            .unwrap_err()
+            .status(),
+        http::StatusCode::CONFLICT
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM acl.access_rules", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
     let plan = revision(&db).unwrap();
     transition(&db, &group, "0.1.4", "0.1.5", Some(&plan)).unwrap();
-    let rule = |path: &str| db.query_row(
-        "SELECT effect,grantee_subject FROM acl.access_rules WHERE method='POST' AND api=?",
-        [path], |r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?))).unwrap();
-    assert_eq!(rule("/std/comm/message/{own_group}"), ("allow".into(), b"a".to_vec()));
-    assert_eq!(rule("/std/comm/message/{owner}~%23dev"), ("deny".into(), b"a".to_vec()));
+    let rule = |path: &str| {
+        db.query_row(
+            "SELECT effect,grantee_subject FROM acl.access_rules WHERE method='POST' AND api=?",
+            [path],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        rule("/std/comm/message/{own_group}"),
+        ("allow".into(), b"a".to_vec())
+    );
+    assert_eq!(
+        rule("/std/comm/message/{owner}~%23dev"),
+        ("deny".into(), b"a".to_vec())
+    );
 }
 
 #[tokio::test]
@@ -136,7 +160,10 @@ async fn published_acl_edit_rejects_the_frozen_plan_and_preserves_active_data() 
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v["grantee"] == member && v["api"] == page && v["method"] == "GET" && v["effect"] == "deny")
+            .any(|v| v["grantee"] == member
+                && v["api"] == page
+                && v["method"] == "GET"
+                && v["effect"] == "deny")
     );
     let new_revision = revision(&config()).unwrap();
     assert_ne!(planned, new_revision);

@@ -236,7 +236,7 @@ fn initialize_config(profile: &IdentityProfile) -> Result<()> {
                     FROM (SELECT method,path FROM acl.lib_capability_operation
                           WHERE lib_name=c.lib_name AND capability_id=c.capability_id
                           ORDER BY method,path));
-                 DROP TABLE acl.lib_capability_operation;"
+                 DROP TABLE acl.lib_capability_operation;",
             )?;
             tx.commit()?;
         }

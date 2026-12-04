@@ -211,8 +211,10 @@ pub(crate) async fn authorize(
     let published_provider = provider.as_ref().is_some_and(|lib| {
         lib.id.split_once('/').is_some_and(|(author, package)| {
             crate::package::is_standard_author(author)
-                && matches!((package,lib.openapi.info.version.as_str()),
-                    ("std/comm/message","0.3.7")|("std/comm/group","0.1.4"))
+                && matches!(
+                    (package, lib.openapi.info.version.as_str()),
+                    ("std/comm/message", "0.3.7") | ("std/comm/group", "0.1.4")
+                )
         })
     });
     #[cfg(not(feature = "released-wire"))]
@@ -228,17 +230,16 @@ pub(crate) async fn authorize(
                 && request.method() == http::Method::POST
                 && request.uri().path() == "/std/comm/message"
             {
-                provider.clone()
-                    .filter(|lib| {
-                        lib.id.split_once('/').is_some_and(|(author, name)| {
-                            crate::package::is_standard_author(author) && name == "std/comm/message"
-                        }) && lib
-                            .openapi
-                            .extensions
-                            .get("pishoo-resource-acl")
-                            .and_then(serde_json::Value::as_bool)
-                            == Some(true)
-                    })
+                provider.clone().filter(|lib| {
+                    lib.id.split_once('/').is_some_and(|(author, name)| {
+                        crate::package::is_standard_author(author) && name == "std/comm/message"
+                    }) && lib
+                        .openapi
+                        .extensions
+                        .get("pishoo-resource-acl")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                })
             } else {
                 None
             };
@@ -333,8 +334,9 @@ pub(crate) async fn authorize(
     // Reuse the installed receipt policy for the resource address. The
     // handler checks the verified subject against the particular receipt.
     let path = if method == http::Method::GET
-        && path.strip_prefix("/std/acl/review/").is_some_and(|id|
-            !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        && path
+            .strip_prefix("/std/acl/review/")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
     {
         "/std/acl/status".to_owned()
     } else {

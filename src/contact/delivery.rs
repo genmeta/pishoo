@@ -1,10 +1,12 @@
 //! Direct delivery to the verified Contact peer.
-use super::{Failure, fail};
+use std::time::Duration;
+
 use http::Method;
 use http_body_util::BodyExt;
 use serde_json::Value;
-use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+
+use super::{Failure, fail};
 
 async fn remote_response(
     endpoint: &dhttp::Endpoint,
@@ -115,7 +117,9 @@ pub(super) async fn remote(
 ) -> Result<(u16, Value, String), Failure> {
     let response = remote_response(endpoint, target, method, path, body, expected).await?;
     if !matches!(response.0, 200 | 201) {
-        let reason = response.1["error"].as_str().filter(|value|value.len()<=512)
+        let reason = response.1["error"]
+            .as_str()
+            .filter(|value| value.len() <= 512)
             .unwrap_or("remote contact operation rejected");
         return Err(fail(response.0, reason));
     }

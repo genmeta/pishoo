@@ -261,7 +261,10 @@ async fn dispatch(
                 let target =
                     parameter(target, "name")?.ok_or_else(|| fail(400, "contact name required"))?;
                 if !target.contains("~#") {
-                    let record = access.find_contact_by_name(&name(&target)?).await.map_err(database_error)?;
+                    let record = access
+                        .find_contact_by_name(&name(&target)?)
+                        .await
+                        .map_err(database_error)?;
                     return Ok((200, person_identity(&record)?));
                 }
                 let mut value =
@@ -358,14 +361,17 @@ async fn dispatch(
             if !local_service && !shared && visitor.name() != person {
                 return Err(fail(403, "verified contact subject required"));
             }
-            let record = access.find_contact_by_name(&person).await.map_err(database_error)?;
+            let record = access
+                .find_contact_by_name(&person)
+                .await
+                .map_err(database_error)?;
             if local_service {
-                return Ok((200,person_identity(&record)?));
+                return Ok((200, person_identity(&record)?));
             }
             if !shared && visitor.subject_id() != &record.subject_id {
-                return Err(fail(403,"verified contact subject required"));
+                return Err(fail(403, "verified contact subject required"));
             }
-            Ok((200,contact_value(record,shared)?))
+            Ok((200, contact_value(record, shared)?))
         }
         Method::POST if service.is_none() && visitor.name() == person && visitor != owner => {
             let data: Incoming = if body.is_null() {
@@ -642,8 +648,8 @@ async fn send(
 }
 
 fn person_identity(record: &access_control::ContactRecord) -> Result<Value, Failure> {
-    let status = ContactStatus::try_from(record.status)
-        .map_err(|_| fail(500, "invalid contact status"))?;
+    let status =
+        ContactStatus::try_from(record.status).map_err(|_| fail(500, "invalid contact status"))?;
     Ok(json!({"name":record.name,"status":status,
         "subject_id":String::from_utf8_lossy(record.subject_id.as_bytes())}))
 }

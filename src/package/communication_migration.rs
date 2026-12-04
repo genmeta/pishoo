@@ -224,18 +224,27 @@ pub(super) fn transition(
     let mut rules = db.prepare("SELECT method,api,effect,grantee,grantee_subject,created_at,updated_at
         FROM acl.access_rules ORDER BY CASE effect WHEN 'deny' THEN 0 WHEN 'review' THEN 1 ELSE 2 END,
             length(api) DESC, (method<>'*') DESC, grantee, api")?;
-    let rows = rules.query_map([], |row| {
-        Ok((
-            row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,
-            row.get::<_,String>(3)?,row.get::<_,Option<Vec<u8>>>(4)?,row.get::<_,i64>(5)?,row.get::<_,i64>(6)?,
-        ))
-    })?.collect::<rusqlite::Result<Vec<_>>>()?;
-    for (method,api,effect,grantee,subject,created,updated) in rows {
-        for &(service,old_method,old,new_method,target) in MAP {
-            if service!=root || (method!="*" && method!=old_method) {
+    let rows = rules
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<Vec<u8>>>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (method, api, effect, grantee, subject, created, updated) in rows {
+        for &(service, old_method, old, new_method, target) in MAP {
+            if service != root || (method != "*" && method != old_method) {
                 continue;
             }
-            let Some(pattern)=pattern(&api,&format!("{service}{old}"),target) else {continue;};
+            let Some(pattern) = pattern(&api, &format!("{service}{old}"), target) else {
+                continue;
+            };
             db.execute(
                 "INSERT INTO acl.access_rules(grantee,method,api,effect,grantee_subject,created_at,updated_at)
                  VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(grantee,method,api) DO NOTHING",

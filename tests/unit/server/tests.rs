@@ -1098,8 +1098,7 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
     let db =
         crate::setup::open_config(&server.profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .unwrap();
-    db.execute_batch("DROP TABLE lib_capability;")
-        .unwrap();
+    db.execute_batch("DROP TABLE lib_capability;").unwrap();
     let router = server.router.read().unwrap().clone();
     let response = router.oneshot(request()).await.unwrap();
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -1506,14 +1505,18 @@ async fn permission_catalog_qualifies_group_titles_and_preserves_legacy_registra
         crate::setup::load_server_config(&profile).unwrap();
         let db = crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .unwrap();
-        db.execute_batch("INSERT INTO package (has_lib,has_app,name,author,version) VALUES
-            (1,0,'message','dev.dhttp.net','1.0.0'),(1,0,'archive','other.dhttp.net','1.0.0');").unwrap();
+        db.execute_batch(
+            "INSERT INTO package (has_lib,has_app,name,author,version) VALUES
+            (1,0,'message','dev.dhttp.net','1.0.0'),(1,0,'archive','other.dhttp.net','1.0.0');",
+        )
+        .unwrap();
         if legacy {
             db.execute_batch("DROP TABLE acl.lib_capability;").unwrap();
             db.execute_batch(include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/fixtures/package/v3/schema.sql"
-            ))).unwrap();
+            )))
+            .unwrap();
             db.execute_batch("INSERT INTO lib_capability VALUES
                 ('message','read','read message'),('message','details','read message'),
                 ('message','empty','empty'),('archive','read','read message');
@@ -1636,7 +1639,9 @@ async fn existing_communication_rule_aliases_merge_without_widening_conflicting_
     std::fs::create_dir_all(profile.join(".volume/sys/access")).unwrap();
     let subject = access_control::SubjectId::new("a".repeat(64).as_bytes()).unwrap();
     let original = rusqlite::Connection::open(profile.join(".volume/sys/access/database")).unwrap();
-    original.execute_batch(include_str!("../../fixtures/access/v3/schema.sql")).unwrap();
+    original
+        .execute_batch(include_str!("../../fixtures/access/v3/schema.sql"))
+        .unwrap();
     original.execute_batch(
         "INSERT INTO access_rules(method,api,effect,grantee_type,grantee,updated_at,created_at) VALUES
         ('POST','/std/comm/message/zero.ai.dhttp.net','deny',2,'**',1,1),

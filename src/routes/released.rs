@@ -240,7 +240,9 @@ pub(super) async fn operation(
                         "approve" | "add" | "resend" => {
                             (Method::PUT, "member", doc["name"].as_str())
                         }
-                        "dismiss" | "cancel" | "remove" => (Method::DELETE, "member", doc["name"].as_str()),
+                        "dismiss" | "cancel" | "remove" => {
+                            (Method::DELETE, "member", doc["name"].as_str())
+                        }
                         "leave" => (Method::DELETE, "member", actor),
                         "nickname" => (Method::PATCH, "member", actor),
                         _ => return Ok(Some((method, path))),

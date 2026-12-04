@@ -473,14 +473,16 @@ async fn published_access_version_upgrades_without_replacing_data_or_seeding_rul
         let profile = profile(root.path(), "published");
         let subject = SubjectId::new(b"owner").unwrap();
         let db = rusqlite::Connection::open(profile.join(".volume/sys/access/database")).unwrap();
-        db.execute_batch(include_str!("../../../fixtures/access/v3/schema.sql")).unwrap();
+        db.execute_batch(include_str!("../../../fixtures/access/v3/schema.sql"))
+            .unwrap();
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
             INSERT INTO contacts(name,subject_id,alias,status,expired_after,updated_at,created_at)
                 VALUES('bob.dhttp.net',X'01','Bob',2,2000000000,100,100);
             INSERT INTO access_rules(method,api,effect,grantee_type,grantee,updated_at,created_at)
                 VALUES('POST','/std/contact','deny',2,'**',42,42);",
-        ).unwrap();
+        )
+        .unwrap();
         assert!(profile.join(".volume/sys/access/database-wal").exists());
 
         let reopened = load_access(&profile, &subject).await.unwrap();

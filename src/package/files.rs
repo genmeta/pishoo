@@ -304,10 +304,13 @@ WHERE substr(path,1,5)='/std/' AND EXISTS (
             GROUP BY json_extract(o.value,'$.method'),json_extract(o.value,'$.path')
             HAVING count(*)>1
         )",
-        [], |r| r.get(0),
+        [],
+        |r| r.get(0),
     )?;
     if duplicate {
-        return Err(Error::BadRequest("operation registration is ambiguous".into()));
+        return Err(Error::BadRequest(
+            "operation registration is ambiguous".into(),
+        ));
     }
     for schema in ["pkg_registry", "acl"] {
         if tx

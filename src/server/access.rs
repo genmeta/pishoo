@@ -393,16 +393,20 @@ CREATE TABLE IF NOT EXISTS lib_capability (
                 [], |row| row.get(0),
             )?;
             if merged {
-                tx.execute_batch("INSERT INTO main.lib_capability SELECT * FROM pending.lib_capability;")?;
+                tx.execute_batch(
+                    "INSERT INTO main.lib_capability SELECT * FROM pending.lib_capability;",
+                )?;
             } else {
-                tx.execute_batch("INSERT INTO main.lib_capability
+                tx.execute_batch(
+                    "INSERT INTO main.lib_capability
                     SELECT c.lib_name,c.capability_id,c.title,(
                       SELECT json_group_array(json_object('method',method,'path',path)) FROM (
                         SELECT method,path FROM pending.lib_capability_operation
                         WHERE lib_name=c.lib_name AND capability_id=c.capability_id
                         ORDER BY method,path
                       )
-                    ) FROM pending.lib_capability AS c;")?;
+                    ) FROM pending.lib_capability AS c;",
+                )?;
             }
             tx.commit()?;
         }
