@@ -1121,7 +1121,9 @@ dependencies = [
 
 [[package]]
 name = "daccess"
-version = "0.2.0"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "023c71dd980df8af8dcd931d033142bdfbf7f30e069e7b1ad64a610fdb10c172"
 dependencies = [
  "axum",
  "chrono",
@@ -3411,7 +3413,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pishoo"
-version = "0.9.3-preview.1"
+version = "0.9.3"
 dependencies = [
  "async-stream",
  "axum",

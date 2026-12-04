@@ -1,7 +1,9 @@
 # Changelog
 
-## [0.9.3-preview.1] - Unreleased
+## [0.9.3] - Unreleased
 
+- Allow the executing standard Message library to read an explicitly bounded, committed upload prefix from its private file volume for group replication. [Private file contract](docs/message-committed-file-range.md)
+- Compute a chunk’s SHA-1 or SHA-256 only when requested by its upload checksum header. Resumable uploads continue to track the whole-file BLAKE3 digest.
 - Serve precompressed JavaScript and CSS App assets to clients that accept gzip. Range reads keep the original byte offsets.
 - Identity owners can appoint a verified contact at `/std/sys/identity/agents/{name}` and revoke the observed appointment with `If-Match`. Delegated forward requests are signed on the operator’s host. The receiving host checks the certificate subject, signature, nonce, current appointment and ordinary resource permission. Both hosts retain the signed request and record the actual HTTP response status when available.
 - Contact applications, permission rules, packages, personal files and device administration have resource-addressed methods. A new Contact approval can grant a selected capability in the decision transaction. Persisted sources preserve the principal, operation and scope across package upgrades. Blocking a contact suspends its application grants and deleting the contact ends them.

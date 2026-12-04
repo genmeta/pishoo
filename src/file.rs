@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use sha2::Digest;
 use tokio::io::AsyncWriteExt;
 mod checkpoint;
+mod committed;
 mod copy;
 pub(crate) use copy::{library_resources, library_router, personal_files_router};
 mod sql;
@@ -336,6 +337,12 @@ fn fact(value: &FileRecord) -> Value {
     };
     json!({"id":value.id,"name":value.name,"media_type":value.media_type,"size":value.size,"offset":value.offset,"digest":value.digest,"expires_at":expires})
 }
+fn metadata_header(value: &FileRecord) -> Result<header::HeaderValue, Failure> {
+    STANDARD
+        .encode(fact(value).to_string())
+        .parse()
+        .map_err(|_| fail(500, "invalid file metadata"))
+}
 fn upload_headers(response: &mut Response, value: &FileRecord) {
     for (key, value) in [
         ("upload-offset", value.offset.to_string()),
@@ -486,6 +493,15 @@ pub(crate) fn router(root: Dir, library: Router) -> Router {
 async fn serve(root: Arc<Dir>, request: Request<Body>) -> Result<Response, Failure> {
     let upload = request.uri().path() == UPLOAD;
     let method = request.method().clone();
+    let committed_range = one(request.headers(), committed::HEADER)?;
+    if let Some(flag) = committed_range {
+        if !committed::available(&request) {
+            return Err(fail(403, "standard Message required"));
+        }
+        if flag != "1" || method != Method::GET || request.uri().path() == FILE || upload {
+            return Err(fail(400, "committed range requires a file resource GET"));
+        }
+    }
     if upload && method == Method::OPTIONS {
         let q = query(&request, &["id"])?;
         if q.get("id").is_some_and(|id| !valid_id(id)) {
@@ -537,6 +553,9 @@ async fn serve(root: Arc<Dir>, request: Request<Body>) -> Result<Response, Failu
     if q.get("view").is_some_and(|v| v != "meta") {
         return Err(fail(400, "invalid view"));
     }
+    if committed_range.is_some() {
+        return committed::read(root, request, id).await;
+    }
     if (upload || resource.is_some()) && method == Method::DELETE {
         let cleanup = root.clone();
         index(root, move |db| {
@@ -559,22 +578,26 @@ async fn serve(root: Arc<Dir>, request: Request<Body>) -> Result<Response, Failu
     let value = index(root.clone(), move |db| record(db, &id)).await?;
     progress(&value)?;
     if resource.is_some() && method == Method::PATCH {
-        return patch(root, request, value).await;
+        return patch(root, request, value, true).await;
     }
     if resource.is_some() && method == Method::HEAD {
-        let metadata = base64::engine::general_purpose::STANDARD.encode(fact(&value).to_string());
+        let committed_available = committed::available(&request);
         let mut response = if value.digest.is_none() {
             StatusCode::OK.into_response()
         } else {
             download(root, request, value.clone()).await?
         };
         upload_headers(&mut response, &value);
-        response.headers_mut().insert(
-            "pishoo-file-metadata",
-            metadata
-                .parse()
-                .map_err(|_| fail(500, "invalid file metadata"))?,
-        );
+        if committed_available
+            && (response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED)
+        {
+            response
+                .headers_mut()
+                .insert(committed::HEADER, header::HeaderValue::from_static("1"));
+        }
+        response
+            .headers_mut()
+            .insert("pishoo-file-metadata", metadata_header(&value)?);
         return Ok(response);
     }
     if upload {
@@ -584,7 +607,7 @@ async fn serve(root: Arc<Dir>, request: Request<Body>) -> Result<Response, Failu
             return Ok(response);
         }
         if method == Method::PATCH {
-            return patch(root, request, value).await;
+            return patch(root, request, value, false).await;
         }
         return Err(fail(405, "method not allowed"));
     }
@@ -699,6 +722,7 @@ async fn patch(
     root: Arc<Dir>,
     mut request: Request<Body>,
     value: FileRecord,
+    resource: bool,
 ) -> Result<Response, Failure> {
     if one(request.headers(), "content-type")? != Some("application/offset+octet-stream") {
         return Err(fail(415, "expected application/offset+octet-stream"));
@@ -716,7 +740,11 @@ async fn patch(
     if !value.digest.is_none() {
         return Err(fail(409, "complete files are immutable"));
     }
-    let checksum = one(request.headers(), "upload-checksum")?
+    enum ChunkHash {
+        Sha1(sha1::Sha1),
+        Sha256(sha2::Sha256),
+    }
+    let mut checksum = one(request.headers(), "upload-checksum")?
         .map(|v| {
             let (algorithm, digest) = v
                 .split_once(' ')
@@ -724,10 +752,12 @@ async fn patch(
             let bytes = STANDARD
                 .decode(digest)
                 .map_err(|_| fail(400, "invalid checksum encoding"))?;
-            if !matches!((algorithm, bytes.len()), ("sha1", 20) | ("sha256", 32)) {
-                return Err(fail(400, "unsupported checksum"));
-            }
-            Ok((algorithm.to_owned(), bytes))
+            let hash = match (algorithm, bytes.len()) {
+                ("sha1", 20) => ChunkHash::Sha1(sha1::Sha1::new()),
+                ("sha256", 32) => ChunkHash::Sha256(sha2::Sha256::new()),
+                _ => return Err(fail(400, "unsupported checksum")),
+            };
+            Ok((hash, bytes))
         })
         .transpose()?;
     let length = one(request.headers(), "content-length")?
@@ -768,8 +798,6 @@ async fn patch(
         let _ = dir.remove_file(name);
     });
     let mut candidate = tokio::fs::File::from_std(open(&temp, &name, true, true)?);
-    let mut sha1 = sha1::Sha1::new();
-    let mut sha256 = sha2::Sha256::new();
     let mut received = 0u64;
     while let Some(frame) = request.body_mut().frame().await {
         let bytes = frame
@@ -782,19 +810,22 @@ async fn patch(
         if received > CHUNK || received > remaining {
             return Err(fail(413, "upload chunk exceeds allowed length"));
         }
-        sha1.update(&bytes);
-        sha256.update(&bytes);
+        if let Some((hash, _)) = &mut checksum {
+            match hash {
+                ChunkHash::Sha1(state) => state.update(&bytes),
+                ChunkHash::Sha256(state) => state.update(&bytes),
+            }
+        }
         state.append(&mut tail, &bytes);
         candidate.write_all(&bytes).await.map_err(io)?;
     }
     if length.is_some_and(|n| n != received) {
         return Err(fail(400, "upload body length mismatch"));
     }
-    if let Some((algorithm, expected)) = checksum {
-        let actual = if algorithm == "sha1" {
-            sha1.finalize().to_vec()
-        } else {
-            sha256.finalize().to_vec()
+    if let Some((hash, expected)) = checksum {
+        let actual = match hash {
+            ChunkHash::Sha1(state) => state.finalize().to_vec(),
+            ChunkHash::Sha256(state) => state.finalize().to_vec(),
         };
         if actual != expected {
             return Err(fail(460, "checksum mismatch"));
@@ -850,6 +881,11 @@ async fn patch(
     .await?;
     let mut response = StatusCode::NO_CONTENT.into_response();
     upload_headers(&mut response, &value);
+    if resource {
+        response
+            .headers_mut()
+            .insert("pishoo-file-metadata", metadata_header(&value)?);
+    }
     Ok(response)
 }
 fn etags(value: &str, tag: &str, weak: bool) -> bool {

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.9.3--preview.1-1f6feb?style=flat-square" alt="Version 0.9.3-preview.1">
+  <img src="https://img.shields.io/badge/version-0.9.3-1f6feb?style=flat-square" alt="Version 0.9.3">
   <img src="https://img.shields.io/badge/Rust-2024-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4c956c?style=flat-square" alt="Apache-2.0 license"></a>
 </p>
@@ -28,16 +28,13 @@ Pishoo takes its name from Pixiu (貔貅), an auspicious creature in ancient Chi
 Pishoo 0.9 uses per-identity SQLite configuration, name-based access control,
 and WASM components. See the [Pishoo documentation](https://docs.dhttp.net/en/docs/core-components/pishoo) for configuration and usage.
 
-The local **0.9.3-preview.1** candidate implements signed forwarding, identity appointments and upgradeable communication permissions. Published Pishoo 0.9.2 is its upgrade baseline. [Candidate release notes](CHANGELOG.md#093-preview1---unreleased)
+The local **0.9.3** candidate implements signed forwarding, identity appointments and upgradeable communication permissions. Published Pishoo 0.9.2 is its upgrade baseline. [Candidate release notes](CHANGELOG.md#093---unreleased)
 
 ### Local development build
 
-Place the matching local `pishoo` and `daccess` source trees in the same parent directory. This candidate's Cargo manifest resolves `../daccess`, whose crate version is 0.2.0. Its working tree supplies `AccessService::auth_scoped` and the resource-based ACL and review routes. The published 0.2.0 crate predates these interfaces. All acceptance builds, including the Linux and compatibility-removal builds, used paired source trees.
-
-A standalone distributable Cargo dependency requires publishing these daccess changes under a new version and updating the host manifest and lockfile, or pinning an accessible revision containing these changes. For the local candidate, use Rust 1.97.1 with a native C/C++ toolchain and run the following from the directory containing the two candidate source trees.
+This release uses daccess 0.3.0 for scoped authorization and resource-addressed access and review routes. Use Rust 1.97.1 with a native C/C++ toolchain and run the following from a Pishoo checkout after daccess 0.3.0 is available on crates.io.
 
 ```sh
-cd pishoo
 cargo build --locked -p pishoo --bin pishoo
 cargo test --locked --workspace -- --test-threads=1
 cargo check --locked --workspace --all-targets
@@ -273,7 +270,7 @@ App pages, assets and deep links share one `GET /app/<name>` access rule, includ
 
 Access review decisions require an explicit boolean `remember` alongside `id`, `kind` and `action` (`allow` or `deny`). Only remembered choices write ACL rules. Once allowance admits the next call matching verified name, SubjectId, method and normalized path; query, body and message IDs do not participate. It expires after ten minutes and is consumed atomically on admission, including when the business operation later fails. Live once decisions release only the selected waiter. Review lists advertise `decision_modes: ["once", "always"]`; visitor-scoped status supports `consumed` and does not consume an allowance. Authorization schema v3 preserves historical decisions and IDs across restart.
 
-Pishoo uses daccess 0.2.0 from crates.io in `Cargo.toml`, with the exact resolved package and checksum recorded in `Cargo.lock`. Host compilation and VM testing should use the locked dependencies and matching independently built business packages.
+Pishoo uses daccess 0.3.0 from crates.io in `Cargo.toml`, with the exact resolved package and checksum recorded in `Cargo.lock`. Host compilation and VM testing should use the locked dependencies and matching independently built business packages.
 
 App and Lib developers must distinguish `202 pending_review` from accepted business jobs. See the [approval integration guide](docs/approval-handling.md) for response handling, live waits, timeouts, identity-bound status queries, idempotency and pending-state UI guidance.
 
