@@ -27,7 +27,7 @@ async fn remote_response(
     path: &str,
     body: Option<&Value>,
     expected: Option<&str>,
-) -> Result<(u16, Value, String), Failure> {
+) -> Result<(u16, Value, String, bool), Failure> {
     tokio::time::timeout(Duration::from_secs(15), async {
         let uri: http::Uri = format!("https://{target}{path}")
             .parse()
@@ -83,6 +83,10 @@ async fn remote_response(
                 .as_str()
                 .to_owned();
         let status = response.status().as_u16();
+        let resources = response
+            .headers()
+            .get("pishoo-contact-resources")
+            .is_some_and(|v| v == "1");
         let mut body = response.into_body();
         let mut bytes = Vec::new();
         while let Some(frame) = body.frame().await {
@@ -100,7 +104,7 @@ async fn remote_response(
             Err(_) if !matches!(status, 200 | 201) => Value::Null,
             Err(_) => return Err(fail(502, "invalid remote JSON")),
         };
-        Ok((status, value, sid))
+        Ok((status, value, sid, resources))
     })
     .await
     .map_err(|_| fail(504, "contact request timed out"))?
@@ -118,7 +122,7 @@ pub(super) async fn remote(
     if !matches!(response.0, 200 | 201) {
         return Err(fail(response.0, "remote contact operation rejected"));
     }
-    Ok(response)
+    Ok((response.0, response.1, response.2))
 }
 
 fn pending_review(code: u16, body: &Value) -> Result<Option<i64>, Failure> {
@@ -159,6 +163,7 @@ struct DeliveryJob {
     description: String,
     requested: Value,
     offered: Value,
+    offered_groups: Option<Vec<Value>>,
     state: String,
     contact_id: Option<i64>,
     subject: Option<String>,
@@ -189,12 +194,13 @@ async fn deliver(
         let tx=db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(storage)?;
         expire_requests(&tx)?;
         let job=tx.query_row("SELECT target_name, application_id, description, json_extract(requested,'$.access'),
-            json_extract(offered,'$.access'), state,contact_id,target_subject,created_at,review_id
+            json_extract(offered,'$.access'), state,contact_id,target_subject,created_at,review_id,json_extract(offered,'$.capabilities')
             FROM outbound_contact_request WHERE state IN ('queued','pending') AND next_attempt_at<=?1
             AND (lease_until IS NULL OR lease_until<=?1) ORDER BY next_attempt_at,target_name LIMIT 1",[now()],|r| {
             let snapshot=|i|serde_json::from_str(&r.get::<_,String>(i)?).map_err(|e|rusqlite::Error::FromSqlConversionFailure(i,rusqlite::types::Type::Text,Box::new(e)));
             Ok(DeliveryJob{target:r.get(0)?,application_id:r.get(1)?,description:r.get(2)?,requested:snapshot(3)?,offered:snapshot(4)?,
-                state:r.get(5)?,contact_id:r.get(6)?,subject:r.get(7)?,created_at:r.get(8)?,review:r.get(9)?})
+                state:r.get(5)?,contact_id:r.get(6)?,subject:r.get(7)?,created_at:r.get(8)?,review:r.get(9)?,
+                offered_groups:r.get::<_,Option<String>>(10)?.map(|s|serde_json::from_str(&s)).transpose().map_err(|e|rusqlite::Error::FromSqlConversionFailure(10,rusqlite::types::Type::Text,Box::new(e)))?})
         }).optional().map_err(storage)?;
         let lease=now()+120;
         if let Some(job)=&job {
@@ -217,15 +223,29 @@ async fn deliver(
         }
         let expected=subject.as_deref().or_else(||existing.as_ref().and_then(|c|c["subject_id"].as_str()));
         if let Some(id)=review {
-            let (code,doc,_)=remote_response(endpoint,&job.target,Method::GET,&format!("/std/acl/status?id={id}"),None,expected).await?;
+            let (code,doc,_,_)=remote_response(endpoint,&job.target,Method::GET,&format!("/std/acl/status?id={id}"),None,expected).await?;
             if !review_progress(code,&doc)? {return Err(fail(202,"need_review"));}
         }
-        let (method,path,body)=if job.state=="queued" {
-            (Method::POST,"/std/contact".into(),Some(json!({"from":endpoint.name(),"to":job.target,"application_id":job.application_id,"description":job.description,"class":"Human","requested_access":job.requested,"offers":job.offered})))
+        // Probe a read-only native endpoint before choosing a wire format. A
+        // missing advertisement keeps existing peers on their original contract.
+        let (catalog_status,catalog,peer_sid,resources) = remote_response(endpoint,&job.target,Method::GET,"/std/acl/permissions",None,expected).await?;
+        if catalog_status != 200 {
+            return Err(fail(catalog_status, "contact permission catalog unavailable"));
+        }
+        if !catalog.is_object() { return Err(fail(502, "invalid contact permission catalog")); }
+        let payload=(job.state=="queued").then(||json!({"application_id":job.application_id,"description":job.description,"requested_access":job.requested,"offers":job.offered}));
+        let (method,path,body)=if resources {
+            if payload.is_some() {
+                let who=crate::routes::identity_segment(endpoint.name(), &["list","requests","bindings"]).map_err(|_|fail(500,"invalid local identity"))?;
+                (Method::POST,format!("/std/contact/{who}"),payload)
+            } else {(Method::GET,format!("/std/contact/requests/{}",job.application_id),None)}
         } else {
-            (Method::GET,format!("/std/contact?application_id={}",job.application_id),None)
+            #[cfg(feature="released-wire")]
+            {super::released::delivery(endpoint.name(),&job.target,&job.application_id,payload)}
+            #[cfg(not(feature="released-wire"))]
+            {return Err(fail(409,"unsupported contact protocol"));}
         };
-        let (status,receipt,sid)=remote_response(endpoint,&job.target,method,&path,body.as_ref(),expected).await?;
+        let (status,receipt,sid,_)=remote_response(endpoint,&job.target,method,&path,body.as_ref(),Some(&peer_sid)).await?;
         if let Some(id)=pending_review(status,&receipt)? {
             review=Some(id);
             subject=Some(sid);
@@ -253,7 +273,7 @@ async fn deliver(
             if id.is_none(){
                 let previous=match contact(access,endpoint,&job.target).await {Ok(c)=>Some(c),Err((404,_))=>None,Err(e)=>return Err(e)};
                 record_outbound(access,&job.target,&sid,job.requested.clone(),job.offered.clone(),deadline.min(remote_deadline),job.created_at).await?;
-                if !job.offered.as_object().is_some_and(|o|o.is_empty()){
+                if job.offered_groups.is_none() && !job.offered.as_object().is_some_and(|o|o.is_empty()){
                     if let Some(previous)=previous {
                         if previous["created_at"]!=job.created_at || previous["offers"]!=job.offered {
                             return Err(fail(409,"contact generation changed during offer"));
@@ -273,6 +293,15 @@ async fn deliver(
             let current=contact(access,endpoint,&job.target).await?;
             if current["subject_id"]!=sid || id.is_some_and(|i|current["id"]!=i) || matches!(current["status"].as_str(),Some("expired"|"blocked")){
                 return Err(fail(409,"contact generation changed"));
+            }
+            if job.state=="queued" && let Some(groups)=&job.offered_groups && !groups.is_empty() {
+                use sea_orm::TransactionTrait;
+                let tx=access.database().begin().await.map_err(|e|fail(500,e.to_string()))?;
+                for group in groups {
+                    crate::routes::grants::grant_capability(&tx,&job.application_id,&job.target,sid.as_bytes(),group)
+                        .await.map_err(|e|fail(500,e.to_string()))?;
+                }
+                tx.commit().await.map_err(|e|fail(500,e.to_string()))?;
             }
             id=Some(current["id"].as_i64().ok_or_else(||fail(502,"missing contact generation"))?);
         }

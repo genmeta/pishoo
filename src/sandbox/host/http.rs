@@ -8,6 +8,7 @@ use tower::ServiceExt;
 use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiBody, WasiHttpHooks};
 
 use super::super::Outgoing;
+use crate::routes::signatures;
 
 impl WasiHttpHooks for Outgoing {
     fn p2_outgoing_body_buffer_chunks(&mut self) -> usize {
@@ -36,11 +37,13 @@ impl WasiHttpHooks for Outgoing {
         let resources = match self {
             Self::Granted {
                 endpoint,
+                profile,
                 access,
                 api,
                 source,
             } => Some((
                 endpoint.clone(),
+                profile.clone(),
                 access.clone(),
                 api.clone(),
                 source.clone(),
@@ -48,7 +51,8 @@ impl WasiHttpHooks for Outgoing {
             Self::Denied => None,
         };
         Box::new(async move {
-            let (endpoint, access, api, source) = resources.ok_or(HttpError::HttpRequestDenied)?;
+            let (endpoint, profile, access, api, source) =
+                resources.ok_or(HttpError::HttpRequestDenied)?;
             let config = options.unwrap_or_default();
             if request.uri().scheme_str() != Some("https") {
                 return Err(HttpError::HttpRequestDenied);
@@ -99,13 +103,21 @@ impl WasiHttpHooks for Outgoing {
             if request.headers().contains_key(header::TRAILER) {
                 return Err(HttpError::HttpProtocolError);
             }
+            let signed = request
+                .headers_mut()
+                .remove(signatures::SIGN)
+                .map(|v| v == "1");
+            if signed == Some(false) || request.headers().contains_key(signatures::AS) {
+                return Err(HttpError::HttpRequestDenied);
+            }
+            signatures::clear(request.headers_mut());
             clean_headers(request.headers_mut());
             let stream_requested = request
                 .headers()
                 .get_all(header::ACCEPT)
                 .iter()
                 .filter_map(|value| value.to_str().ok())
-                .any(accepts_events);
+                .any(crate::routes::accepts_events);
             request.extensions_mut().clear();
             if target == endpoint.name()
                 && let Some(source) = source
@@ -173,6 +185,19 @@ impl WasiHttpHooks for Outgoing {
                         .parse()
                         .map_err(|_| HttpError::HttpRequestUriInvalid)?,
                 );
+                let proof = if signed == Some(true) {
+                    let profile = profile.as_ref().ok_or(HttpError::HttpRequestDenied)?;
+                    let bytes = body.collect().await?.to_bytes();
+                    let proof =
+                        signatures::sign(profile, &endpoint, &mut parts, &bytes, None, None)
+                            .map_err(|e| HttpError::InternalError(Some(e.to_string())))?;
+                    body = http_body_util::Full::new(bytes)
+                        .map_err(|never| match never {})
+                        .boxed_unsync();
+                    Some(proof)
+                } else {
+                    None
+                };
                 let mut outgoing = endpoint
                     .from_request(Request::from_parts(parts, dhttp::WndBuf::new(64 * 1024)));
                 if let Some(contact) = current {
@@ -235,6 +260,15 @@ impl WasiHttpHooks for Outgoing {
                 .await
                 .map_err(|_| HttpError::ConnectionTimeout)?
                 .map_err(network_error)?;
+                if let Some(proof) = proof {
+                    signatures::receipt(
+                        profile.as_ref().ok_or(HttpError::HttpRequestDenied)?,
+                        "out",
+                        &proof,
+                        response.status(),
+                    )
+                    .map_err(|e| HttpError::InternalError(Some(e.to_string())))?;
+                }
                 (
                     response.map(|body| {
                         body.map_err(|error| HttpError::InternalError(Some(error.to_string())))
@@ -249,14 +283,7 @@ impl WasiHttpHooks for Outgoing {
                     .headers()
                     .get(header::CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| {
-                        value
-                            .split(';')
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .eq_ignore_ascii_case("text/event-stream")
-                    });
+                    .is_some_and(crate::routes::event_stream_content_type);
             let (mut parts, mut body) = response.into_parts();
             clean_headers(&mut parts.headers);
             let frames = async_stream::try_stream! {
@@ -295,27 +322,6 @@ impl WasiHttpHooks for Outgoing {
     }
 }
 
-fn accepts_events(value: &str) -> bool {
-    value.split(',').any(|range| {
-        let mut parts = range.split(';');
-        parts
-            .next()
-            .unwrap_or("")
-            .trim()
-            .eq_ignore_ascii_case("text/event-stream")
-            && parts.all(|parameter| {
-                let Some((name, value)) = parameter.trim().split_once('=') else {
-                    return false;
-                };
-                !name.trim().eq_ignore_ascii_case("q")
-                    || value
-                        .trim()
-                        .parse::<f64>()
-                        .is_ok_and(|quality| quality > 0.0 && quality <= 1.0)
-            })
-    })
-}
-
 fn network_error(error: dhttp::Error) -> HttpError {
     if matches!(error, dhttp::Error::RemoteIdentityChanged) {
         HttpError::HttpRequestDenied
@@ -337,6 +343,7 @@ fn clean_headers(headers: &mut ::http::HeaderMap) {
     }
     for name in [
         "pishoo-source-lib",
+        "pishoo-member-history",
         "connection",
         "keep-alive",
         "proxy-connection",

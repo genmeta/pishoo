@@ -37,33 +37,44 @@ pub(crate) fn capabilities_router(profile: IdentityProfile) -> Router {
             response
         }
     };
-    Router::new().route(
-        "/std/acl/permissions",
-        axum::routing::get(move |request: Request<Body>| {
-            let profile = profile.clone();
-            let details = form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
-                .any(|(key, value)| key == "details" && value == "1");
-            async move {
-                let result =
-                    tokio::task::spawn_blocking(move || permission_catalog(&profile, details))
-                        .await;
-                let mut response = match result {
-                    Ok(Ok(value)) => axum::Json(value).into_response(),
-                    Ok(Err(error)) => (error.status(), error.to_string()).into_response(),
-                    Err(error) => {
-                        (http::StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
-                    }
-                };
-                response.headers_mut().insert(
-                    http::header::CACHE_CONTROL,
-                    http::HeaderValue::from_static("no-store"),
-                );
-                response
-            }
-        })
-        .put(write.clone())
-        .delete(write),
-    )
+    Router::new()
+        .route(
+            "/std/acl/permissions/{*package}",
+            axum::routing::put(write.clone()),
+        )
+        .route(
+            "/std/acl/permissions",
+            axum::routing::get(move |request: Request<Body>| {
+                let profile = profile.clone();
+                let details =
+                    form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
+                        .any(|(key, value)| key == "details" && value == "1");
+                async move {
+                    let result =
+                        tokio::task::spawn_blocking(move || permission_catalog(&profile, details))
+                            .await;
+                    let mut response = match result {
+                        Ok(Ok(value)) => axum::Json(value).into_response(),
+                        Ok(Err(error)) => (error.status(), error.to_string()).into_response(),
+                        Err(error) => (http::StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                            .into_response(),
+                    };
+                    response.headers_mut().insert(
+                        http::header::CACHE_CONTROL,
+                        http::HeaderValue::from_static("no-store"),
+                    );
+                    response
+                        .headers_mut()
+                        .insert("pishoo-http-signatures", "1".parse().unwrap());
+                    response
+                        .headers_mut()
+                        .insert("pishoo-contact-resources", "1".parse().unwrap());
+                    response
+                }
+            })
+            .put(write.clone())
+            .delete(write),
+        )
 }
 
 pub(crate) fn permission_catalog(profile: &IdentityProfile, details: bool) -> Result<Value> {
@@ -165,13 +176,20 @@ async fn write_request(profile: IdentityProfile, request: Request<Body>) -> Resu
     if visitor.name() != local.name() || visitor.subject_id() != &subject {
         return Err(Error::Denied);
     }
-    let query = form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
-        .into_owned()
-        .collect::<Vec<_>>();
-    if query.len() != 1 || query[0].0 != "name" {
-        return Err(Error::BadRequest("exactly one Lib name is required".into()));
-    }
-    let name = query[0].1.clone();
+    let name = if let Some(package) = request.uri().path().strip_prefix("/std/acl/permissions/") {
+        if request.uri().query().is_some() {
+            return Err(Error::BadRequest("unexpected permissions query".into()));
+        }
+        package.to_owned()
+    } else {
+        let query = form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
+            .into_owned()
+            .collect::<Vec<_>>();
+        if query.len() != 1 || query[0].0 != "name" {
+            return Err(Error::BadRequest("exactly one Lib name is required".into()));
+        }
+        query[0].1.clone()
+    };
     crate::package::valid_id(&name)?;
     let method = request.method().clone();
     if method == Method::PUT

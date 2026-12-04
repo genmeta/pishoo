@@ -232,7 +232,19 @@ async fn handle(
     let visitor = visitor.ok_or(Error::Denied)?;
     // Recheck after accepting the body so revocation is visible to mutations.
     storage::authorize(&*database.lock().await, &target, &visitor)?;
-    let path = request.uri().path().to_owned();
+    let raw_path = request.uri().path();
+    let named = raw_path
+        .strip_prefix("/sys/admin/")
+        .map(|n| ("/sys/admin", n))
+        .or_else(|| {
+            raw_path
+                .strip_prefix("/sys/user/")
+                .map(|n| ("/sys/user", n))
+        });
+    let (path, name) = match named {
+        Some((root, name)) => (root.to_owned(), Some(storage::canonical(name)?)),
+        None => (raw_path.to_owned(), None),
+    };
     let builtin = matches!(
         path.as_str(),
         "/sys/version" | "/sys/info" | "/sys/admin" | "/sys/user" | "/sys/reload" | "/sys/restart"
@@ -240,7 +252,13 @@ async fn handle(
     if !builtin {
         return Err(Error::RouteNotFound);
     }
-    let method = request.method().clone();
+    let mut method = request.method().clone();
+    if name.is_some() && !matches!(method, Method::PUT | Method::DELETE) {
+        return Ok(allow("PUT, DELETE"));
+    }
+    if name.is_some() && method == Method::PUT {
+        method = Method::POST;
+    }
     let query = request.uri().query().map(str::to_owned);
     let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
         .await
@@ -248,10 +266,12 @@ async fn handle(
             Error::BadRequest("system request exceeds 1 MiB or body could not be read".into())
         })?;
     if query.is_some()
-        && !matches!(
-            (&method, path.as_str()),
-            (&Method::DELETE, "/sys/admin" | "/sys/user")
-        )
+        && (name.is_some()
+            || (path != "/sys/info"
+                && !matches!(
+                    (&method, path.as_str()),
+                    (&Method::DELETE, "/sys/admin" | "/sys/user")
+                )))
     {
         return Err(Error::BadRequest("unexpected query".into()));
     }
@@ -260,11 +280,22 @@ async fn handle(
     }
     let mut db = database.lock().await;
     storage::authorize(&db, &target, &visitor)?;
-    let body = if bytes.is_empty() {
+    let mut body = if bytes.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice(&bytes).map_err(|_| Error::BadRequest("invalid JSON".into()))?
     };
+    if let Some(name) = &name
+        && method == Method::POST
+    {
+        let object = body
+            .as_object_mut()
+            .ok_or_else(|| Error::BadRequest("expected JSON object".into()))?;
+        if object.contains_key("name") {
+            return Err(Error::BadRequest("name is supplied by the path".into()));
+        }
+        object.insert("name".into(), name.clone().into());
+    }
     let value = match path.as_str() {
         "/sys/version" => {
             if method != Method::GET {
@@ -276,18 +307,23 @@ async fn handle(
             if method != Method::GET {
                 return Ok(allow("GET"));
             }
-            json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"identity":target.name()})
+            let mut info = json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"identity":target.name()});
+            for (key, fields) in form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes()) {
+                if key != "include" {
+                    return Err(Error::BadRequest("unexpected info query".into()));
+                }
+                for field in fields.split(',') {
+                    match field {
+                        "administrators" | "admins" => info[field] = administrators(&db)?,
+                        "users" => info[field] = managed_users(&db, home)?,
+                        _ => return Err(Error::BadRequest("unknown info field".into())),
+                    }
+                }
+            }
+            info
         }
         "/sys/admin" => match method {
-            Method::GET => {
-                let rows = db
-                    .prepare("SELECT name,subject_id FROM administrator ORDER BY name")?
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                Value::Array(rows.into_iter().map(|(name,subject)| json!({"name":name,"subject_id":String::from_utf8_lossy(&subject)})).collect())
-            }
+            Method::GET => administrators(&db)?,
             Method::POST => {
                 let object = body
                     .as_object()
@@ -316,32 +352,31 @@ async fn handle(
                 json!({"name":name})
             }
             Method::DELETE => {
-                let name = delete_name(query.as_deref())?;
+                let name = match name {
+                    Some(name) => name,
+                    None => delete_name(query.as_deref())?,
+                };
                 db.execute("DELETE FROM administrator WHERE name=?1", [&name])?;
                 json!({"name":name,"deleted":true})
             }
             _ => return Ok(allow("GET, POST, DELETE")),
         },
         "/sys/user" => match method {
-            Method::GET => {
-                let mut rows = db
-                    .prepare("SELECT name,phase FROM managed_user ORDER BY name")?
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()?;
-                for profile in crate::server::local_profiles(home)? {
-                    rows.entry(profile.name().to_owned())
-                        .or_insert_with(|| "active".into());
-                }
-                Value::Array(
-                    rows.into_iter()
-                        .map(|(name, phase)| json!({"name":name,"phase":phase}))
-                        .collect(),
-                )
-            }
+            Method::GET => managed_users(&db, home)?,
             Method::POST => {
                 users::create(home, &mut db, body, dhttp::trust::DHTTP_ROOT_CA_DER).await?
             }
-            Method::DELETE => users::delete(home, &mut db, &delete_name(query.as_deref())?).await?,
+            Method::DELETE => {
+                users::delete(
+                    home,
+                    &mut db,
+                    &match name {
+                        Some(name) => name,
+                        None => delete_name(query.as_deref())?,
+                    },
+                )
+                .await?
+            }
             _ => return Ok(allow("GET, POST, DELETE")),
         },
         "/sys/reload" | "/sys/restart" => {
@@ -383,6 +418,32 @@ async fn handle(
         _ => return Err(Error::RouteNotFound),
     };
     Ok(axum::Json(value).into_response())
+}
+
+fn administrators(db: &Connection) -> Result<Value> {
+    let rows = db
+        .prepare("SELECT name,subject_id FROM administrator ORDER BY name")?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(Value::Array(rows.into_iter().map(|(name,subject)| json!({"name":name,"subject_id":String::from_utf8_lossy(&subject)})).collect()))
+}
+
+fn managed_users(db: &Connection, home: &DhttpHome) -> Result<Value> {
+    let mut rows = db
+        .prepare("SELECT name,phase FROM managed_user ORDER BY name")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()?;
+    for profile in crate::server::local_profiles(home)? {
+        rows.entry(profile.name().to_owned())
+            .or_insert_with(|| "active".into());
+    }
+    Ok(Value::Array(
+        rows.into_iter()
+            .map(|(name, phase)| json!({"name":name,"phase":phase}))
+            .collect(),
+    ))
 }
 
 fn delete_name(query: Option<&str>) -> Result<String> {

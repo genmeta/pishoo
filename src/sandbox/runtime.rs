@@ -873,7 +873,7 @@ impl Sandbox {
             let tasks = tasks.clone();
             async move {
                 if tasks.is_closed() { return; }
-                let outgoing = Outgoing::Granted { source: None, endpoint: endpoint.clone(), access, api };
+                let outgoing = Outgoing::Granted { profile: None, source: None, endpoint: endpoint.clone(), access, api };
                 if let Err(error) = Invocation::run(lib, endpoint.clone(), tasks, outgoing).await {
                     tracing::warn!(identity=endpoint.name(),lib=%id,%error,"background WASI run failed");
                 }

@@ -41,6 +41,36 @@ pub(super) fn outbound_request(db: &Connection, target: &str) -> Result<Option<V
     .map_err(storage)
 }
 
+pub(super) fn request_progress(db: &Connection, id: &str) -> Result<Value, Failure> {
+    db.query_row(
+        "SELECT target_name,state,min(local_deadline,coalesce(remote_deadline,local_deadline)),last_error FROM outbound_contact_request WHERE application_id=?1",
+        [id], |row| Ok(json!({"application_id":id,"target_name":row.get::<_,String>(0)?,
+            "status":row.get::<_,String>(1)?,"valid_before":row.get::<_,i64>(2)?,
+            "delivery_error":row.get::<_,Option<String>>(3)?})),
+    ).optional().map_err(storage)?.ok_or_else(|| fail(404, "outbound application not found"))
+}
+
+pub(super) fn cancel_request(db: &mut Connection, id: &str) -> Result<(), Failure> {
+    // The delivery worker takes its lease before the first remote operation. Once
+    // released, an attempted job always carries an error, receipt or terminal state.
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let deleted = tx.execute(
+        "DELETE FROM outbound_contact_request WHERE application_id=?1 AND state='queued'
+         AND lease_until IS NULL AND last_error IS NULL AND review_id IS NULL AND remote_deadline IS NULL
+         AND next_attempt_at=created_at AND updated_at=created_at", [id],
+    ).map_err(storage)?;
+    if deleted == 0 {
+        request_progress(&tx, id)?;
+        return Err(fail(
+            409,
+            "application delivery has started or its outcome is unknown",
+        ));
+    }
+    tx.commit().map_err(storage)
+}
+
 pub(super) fn expire_requests(db: &Connection) -> Result<(), Failure> {
     db.execute("UPDATE outbound_contact_request SET state='expired',lease_until=NULL,review_id=NULL,updated_at=?1,last_error='contact request expired'
         WHERE state IN ('queued','pending') AND min(local_deadline,coalesce(remote_deadline,local_deadline))<=?1",[now()]).map_err(storage)?;

@@ -188,6 +188,12 @@ pub(super) async fn install_store_packages(
             "installation requires 1 to 100 roots".into(),
         ));
     }
+    let config = crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let needs_plan=config.query_row("SELECT EXISTS(SELECT 1 FROM pkg_registry.package_active WHERE (name='std/comm/message' AND version='0.3.7') OR (name='std/comm/group' AND version='0.1.4')) AND EXISTS(SELECT 1 FROM acl.sqlite_master WHERE name='access_rules')",[],|r|r.get::<_,bool>(0))?;
+    let acl_revision = needs_plan
+        .then(|| super::communication_migration::revision(&config))
+        .transpose()?;
+    drop(config);
     let mut resolved = std::collections::HashMap::new();
     let mut roots = Vec::new();
     let mut unique = std::collections::BTreeSet::new();
@@ -325,6 +331,10 @@ pub(super) async fn install_store_packages(
             .any(|(root, _, _, wanted)| root == &id && wanted == &version)
         {
             proof["_requested"] = true.into();
+        }
+        proof.as_object_mut().unwrap().remove("_acl_revision");
+        if let Some(acl_revision) = acl_revision.as_ref() {
+            proof["_acl_revision"] = acl_revision.as_str().into();
         }
         resources.push((id, bytes, proof));
     }

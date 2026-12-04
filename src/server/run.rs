@@ -268,15 +268,34 @@ pub(super) async fn load_profile(
     {
         return Ok(None);
     }
-    // Existing hosting intent (including an old config) gets current defaults.
-    // Read-only success is the fast path; initialization never imports old settings.
-    let settings = crate::setup::config_database(
-        &profile,
-        &http::Method::GET,
-        &http::Uri::from_static("/std/sys/listen"),
-        None,
-    )
-    .or_else(|_| crate::configure(&profile, None, true))?;
+    // Only an absent current configuration or a recognized historical schema
+    // needs initialization. A read error on the current database is conclusive.
+    let path = profile.join(".volume/sys/setting/database");
+    let initialize = if path.try_exists()? {
+        let db = rusqlite::Connection::open_with_flags(
+            path.parent()
+                .expect("setting database has a parent")
+                .canonicalize()?
+                .join("database"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        matches!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+            0..=2
+        )
+    } else {
+        true
+    };
+    let settings = if initialize {
+        crate::configure(&profile, None, true)?
+    } else {
+        crate::setup::config_database(
+            &profile,
+            &http::Method::GET,
+            &http::Uri::from_static("/std/sys/listen"),
+            None,
+        )?
+    };
     if settings["listen"] == "off" {
         return Ok(None);
     }

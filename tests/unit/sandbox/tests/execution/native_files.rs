@@ -102,6 +102,7 @@ async fn native_files_real_wasm_scope_and_message_authorization() {
             },
             tasks.clone(),
             Outgoing::Granted {
+                profile: None,
                 source: None,
                 endpoint: endpoint.clone(),
                 access: access.clone(),
@@ -644,6 +645,7 @@ async fn native_files_real_wasm_scope_and_message_authorization() {
                         &handshake,
                         tasks.clone(),
                         Outgoing::Granted {
+                            profile: None,
                             source: None,
                             endpoint: endpoint.clone(),
                             access: access.clone(),
@@ -1013,6 +1015,7 @@ async fn native_files_explicit_pull_review_range_expiry_and_offline_copy() {
             },
             tasks.clone(),
             Outgoing::Granted {
+                profile: None,
                 source: None,
                 endpoint: endpoint.clone(),
                 access: access.clone(),

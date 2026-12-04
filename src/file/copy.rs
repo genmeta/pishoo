@@ -8,38 +8,55 @@ const MAX_IMPORT_BYTES: u64 = 1024 * 1024 * 1024;
 // This router is present only in the host's internal HTTP router. It is never
 // merged into the external service or exposed as a WASI filesystem preopen.
 pub(crate) fn library_router(root: std::path::PathBuf, endpoint: dhttp::Endpoint) -> Router {
-    Router::new().route(
-        "/std/file/library",
-        any(move |request: Request<Body>| {
-            let (root, endpoint) = (root.clone(), endpoint.clone());
-            async move {
-                let result = async {
+    let handler = move |request: Request<Body>| {
+        let (root, endpoint) = (root.clone(), endpoint.clone());
+        async move {
+            let result = async {
+                if request.uri().path().starts_with("/std/file/library/") {
+                    if request
+                        .extensions()
+                        .get::<Arc<crate::sandbox::Lib>>()
+                        .is_none()
+                        || request
+                            .extensions()
+                            .get::<access_control::Visitor>()
+                            .is_none()
+                    {
+                        return Err(fail(403, "trusted caller required for personal file"));
+                    }
+                } else {
                     crate::package::require_owner(&endpoint, &request)
                         .map_err(|_| fail(403, "owner required for personal copies"))?;
-                    let root = blocking(move || {
-                        let fd = rustix::fs::open(
-                            &root,
-                            rustix::fs::OFlags::RDONLY
-                                | rustix::fs::OFlags::DIRECTORY
-                                | rustix::fs::OFlags::NOFOLLOW
-                                | rustix::fs::OFlags::CLOEXEC,
-                            rustix::fs::Mode::empty(),
-                        )
-                        .map_err(|e| io(e.into()))?;
-                        Ok(Dir::from_std_file(std::fs::File::from(fd)))
-                    })
-                    .await?;
-                    if request.method() == Method::GET {
-                        read_library(root, request).await
-                    } else {
-                        save(root, request).await
-                    }
                 }
-                .await;
-                reply(result)
+                let root = blocking(move || {
+                    let fd = rustix::fs::open(
+                        &root,
+                        rustix::fs::OFlags::RDONLY
+                            | rustix::fs::OFlags::DIRECTORY
+                            | rustix::fs::OFlags::NOFOLLOW
+                            | rustix::fs::OFlags::CLOEXEC,
+                        rustix::fs::Mode::empty(),
+                    )
+                    .map_err(|e| io(e.into()))?;
+                    Ok(Dir::from_std_file(std::fs::File::from(fd)))
+                })
+                .await?;
+                if matches!(*request.method(), Method::GET | Method::HEAD) {
+                    read_library(root, request).await
+                } else {
+                    save(root, request).await
+                }
             }
-        }),
-    )
+            .await;
+            reply(result)
+        }
+    };
+    Router::new()
+        .route("/std/file/library", any(handler.clone()))
+        .route(
+            "/std/file/library/{*path}",
+            axum::routing::get(handler.clone()).head(handler),
+        )
 }
 
 pub(super) fn router(root: Arc<Dir>, library: Router) -> Router {
@@ -152,7 +169,7 @@ async fn copy(
     Ok(library.oneshot(output).await.expect("Router is infallible"))
 }
 
-async fn save(root: Dir, mut request: Request<Body>) -> Result<Response, Failure> {
+async fn save(root: Dir, request: Request<Body>) -> Result<Response, Failure> {
     if request.method() != Method::POST {
         return Err(fail(405, "save requires POST"));
     }
@@ -161,7 +178,21 @@ async fn save(root: Dir, mut request: Request<Body>) -> Result<Response, Failure
     let name = required(&q, "name")?.to_owned();
     let size = number(Some(required(&q, "size")?), "size")?;
     let digest = required(&q, "digest")?.to_owned();
-    if !valid_directory(&destination)
+    if !valid_directory(&destination) {
+        return Err(fail(400, "invalid personal directory"));
+    }
+    store_copy(root, destination, name, size, digest, request.into_body()).await
+}
+
+async fn store_copy(
+    root: Dir,
+    destination: String,
+    name: String,
+    size: u64,
+    digest: String,
+    mut body: Body,
+) -> Result<Response, Failure> {
+    if (!destination.is_empty() && !valid_directory(&destination))
         || !valid_filename(&name)
         || digest.len() != 64
         || !digest.bytes().all(|b| b.is_ascii_hexdigit())
@@ -187,7 +218,7 @@ async fn save(root: Dir, mut request: Request<Body>) -> Result<Response, Failure
     let mut file = tokio::fs::File::from_std(file);
     let mut count = 0u64;
     let mut hash = blake3::Hasher::new();
-    while let Some(frame) = request.body_mut().frame().await {
+    while let Some(frame) = body.frame().await {
         let data = frame
             .map_err(|_| fail(400, "copy interrupted"))?
             .into_data()
@@ -225,7 +256,7 @@ async fn save(root: Dir, mut request: Request<Body>) -> Result<Response, Failure
     .await?;
     drop(cleanup);
     Ok(
-        axum::Json(json!({"path":format!("{destination}/{stored}"),"size":size,"digest":digest}))
+        axum::Json(json!({"path":if destination.is_empty(){stored}else{format!("{destination}/{stored}")},"size":size,"digest":digest}))
             .into_response(),
     )
 }
@@ -251,7 +282,7 @@ fn personal_directory(root: &Dir, path: &str) -> Result<Dir, Failure> {
         .metadata()
         .map_err(io)?;
     let mut dir = root.try_clone().map_err(io)?;
-    for segment in path.split('/') {
+    for segment in path.split('/').filter(|s| !s.is_empty()) {
         let created = match dir.create_dir(segment) {
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
@@ -279,10 +310,26 @@ fn personal_directory(root: &Dir, path: &str) -> Result<Dir, Failure> {
 mod tests;
 
 async fn read_library(root: Dir, request: Request<Body>) -> Result<Response, Failure> {
-    let q = query(&request, &["path", "view", "version"])?;
-    let path = required(&q, "path")?.to_owned();
+    let resource = request.uri().path().strip_prefix("/std/file/library/");
+    let q = query(
+        &request,
+        if resource.is_some() {
+            &["version"][..]
+        } else {
+            &["path", "view", "version"]
+        },
+    )?;
+    let path = match resource {
+        Some(p) => percent_encoding::percent_decode_str(p)
+            .decode_utf8()
+            .map_err(|_| fail(400, "invalid library path"))?
+            .into_owned(),
+        None => required(&q, "path")?.to_owned(),
+    };
+
     let expected = q.get("version").cloned();
-    let info = q.get("view").is_some_and(|value| value == "meta");
+    let info =
+        request.method() == Method::HEAD || q.get("view").is_some_and(|value| value == "meta");
     // Imports use metadata to resume each range and request the digest at completion.
     let hash_contents = info && one(request.headers(), "prefer")? != Some("return=minimal");
     let (file,metadata)=blocking(move || {
@@ -316,6 +363,40 @@ async fn read_library(root: Dir, request: Request<Body>) -> Result<Response, Fai
         }
         Ok((file,metadata))
     }).await?;
+    if request.method() == Method::HEAD {
+        let mut response = StatusCode::OK.into_response();
+        for (field, value) in [
+            (
+                header::CONTENT_TYPE,
+                metadata["media_type"].as_str().unwrap().to_owned(),
+            ),
+            (header::CONTENT_LENGTH, metadata["size"].to_string()),
+            (
+                header::ETAG,
+                format!("\"{}\"", metadata["version"].as_str().unwrap()),
+            ),
+        ] {
+            response.headers_mut().insert(
+                field,
+                value
+                    .parse()
+                    .map_err(|_| fail(500, "invalid library metadata"))?,
+            );
+        }
+        response.headers_mut().insert(
+            "pishoo-file-metadata",
+            base64::engine::general_purpose::STANDARD
+                .encode(metadata.to_string())
+                .parse()
+                .unwrap(),
+        );
+        if let Some(digest) = metadata["digest"].as_str() {
+            response
+                .headers_mut()
+                .insert("pishoo-file-digest", digest.parse().unwrap());
+        }
+        return Ok(response);
+    }
     if info {
         return Ok(axum::Json(metadata).into_response());
     }
@@ -351,18 +432,174 @@ pub(crate) fn personal_files_router(root: std::path::PathBuf, endpoint: dhttp::E
         }),
     )
 }
+pub(crate) fn library_resources(
+    root: std::path::PathBuf,
+    endpoint: dhttp::Endpoint,
+    router: std::sync::Weak<std::sync::RwLock<Router>>,
+) -> Router {
+    let handler = move |request: Request<Body>| {
+        let (root, endpoint, router) = (root.clone(), endpoint.clone(), router.clone());
+        async move {
+            reply(if request.method() == Method::GET {
+                list_library(root, endpoint, request).await
+            } else {
+                save_attachment(root, endpoint, router, request).await
+            })
+        }
+    };
+    Router::new()
+        .route(
+            "/std/sys/files",
+            axum::routing::get(handler.clone()).post(handler.clone()),
+        )
+        .route(
+            "/std/sys/files/{*directory}",
+            axum::routing::get(handler.clone()).post(handler),
+        )
+}
+
+async fn save_attachment(
+    root: std::path::PathBuf,
+    endpoint: dhttp::Endpoint,
+    router: std::sync::Weak<std::sync::RwLock<Router>>,
+    request: Request<Body>,
+) -> Result<Response, Failure> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Attachment {
+        conversation: String,
+        file_id: String,
+        index: Option<u64>,
+    }
+    let directory = percent_encoding::percent_decode_str(
+        request
+            .uri()
+            .path()
+            .strip_prefix("/std/sys/files")
+            .unwrap()
+            .trim_start_matches('/'),
+    )
+    .decode_utf8()
+    .map_err(|_| fail(400, "invalid directory encoding"))?
+    .into_owned();
+    if !directory.is_empty() && !valid_directory(&directory) {
+        return Err(fail(400, "invalid personal directory"));
+    }
+    let handshake = request
+        .extensions()
+        .get::<dhttp::HandshakeSummary>()
+        .cloned()
+        .ok_or_else(|| fail(403, "verified caller required"))?;
+    let review = request.headers().get("if-reviewed").cloned();
+    let bytes = axum::body::to_bytes(request.into_body(), 16 * 1024)
+        .await
+        .map_err(|_| fail(400, "invalid copy request"))?;
+    let selection: Attachment =
+        serde_json::from_slice(&bytes).map_err(|_| fail(400, "invalid attachment selection"))?;
+    if selection.index == Some(0)
+        || !valid_id(&selection.file_id)
+            && !selection
+                .file_id
+                .strip_prefix("legacy-")
+                .is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0))
+    {
+        return Err(fail(400, "invalid attachment reference"));
+    }
+    let conversation = if let Some((owner, topic)) = selection.conversation.split_once("~#") {
+        if topic.is_empty() || topic.contains(['/', '%', '?', '#']) {
+            return Err(fail(400, "invalid group"));
+        }
+        format!(
+            "{}~%23{topic}",
+            crate::routes::identity_segment(owner, &[])
+                .map_err(|_| fail(400, "invalid group owner"))?
+        )
+    } else {
+        crate::routes::identity_segment(&selection.conversation, &["list", "history"])
+            .map_err(|_| fail(400, "invalid conversation"))?
+    };
+    let path = crate::routes::canonical_communication_path(&format!(
+        "/std/comm/message/{conversation}/file/{}",
+        selection.file_id
+    ))
+    .map_err(|_| fail(400, "invalid attachment"))?;
+    let mut source = Request::builder()
+        .uri(format!("https://{}{path}", endpoint.name()))
+        .extension(handshake)
+        .body(Body::empty())
+        .map_err(|_| fail(400, "invalid attachment path"))?;
+    if let Some(review) = review {
+        source.headers_mut().insert("if-reviewed", review);
+    }
+    let router = router
+        .upgrade()
+        .ok_or_else(|| fail(503, "workspace unavailable"))?
+        .read()
+        .map_err(|_| fail(503, "workspace unavailable"))?
+        .clone();
+    let source = router.oneshot(source).await.expect("Router is infallible");
+    if source.status() != StatusCode::OK {
+        return Ok(source);
+    }
+    let digest = one(source.headers(), "etag")?
+        .and_then(|v| v.strip_prefix("\"blake3-")?.strip_suffix('"'))
+        .ok_or_else(|| fail(502, "missing verified file digest"))?
+        .to_owned();
+    let size = number(one(source.headers(), "content-length")?, "content-length")?;
+    let encoded = one(source.headers(), "content-disposition")?
+        .and_then(|v| {
+            v.split(';')
+                .find_map(|s| s.trim().strip_prefix("filename*=UTF-8''"))
+        })
+        .ok_or_else(|| fail(502, "missing source filename"))?;
+    let name = percent_encoding::percent_decode_str(encoded)
+        .decode_utf8()
+        .map_err(|_| fail(502, "invalid source filename"))?
+        .into_owned();
+    let root = blocking(move || {
+        let fd = rustix::fs::open(
+            &root,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|e| io(e.into()))?;
+        Ok(Dir::from_std_file(std::fs::File::from(fd)))
+    })
+    .await?;
+    store_copy(root, directory, name, size, digest, source.into_body()).await
+}
 async fn list_library(
     root: std::path::PathBuf,
     endpoint: dhttp::Endpoint,
     request: Request<Body>,
 ) -> Result<Response, Failure> {
-    crate::package::require_owner(&endpoint, &request)
-        .map_err(|_| fail(403, "owner required for personal files"))?;
+    if !request.uri().path().starts_with("/std/sys/files") {
+        crate::package::require_owner(&endpoint, &request)
+            .map_err(|_| fail(403, "owner required for personal files"))?;
+    }
     if request.method() != Method::GET {
         return Err(fail(405, "file listing requires GET"));
     }
-    let query = query(&request, &["path", "limit", "cursor"])?;
-    let path = query.get("path").cloned().unwrap_or_default();
+    let modern = request.uri().path().strip_prefix("/std/sys/files");
+    let query = query(
+        &request,
+        if modern.is_some() {
+            &["limit", "cursor"][..]
+        } else {
+            &["path", "limit", "cursor"]
+        },
+    )?;
+    let path = match modern {
+        Some(tail) => percent_encoding::percent_decode_str(tail.trim_start_matches('/'))
+            .decode_utf8()
+            .map_err(|_| fail(400, "invalid directory encoding"))?
+            .into_owned(),
+        None => query.get("path").cloned().unwrap_or_default(),
+    };
+
     if !path.is_empty() && !valid_directory(&path) {
         return Err(fail(400, "invalid personal directory"));
     }

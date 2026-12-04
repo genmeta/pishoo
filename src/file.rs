@@ -21,7 +21,7 @@ use sha2::Digest;
 use tokio::io::AsyncWriteExt;
 mod checkpoint;
 mod copy;
-pub(crate) use copy::{library_router, personal_files_router};
+pub(crate) use copy::{library_resources, library_router, personal_files_router};
 mod sql;
 mod vfs;
 use checkpoint::Checkpoint;
@@ -479,6 +479,7 @@ pub(crate) fn router(root: Dir, library: Router) -> Router {
     };
     Router::new()
         .route(FILE, any(handler.clone()))
+        .route("/std/file/{id}", any(handler.clone()))
         .route(UPLOAD, any(handler))
         .merge(copies)
 }
@@ -502,27 +503,41 @@ async fn serve(root: Arc<Dir>, request: Request<Body>) -> Result<Response, Failu
     if upload && one(request.headers(), "tus-resumable")? != Some("1.0.0") {
         return Err(fail(412, "unsupported tus version"));
     }
-    if upload && method == Method::POST {
+    if (upload || request.uri().path() == FILE) && method == Method::POST {
         return create(root, request).await;
     }
-    let q = query(
-        &request,
-        if upload {
-            &["id"]
-        } else if method == Method::GET {
-            &["id", "view"]
-        } else {
-            &["id"]
-        },
-    )?;
-    let id = required(&q, "id")?.to_owned();
+    let resource = request
+        .uri()
+        .path()
+        .strip_prefix("/std/file/")
+        .filter(|_| !upload);
+    if resource.is_some()
+        && !matches!(
+            method,
+            Method::GET | Method::HEAD | Method::PATCH | Method::DELETE
+        )
+    {
+        return Err(fail(405, "method not allowed"));
+    }
+    let allowed: &[&str] = if resource.is_some() {
+        &[]
+    } else if !upload && method == Method::GET {
+        &["id", "view"]
+    } else {
+        &["id"]
+    };
+    let q = query(&request, allowed)?;
+    let id = match resource {
+        Some(segment) => segment.to_owned(),
+        None => required(&q, "id")?.to_owned(),
+    };
     if !valid_id(&id) {
         return Err(fail(400, "invalid id"));
     }
     if q.get("view").is_some_and(|v| v != "meta") {
         return Err(fail(400, "invalid view"));
     }
-    if upload && method == Method::DELETE {
+    if (upload || resource.is_some()) && method == Method::DELETE {
         let cleanup = root.clone();
         index(root, move |db| {
             let tx = db
@@ -543,6 +558,25 @@ async fn serve(root: Arc<Dir>, request: Request<Body>) -> Result<Response, Failu
     }
     let value = index(root.clone(), move |db| record(db, &id)).await?;
     progress(&value)?;
+    if resource.is_some() && method == Method::PATCH {
+        return patch(root, request, value).await;
+    }
+    if resource.is_some() && method == Method::HEAD {
+        let metadata = base64::engine::general_purpose::STANDARD.encode(fact(&value).to_string());
+        let mut response = if value.digest.is_none() {
+            StatusCode::OK.into_response()
+        } else {
+            download(root, request, value.clone()).await?
+        };
+        upload_headers(&mut response, &value);
+        response.headers_mut().insert(
+            "pishoo-file-metadata",
+            metadata
+                .parse()
+                .map_err(|_| fail(500, "invalid file metadata"))?,
+        );
+        return Ok(response);
+    }
     if upload {
         if method == Method::HEAD {
             let mut response = StatusCode::OK.into_response();
@@ -563,6 +597,7 @@ async fn serve(root: Arc<Dir>, request: Request<Body>) -> Result<Response, Failu
     download(root, request, value).await
 }
 async fn create(root: Arc<Dir>, mut request: Request<Body>) -> Result<Response, Failure> {
+    let resource = request.uri().path() == FILE;
     let q = query(&request, &["request_id", "directory"])?;
     let key = required(&q, "request_id")?.to_owned();
     let location = required(&q, "directory")?.to_owned();
@@ -649,9 +684,13 @@ async fn create(root: Arc<Dir>, mut request: Request<Body>) -> Result<Response, 
     let mut response = StatusCode::CREATED.into_response();
     response.headers_mut().insert(
         header::LOCATION,
-        format!("{UPLOAD}?id={}", value.id.as_str())
-            .parse()
-            .unwrap(),
+        (if resource {
+            format!("{FILE}/{}", value.id)
+        } else {
+            format!("{UPLOAD}?id={}", value.id)
+        })
+        .parse()
+        .unwrap(),
     );
     upload_headers(&mut response, &value);
     Ok(response)

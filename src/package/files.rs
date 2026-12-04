@@ -1769,6 +1769,22 @@ pub(super) fn install_packages(
         metadata["author_owner_hash"] = facts["author_owner_hash"].clone();
         metadata["package_sha256"] = proof["package_sha256"].clone();
         metadata["signer_leaf_fingerprint_sha256"] = facts["leaf_fingerprint_sha256"].clone();
+        if let Some(from) = tx
+            .query_row(
+                "SELECT version FROM pkg_registry.package_active WHERE name=?",
+                [name],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            super::communication_migration::transition(
+                &tx,
+                id,
+                &from,
+                version,
+                proof["_acl_revision"].as_str(),
+            )?;
+        }
         check_resource_identity(&metadata, id)?;
         check_name(&tx, id)?;
         let current = match version_metadata(&tx, id, Some(version)).or_else(|error| match error {
@@ -2032,6 +2048,13 @@ pub(super) fn install_packages(
         package_stage.sync_all()?;
         stages.push(package_stage);
     }
+    for lib in libs.values() {
+        super::access_migrations::validate_dependency(lib, |key| {
+            libs.get(key)
+                .or_else(|| sandbox.versions.get(key))
+                .map(AsRef::as_ref)
+        })?;
+    }
     let entry_names = changed
         .iter()
         .zip(&stages)
@@ -2230,6 +2253,21 @@ pub(super) fn activate_installed_version(
             }
             lib = Some(Arc::new(loaded));
         }
+    }
+    if let Some(candidate) = lib.as_deref() {
+        super::access_migrations::validate_dependency(candidate, |key| {
+            sandbox.versions.get(key).map(AsRef::as_ref)
+        })?;
+    }
+    if let Some(from) = tx
+        .query_row(
+            "SELECT version FROM pkg_registry.package_active WHERE name=?",
+            [package_name(id)],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        super::communication_migration::transition(&tx, id, &from, version, None)?;
     }
     tx.execute(
         r#"
@@ -3064,3 +3102,7 @@ mod test_support;
 pub(crate) use test_support::{
     disk_bytes, install_app, install_lib, install_package, installed_libs, remove_app, remove_lib,
 };
+
+#[cfg(test)]
+#[path = "../../tests/unit/package/files/preview_transition.rs"]
+mod preview_transition;

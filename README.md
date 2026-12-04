@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.9.2-1f6feb?style=flat-square" alt="Version 0.9.2">
+  <img src="https://img.shields.io/badge/version-0.9.3--preview.1-1f6feb?style=flat-square" alt="Version 0.9.3-preview.1">
   <img src="https://img.shields.io/badge/Rust-2024-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4c956c?style=flat-square" alt="Apache-2.0 license"></a>
 </p>
@@ -28,15 +28,15 @@ Pishoo takes its name from Pixiu (貔貅), an auspicious creature in ancient Chi
 Pishoo 0.9 uses per-identity SQLite configuration, name-based access control,
 and WASM components. See the [Pishoo documentation](https://docs.dhttp.net/en/docs/core-components/pishoo) for configuration and usage.
 
-The stable **0.9.2** release adds Linux packaging and OCSP startup fixes to
-0.9.2-preview.3. See the [release notes](CHANGELOG.md#092---2026-11-30).
+The local **0.9.3-preview.1** candidate implements signed forwarding, identity appointments and upgradeable communication permissions. Published Pishoo 0.9.2 is its upgrade baseline. [Candidate release notes](CHANGELOG.md#093-preview1---unreleased)
 
 ### Local development build
 
-Dependencies are resolved from Cargo.lock, including the crates.io release of daccess 0.2.0; no sibling checkouts are required. Use Rust 1.97.1, Bun 1.4.2 and Node.js 23.11.0 (the tested tool versions) on PATH, plus a native C/C++ build toolchain, then run:
+Place the matching local `pishoo` and `daccess` source trees in the same parent directory. This candidate's Cargo manifest resolves `../daccess`, whose crate version is 0.2.0. Its working tree supplies `AccessService::auth_scoped` and the resource-based ACL and review routes. The published 0.2.0 crate predates these interfaces. All acceptance builds, including the Linux and compatibility-removal builds, used paired source trees.
+
+A standalone distributable Cargo dependency requires publishing these daccess changes under a new version and updating the host manifest and lockfile, or pinning an accessible revision containing these changes. For the local candidate, use Rust 1.97.1 with a native C/C++ toolchain and run the following from the directory containing the two candidate source trees.
 
 ```sh
-git clone --branch v0.9.2 https://github.com/genmeta/pishoo.git
 cd pishoo
 cargo build --locked -p pishoo --bin pishoo
 cargo test --locked --workspace -- --test-threads=1
@@ -151,7 +151,7 @@ Local proxies support HTTP/3 WebSocket extended CONNECT (`:protocol=websocket`, 
 
 Database configuration is available over H3 through `GET/PATCH/DELETE /std/sys/listen` and `GET/PATCH/DELETE /std/sys/mount`. These resources and `/std/sys/pkg` operations use daccess's verified caller identity and method/path ACLs; explicitly authorized delegates can manage them without an additional identity-owner restriction. The listen resource returns only `{"listen":"internal"}` and accepts internal/external/all/off. The mount resource returns an array of location/proxy_pass rules; PATCH updates one rule and DELETE requires both query values to match. CLI uses `genmeta mount [--id NAME] [PATH URL]` and `genmeta unmount [--id NAME] PATH URL [--yes]`. Writes are transactional; the running process applies proxy and listen changes automatically.
 
-ACL management selects resources through query parameters: `/std/acl/access?api=PATH`, `/std/acl/allow?name=NAME`, `/std/acl/review?id=ID` for expired review deletion, and `/std/acl/status?id=ID`. Review lists use `/std/acl/review/list`; decisions still use `PATCH /std/acl/review` with a JSON body. Local contact submissions require the verified owner; authenticated outbound peer bindings use daccess internally, without contact HTTP PUT. The contact queue stores selected operation snapshots and persists the review ID, verified peer, method and operation path in schema v5, so a historical POST message selection is never reinterpreted as PUT. Pending jobs poll `/std/acl/status?id=ID` rather than replaying business calls. Denial or expiry ends that task without changing the contact relationship.
+ACL management selects resources through query parameters: `/std/acl/access?api=PATH`, `/std/acl/allow?name=NAME`, `/std/acl/review?id=ID` for expired review deletion, and `/std/acl/status?id=ID`. Review lists use `/std/acl/review/list`; decisions still use `PATCH /std/acl/review` with a JSON body. Local contact submissions require the verified workspace owner. A caller authorized to use forwarding can submit through the host’s self-forward route, which authenticates the inner request as that owner. Incoming peer applications remain bound to their authenticated applicant; authenticated outbound peer bindings use daccess internally, without contact HTTP PUT. The contact queue stores selected operation snapshots and persists the review ID, verified peer, method and operation path in schema v5, so a historical POST message selection is never reinterpreted as PUT. Pending jobs poll `/std/acl/status?id=ID` rather than replaying business calls. Denial or expiry ends that task without changing the contact relationship.
 
 `GET /std/acl/permissions` exposes installed Lib declarations. Owner-only PUT and DELETE with `?name=NAME` replace or remove declarations, preserving ACL rules. Package installation, updates, reinstallation, removal and HTTP writes call the same internal `permissions` operation. It receives the caller's SQLite transaction, replaces or deletes declarations, and leaves locking and commit/rollback to that caller; package files and registration retain the existing recovery mechanism. Profile 0.3.0 uses independent profile-field and avatar endpoints; Message 0.2.1 uses PUT for sending, receiving and retrying. Existing POST grants and approvals remain separate and do not authorize PUT.
 
@@ -159,11 +159,16 @@ Startup creates `.volume/sys/{setting,pkg,access,contact}/`, `lib/std/`, `app/`,
 
 Pishoo writes ACL defaults once when it initializes an identity authorization database. Authenticated identities may POST/GET `/std/contact` and GET `/std/acl/status`. Visitors may GET `/std/acl/permissions` and the `nickname`, `avatar`, `introduction`, and `permission` resources under `/std/profile`. GET requests for `/std/contact/list` and `/std/profile/permission/list` require permission from the owner. There is no defaults configuration file or provider exemption during installation. Access is managed in Workspace or with `genmeta access`; restarts and package installation never reapply defaults. ACL rules belong to the identity and are evaluated by path and method independently of package authors. Installation never rejects a package merely because matching rules exist. Uninstallation retains both ACL rules and business data without a backup; after explicit removal, a different signed author can be installed under the same name and the existing path rules continue to apply. Same-name cross-author replacement remains blocked while the old package is installed.
 
+Friend applications use `POST /std/contact/{peer}`. The host derives the applicant and recipient from the authenticated connection. The receiving workspace decides an application with `PATCH /std/contact/requests/{application_id}`, and its applicant can read the receipt at the same URL. Both endpoints accept the original Contact wire format on the collection route. The authenticated permission catalog advertises named Contact resources with the response header `Pishoo-Contact-Resources: 1`.
+
+Communication rules use the canonical short name of the peer or the complete group name in one URL segment, such as `POST /std/comm/message/zero.ai` or `PUT /std/comm/group/usopp.li~%23dev/member/zero.ai`. Full identity names disambiguate reserved literal routes such as `/std/comm/message/history.dhttp.net`. The host normalizes communication paths before dispatch and authorization. File reads and metadata checks have independent GET and HEAD permissions. Within an executing Lib, the host serves those operations on private native files at `/std/file/{id}` with the same range and ETag semantics as the original file reader. An invitation or a friendship grant never confers the ability to speak for the workspace owner.
+
+
 Existing daccess schema v0 databases are backed up through SQLite before the library upgrades them through schema v3. The older 0.8.2 `location_rule_sets/location_rules` format is unsupported and stops startup with the original database preserved; it is never silently replaced with new defaults. Missing, corrupt, incomplete, and unsupported databases are distinguished. Pishoo does not create identity credentials, `server.conf`, or an instance configuration file. Linux packages use `User=root` without setting `DHTTP_HOME`. Existing manual overrides remain authoritative; custom deployments can set them in `/etc/systemd/system/pishoo.service.d/`.
 
 `<identity-home>/<identity>/file/` is the personal file library. It has no static HTTP endpoint; explicit business actions copy verified content into it. `/std/file` is an internal per-Lib storage capability only. Ordinary `/file/*` paths still use configured proxies.
 
-The same-identity DHTTP forwarding route streams request bytes through the native request writer. Request trailers are currently unsupported: declared trailers are rejected before forwarding, and trailers discovered during upload cancel that upload. Response bodies and trailers retain their native streaming behavior.
+Authenticated callers with ACL permission for the forwarding method and path can forward requests using the workspace identity. Forward ACLs use canonical target names and communication resource paths. App HEAD responses include `pishoo-owner-subject` only when the authenticated caller matches the local owner name and subject. For pending approvals, `pishoo-review-hops` identifies the reviewing host by its distance from the browser-facing host, starting at zero. The DHTTP forwarding route streams request bytes through the native request writer. Request trailers are currently unsupported: declared trailers are rejected before forwarding, and trailers discovered during upload cancel that upload. Response bodies and trailers retain their native streaming behavior.
 
 ### Run
 

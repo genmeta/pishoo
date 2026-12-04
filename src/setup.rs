@@ -224,6 +224,14 @@ fn initialize_config(profile: &IdentityProfile) -> Result<()> {
             create_package_views(&tx, false)?;
             tx.commit()?;
         }
+        conn.execute_batch(include_str!("setup/sql/identity_delegation.sql"))?;
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM acl.sqlite_master WHERE name='access_rules')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            conn.execute_batch(include_str!("setup/sql/communication_grants.sql"))?;
+        }
         return Ok(());
     }
     if version != 0 {
@@ -238,6 +246,14 @@ fn initialize_config(profile: &IdentityProfile) -> Result<()> {
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(include_str!("setup/sql/schema.sql"))?;
+    tx.execute_batch(include_str!("setup/sql/identity_delegation.sql"))?;
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM acl.sqlite_master WHERE name='access_rules')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        tx.execute_batch(include_str!("setup/sql/communication_grants.sql"))?;
+    }
     tx.execute_batch(include_str!("package/schema.sql"))?;
     let package_version: i64 =
         tx.query_row("PRAGMA pkg_registry.user_version", [], |r| r.get(0))?;
