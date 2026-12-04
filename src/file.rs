@@ -375,8 +375,11 @@ async fn index<T: Send + 'static>(
 ) -> Result<T, Failure> {
     blocking(move || {
         vfs::with(root.clone(), |db| {
-            db.execute_batch(include_str!("file/sql/schema.sql"))
-                .map_err(storage)?;
+            let embedded = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                WHERE name='native_files' AND type='view')",[],|row|row.get::<_,bool>(0)).map_err(storage)?;
+            if !embedded {
+                db.execute_batch(include_str!("file/sql/schema.sql")).map_err(storage)?;
+            }
             migrate_index(&root, db)?;
             action(db)
         })

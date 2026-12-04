@@ -352,18 +352,20 @@ async fn dispatch(
     let person = name(resource)?;
     match method {
         Method::GET => {
-            let record = access
-                .find_contact_by_name(&person)
-                .await
-                .map_err(database_error)?;
-            if service.is_some() {
-                return Ok((200, person_identity(&record)?));
-            }
-            let shared = workspace || access::shared_detail(access, &visitor, resource).await?;
-            if !shared && (visitor.name() != person || visitor.subject_id() != &record.subject_id) {
+            let local_service = service.is_some();
+            let shared = !local_service
+                && (workspace || access::shared_detail(access, &visitor, resource).await?);
+            if !local_service && !shared && visitor.name() != person {
                 return Err(fail(403, "verified contact subject required"));
             }
-            Ok((200, contact_value(record, shared)?))
+            let record = access.find_contact_by_name(&person).await.map_err(database_error)?;
+            if local_service {
+                return Ok((200,person_identity(&record)?));
+            }
+            if !shared && visitor.subject_id() != &record.subject_id {
+                return Err(fail(403,"verified contact subject required"));
+            }
+            Ok((200,contact_value(record,shared)?))
         }
         Method::POST if service.is_none() && visitor.name() == person && visitor != owner => {
             let data: Incoming = if body.is_null() {
@@ -658,7 +660,6 @@ fn contact_value(record: access_control::ContactRecord, full: bool) -> Result<Va
         value["description"] = record.description.into();
         value["created_at"] = record.created_at.into();
         value["updated_at"] = record.updated_at.into();
-        value["incoming"] = (status == ContactStatus::Pending).into();
         value["requested_access"] = json!(record.requested_access);
         value["offers"] = json!(record.offers);
     }

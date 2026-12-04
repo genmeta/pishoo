@@ -71,7 +71,6 @@ pub(super) fn read(profile: &IdentityProfile, target: &str, kind: &str) -> Resul
                 item["kind"] = "name".into();
                 item["subject_id"] = json!(subject);
                 item["status"] = json!(status);
-                item["incoming"] = (status == access_control::ContactStatus::Pending).into();
                 item["class"] = row
                     .get::<_, Option<String>>(3)
                     .map_err(storage)?
