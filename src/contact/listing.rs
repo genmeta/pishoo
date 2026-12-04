@@ -33,8 +33,14 @@ pub(super) fn read(profile: &IdentityProfile, target: &str, kind: &str) -> Resul
     if !matches!(order.as_str(), "asc" | "desc") {
         return Err(fail(400, "invalid contact order"));
     }
+    // Resolve the profile root (macOS may expose it through /var) before
+    // asking SQLite to refuse symlinks within the access database path.
+    let root = profile
+        .path()
+        .canonicalize()
+        .map_err(|error| fail(500, format!("contact profile directory: {error}")))?;
     let mut db = Connection::open_with_flags(
-        profile.join(".volume/sys/access/database"),
+        root.join(".volume/sys/access/database"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(storage)?;
@@ -136,3 +142,7 @@ fn decode(row: &rusqlite::Row<'_>, column: usize) -> Result<Value, Failure> {
     serde_json::from_str(&row.get::<_, String>(column).map_err(storage)?)
         .map_err(|_| fail(500, "invalid contact permission snapshot"))
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/contact/listing.rs"]
+mod tests;
