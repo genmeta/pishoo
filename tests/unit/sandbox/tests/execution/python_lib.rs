@@ -9,9 +9,18 @@ use super::*;
 async fn jade_python_lib_executes_cpython_with_scoped_files_and_limits() {
     let package = std::env::var_os("PYTHON_LIB_PACKAGE").expect("set PYTHON_LIB_PACKAGE");
     let mut archive = zip::ZipArchive::new(std::fs::File::open(package).unwrap()).unwrap();
+    let versioned = archive.file_names().any(|name| name == "manifest.toml");
+    let (component, package_name) = if versioned {
+        (
+            "wasm/std/python.wasm",
+            "dev.genmeta.tech.dhttp.net/std/python",
+        )
+    } else {
+        ("backend.wasm", "dev.genmeta.tech.dhttp.net/python")
+    };
     let mut bytes = Vec::new();
     archive
-        .by_name("backend.wasm")
+        .by_name(component)
         .unwrap()
         .read_to_end(&mut bytes)
         .unwrap();
@@ -22,15 +31,7 @@ async fn jade_python_lib_executes_cpython_with_scoped_files_and_limits() {
         .unwrap();
     let runtime = Arc::new(WasmRuntime::new().unwrap());
     let data = root.path().join("python-data");
-    let lib = Arc::new(
-        Lib::load(
-            runtime,
-            "dev.genmeta.tech.dhttp.net/python".into(),
-            &bytes,
-            &data,
-        )
-        .unwrap(),
-    );
+    let lib = Arc::new(Lib::load(runtime, package_name.into(), &bytes, &data).unwrap());
     assert_eq!(lib.commands.len(), 1);
     let tasks = TaskTracker::new();
     let call = |value: Value, remote: dhttp::RemoteAuthority| {

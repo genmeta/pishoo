@@ -2,12 +2,16 @@
 name = "pishoo"
 description = "modern, secure, QUIC-powered web/proxy engine"
 homepage = "https://www.dhttp.net"
-version = "0.9.2"
+version = "0.9.3"
 edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"
 autobins = false
 default-run = "pishoo"
+
+[features]
+default = ["released-wire"]
+released-wire = []
 
 [dependencies]
 zip = { version = "6", default-features = false, features = ["deflate"] }
@@ -20,7 +24,7 @@ dhttp = { version = "0.7.1" }
 h3x = { version = "0.7.0" }
 dhttp-home = { version = "0.6.1" }
 qtls = { version = "0.1.0" }
-access_control = { package = "daccess", version = "0.2.0" }
+access_control = { package = "daccess", version = "=0.3.0" }
 axum = { version = "0.8", default-features = false, features = ["json", "query", "tokio"] }
 sea-orm = { version = "2", features = ["sqlx-sqlite", "runtime-tokio-rustls"] }
 rusqlite = { version = "0.32.1", features = ["bundled", "backup", "functions"] }

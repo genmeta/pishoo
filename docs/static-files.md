@@ -24,6 +24,16 @@ Profile avatars, retain the cache semantics supplied by their producer; proxies
 continue forwarding conditional and cache headers. Avatar caching and immediate
 display across Workspace refreshes require separate Profile/Workspace changes.
 
+## Precompressed App resources
+
+An App can ship `file.js.gz`, `file.mjs.gz` or `file.css.gz` beside its original
+file. When the client accepts gzip, Pishoo serves that companion through the
+original URL with `Content-Encoding: gzip` and the original media type. Both
+responses carry `Vary: Accept-Encoding`. Validators and lengths describe the
+selected file, including on conditional requests. Range GETs use the original
+file and retain their byte offsets. An App without companions continues serving
+its original files. Workspace generates its companions during the Vite build.
+
 ## Validators and conditions
 
 Responses carry a weak ETag derived from metadata of the opened file: device,

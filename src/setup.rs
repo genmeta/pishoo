@@ -157,7 +157,6 @@ fn initialize_config(profile: &IdentityProfile) -> Result<()> {
         ".volume/sys/setting",
         ".volume/sys/pkg",
         ".volume/sys/access",
-        ".volume/sys/contact",
     ] {
         let path = profile.join(name);
         match std::fs::DirBuilder::new().mode(0o700).create(&path) {
@@ -197,7 +196,6 @@ fn initialize_config(profile: &IdentityProfile) -> Result<()> {
             ("pkg_registry", "package"),
             ("pkg_registry", "package_dependency"),
             ("acl", "lib_capability"),
-            ("acl", "lib_capability_operation"),
         ] {
             if !conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {schema}.sqlite_master WHERE type='table' AND name=?1)"),[table],|r|r.get::<_,bool>(0))? {
                 return Err(Error::InvalidConfig("incomplete package registry schema".into()));
@@ -224,6 +222,25 @@ fn initialize_config(profile: &IdentityProfile) -> Result<()> {
             create_package_views(&tx, false)?;
             tx.commit()?;
         }
+        let merged: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('lib_capability','acl') WHERE name='operations')",
+            [], |row| row.get(0),
+        )?;
+        if !merged {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "ALTER TABLE acl.lib_capability ADD COLUMN operations TEXT NOT NULL DEFAULT '[]'
+                    CHECK (json_valid(operations) AND json_type(operations)='array');
+                 UPDATE acl.lib_capability AS c SET operations=(
+                    SELECT json_group_array(json_object('method',method,'path',path))
+                    FROM (SELECT method,path FROM acl.lib_capability_operation
+                          WHERE lib_name=c.lib_name AND capability_id=c.capability_id
+                          ORDER BY method,path));
+                 DROP TABLE acl.lib_capability_operation;",
+            )?;
+            tx.commit()?;
+        }
+        conn.execute_batch(include_str!("setup/sql/identity_delegation.sql"))?;
         return Ok(());
     }
     if version != 0 {
@@ -238,6 +255,7 @@ fn initialize_config(profile: &IdentityProfile) -> Result<()> {
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(include_str!("setup/sql/schema.sql"))?;
+    tx.execute_batch(include_str!("setup/sql/identity_delegation.sql"))?;
     tx.execute_batch(include_str!("package/schema.sql"))?;
     let package_version: i64 =
         tx.query_row("PRAGMA pkg_registry.user_version", [], |r| r.get(0))?;
@@ -338,9 +356,10 @@ CREATE TEMP VIEW installed_app AS SELECT * FROM app;
         };
         conn.execute_batch(&format!(
             "CREATE TEMP VIEW installed_permission AS
-             SELECT {identity} AS package,l.name,l.author,c.title,o.path,o.method
+             SELECT {identity} AS package,l.name,l.author,c.title,
+                    json_extract(o.value,'$.path') AS path,json_extract(o.value,'$.method') AS method
              FROM installed_lib l JOIN lib_capability c ON l.{lib_key}=c.{key}
-             LEFT JOIN lib_capability_operation o ON o.{key}=c.{key} AND o.capability_id=c.capability_id"
+             LEFT JOIN json_each(c.operations) AS o"
         ))?;
     }
     Ok(())

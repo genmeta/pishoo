@@ -37,7 +37,6 @@ fn root_initialization_repairs_identity_directories_and_existing_packages() {
             ".volume/sys/setting",
             ".volume/sys/pkg",
             ".volume/sys/access",
-            ".volume/sys/contact",
             ".volume/std",
             "lib",
             "lib/std",
@@ -232,7 +231,7 @@ async fn fresh_identity_initializes_native_databases_without_user_app_data() {
         5,
         "the profile card defaults only cover four reads and the preset exception"
     );
-    for table in ["contacts", "contact_applications", "access_reviews"] {
+    for table in ["contacts", "access_reviews"] {
         assert_eq!(
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
                 .get::<_, i64>(0))
@@ -412,7 +411,7 @@ async fn empty_access_file_and_abandoned_staging_do_not_lose_initial_rules() {
     ));
     assert_eq!(
         access_version(&profile.join(".volume/sys/access/database")).unwrap(),
-        Some(3)
+        Some(4)
     );
 }
 
@@ -468,55 +467,28 @@ async fn unsupported_access_formats_are_preserved_without_adding_tables() {
 }
 
 #[tokio::test]
-async fn old_access_versions_upgrade_structure_without_replacing_data_or_seeding_rules() {
+async fn published_access_version_upgrades_without_replacing_data_or_seeding_rules() {
     let root = tempfile::tempdir().unwrap();
-    for version in [0, 1] {
-        let profile = profile(root.path(), &format!("v{version}"));
+    {
+        let profile = profile(root.path(), "published");
         let subject = SubjectId::new(b"owner").unwrap();
-        let access = load_access(&profile, &subject).await.unwrap();
-        drop(access);
         let db = rusqlite::Connection::open(profile.join(".volume/sys/access/database")).unwrap();
+        db.execute_batch(include_str!("../../../fixtures/access/v3/schema.sql"))
+            .unwrap();
         db.execute_batch(
-            "PRAGMA journal_mode=WAL;
-            DROP TRIGGER access_reviews_policy_insert;
-            DROP TRIGGER access_reviews_policy_update;
-            DROP TRIGGER access_reviews_policy_delete;
-            DROP TRIGGER access_reviews_contact_update;
-            DROP TRIGGER access_reviews_contact_delete;
-            DROP TRIGGER access_reviews_contact_insert;
-            DROP INDEX access_reviews_once;
-            DROP INDEX access_reviews_pending_scope;
-            ALTER TABLE access_reviews DROP COLUMN remember;
-            ALTER TABLE access_reviews DROP COLUMN decided_at;
-            ALTER TABLE access_reviews DROP COLUMN grant_expires_at;
-            ALTER TABLE access_reviews DROP COLUMN consumed_at;
-            ALTER TABLE access_reviews DROP COLUMN invalidated_at;
-            DROP TRIGGER contacts_updated;
-            DROP TRIGGER contacts_inserted;
-            DROP TRIGGER contacts_delete_exact_rules;
-            DROP TABLE contact_deletions;
-            DROP INDEX contacts_updated_at;
-            CREATE TRIGGER contacts_delete_exact_rules AFTER DELETE ON contacts BEGIN
-                DELETE FROM access_rules WHERE grantee=OLD.name;
-            END;
-            DELETE FROM access_rules;
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
             INSERT INTO contacts(name,subject_id,alias,status,expired_after,updated_at,created_at)
                 VALUES('bob.dhttp.net',X'01','Bob',2,2000000000,100,100);
             INSERT INTO access_rules(method,api,effect,grantee_type,grantee,updated_at,created_at)
                 VALUES('POST','/std/contact','deny',2,'**',42,42);",
         )
         .unwrap();
-        if version == 0 {
-            db.execute_batch("DROP TABLE contact_applications").unwrap();
-        }
-        db.execute("UPDATE module SET version=?1", [version])
-            .unwrap();
         assert!(profile.join(".volume/sys/access/database-wal").exists());
 
         let reopened = load_access(&profile, &subject).await.unwrap();
         assert_eq!(
             access_version(&profile.join(".volume/sys/access/database")).unwrap(),
-            Some(3)
+            Some(4)
         );
         assert_eq!(
             db.query_row("SELECT name,alias,updated_at FROM contacts", [], |row| {
@@ -649,7 +621,6 @@ async fn native_resource_handles_keep_the_personal_account_owner() {
     let access = load_access(&profile, &SubjectId::new(b"owner").unwrap())
         .await
         .unwrap();
-    let contact = crate::contact::database(&profile).unwrap();
     let mut log = open_access_log(&profile).unwrap();
     writeln!(log, "owned access log").unwrap();
     cache_ocsp(&profile, b"cached response").unwrap();
@@ -658,7 +629,6 @@ async fn native_resource_handles_keep_the_personal_account_owner() {
         profile.path().to_path_buf(),
         profile.join(".volume/sys/setting/database"),
         profile.join(".volume/sys/access/database"),
-        profile.join(".volume/sys/contact/database"),
         profile.join("log/access.log"),
         profile.ocsp_path(),
     ] {
@@ -670,35 +640,7 @@ async fn native_resource_handles_keep_the_personal_account_owner() {
             path.display()
         );
     }
-    drop((contact, access, log));
-}
-
-#[test]
-fn contact_database_links_do_not_modify_external_files() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-    let root = tempfile::tempdir().unwrap();
-    let profile = profile(root.path(), "alice");
-    let outside = root.path().join("outside.db");
-    std::fs::write(&outside, b"external database bytes").unwrap();
-    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o640)).unwrap();
-    let original = outside.metadata().unwrap();
-    for hardlink in [false, true] {
-        let path = profile.join(".volume/sys/contact/database");
-        if hardlink {
-            std::fs::hard_link(&outside, &path).unwrap();
-        } else {
-            symlink(&outside, &path).unwrap();
-        }
-        assert!(crate::contact::database(&profile).is_err());
-        let metadata = outside.metadata().unwrap();
-        assert_eq!(std::fs::read(&outside).unwrap(), b"external database bytes");
-        assert_eq!(metadata.mode(), original.mode());
-        assert_eq!(
-            (metadata.uid(), metadata.gid()),
-            (original.uid(), original.gid())
-        );
-        std::fs::remove_file(path).unwrap();
-    }
+    drop((access, log));
 }
 
 #[tokio::test]
@@ -768,7 +710,6 @@ async fn root_personal_home_repairs_initially_root_owned_native_resources() {
     let access = load_access(&profile, &SubjectId::new(b"owner").unwrap())
         .await
         .unwrap();
-    let contact = crate::contact::database(&profile).unwrap();
     let mut log = open_access_log(&profile).unwrap();
     writeln!(log, "owned access log").unwrap();
     cache_ocsp(&profile, b"owned cached response").unwrap();
@@ -782,7 +723,6 @@ async fn root_personal_home_repairs_initially_root_owned_native_resources() {
         ".volume/sys/setting/database",
         ".volume/sys/pkg/database",
         ".volume/sys/access/database",
-        ".volume/sys/contact/database",
         "log/access.log",
     ] {
         let metadata = profile.join(relative).metadata().unwrap();
@@ -792,7 +732,7 @@ async fn root_personal_home_repairs_initially_root_owned_native_resources() {
             "{relative}"
         );
     }
-    for service in ["setting", "pkg", "access", "contact"] {
+    for service in ["setting", "pkg", "access"] {
         for name in ["database-wal", "database-shm", "database-journal"] {
             let path = profile.join(format!(".volume/sys/{service}/{name}"));
             if let Ok(metadata) = path.metadata() {
@@ -847,7 +787,7 @@ async fn root_personal_home_repairs_initially_root_owned_native_resources() {
     );
     assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
     assert_eq!(std::fs::read(outside).unwrap(), b"untouched");
-    drop((config, contact, access, log));
+    drop((config, access, log));
 }
 
 #[test]
@@ -878,7 +818,7 @@ fn legacy_service_layout_preserves_wal_data_without_reinterpreting_app_contents(
     )
     .unwrap();
     let mut writers = Vec::new();
-    for service in ["access", "contact"] {
+    for service in ["access"] {
         let db = rusqlite::Connection::open(profile.join(format!("db/{service}.db"))).unwrap();
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE saved(value TEXT); INSERT INTO saved VALUES('committed WAL');").unwrap();
         writers.push(db);
@@ -905,7 +845,7 @@ fn legacy_service_layout_preserves_wal_data_without_reinterpreting_app_contents(
         std::fs::read(profile.join("app/signed/public/index.html")).unwrap(),
         b"signed page"
     );
-    for (service, writer) in ["access", "contact"].into_iter().zip(&writers) {
+    for (service, writer) in ["access"].into_iter().zip(&writers) {
         let migrated =
             rusqlite::Connection::open(profile.join(format!(".volume/sys/{service}/database")))
                 .unwrap();
@@ -921,7 +861,7 @@ fn legacy_service_layout_preserves_wal_data_without_reinterpreting_app_contents(
     }
     // Reopening must not overwrite already migrated native databases.
     initialize_directories(&profile).unwrap();
-    for service in ["access", "contact"] {
+    for service in ["access"] {
         let migrated =
             rusqlite::Connection::open(profile.join(format!(".volume/sys/{service}/database")))
                 .unwrap();

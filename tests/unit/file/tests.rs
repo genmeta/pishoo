@@ -115,6 +115,7 @@ async fn resume_digest_idempotence_and_immutable_completion() {
     assert_eq!(conflict.status(), 409);
     for (a, b) in [(0, 17), (17, 1024), (1024, 6001), (6001, data.len())] {
         let r = put(&api, &id, a as u64, &data[a..b]).await;
+        assert!(!r.headers().contains_key("pishoo-file-metadata"));
         assert_eq!(
             r.status(),
             204,
@@ -130,6 +131,30 @@ async fn resume_digest_idempotence_and_immutable_completion() {
         put(&api, &id, data.len() as u64, b"more").await.status(),
         409
     );
+    let resource = format!("{FILE}/{id}");
+    let head = call(&api, "HEAD", &resource, &[], Body::empty()).await;
+    assert_eq!(head.status(), 200);
+    let tagged = head.headers()[header::ETAG].clone();
+    assert!(
+        head.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+    let partial = call(
+        &api,
+        "GET",
+        &resource,
+        &[("range", "bytes=1-2".into())],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(partial.status(), 206);
+    assert_eq!(partial.headers()[header::ETAG], tagged);
+    let bytes = partial.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], &data[1..=2]);
     let response = call(&api, "GET", &format!("{FILE}?id={id}"), &[], Body::empty()).await;
     assert_eq!(response.status(), 200);
     assert_eq!(
@@ -142,6 +167,74 @@ async fn resume_digest_idempotence_and_immutable_completion() {
             .as_ref(),
         data
     );
+}
+#[tokio::test]
+async fn resource_patch_receipt_matches_head_only_after_committing_the_chunk() {
+    let (_dir, api) = setup();
+    let id = make(&api, "receipt", 6).await;
+    let path = format!("{FILE}/{id}");
+    for (offset, data) in [(0, b"abc"), (3, b"def")] {
+        let response = call(
+            &api,
+            "PATCH",
+            &path,
+            &[
+                ("content-type", "application/offset+octet-stream".into()),
+                ("upload-offset", offset.to_string()),
+            ],
+            data.to_vec(),
+        )
+        .await;
+        assert_eq!(response.status(), 204);
+        assert_eq!(
+            response.headers()["upload-offset"],
+            (offset + 3).to_string()
+        );
+        assert_eq!(response.headers()["upload-length"], "6");
+        let metadata = response.headers()["pishoo-file-metadata"].clone();
+        assert!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+        let head = call(&api, "HEAD", &path, &[], Body::empty()).await;
+        assert_eq!(head.status(), 200);
+        assert_eq!(metadata, head.headers()["pishoo-file-metadata"]);
+        let raw = STANDARD.decode(metadata.as_bytes()).unwrap();
+        let value: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(value["id"], id);
+        assert_eq!(value["name"], "测试.txt");
+        assert_eq!(value["media_type"], "text/plain");
+        assert_eq!(value["size"], 6);
+        assert_eq!(value["offset"], offset + 3);
+        if offset == 0 {
+            assert!(value["digest"].is_null());
+            assert!(value["expires_at"].is_string());
+            let conflict = call(
+                &api,
+                "PATCH",
+                &path,
+                &[
+                    ("content-type", "application/offset+octet-stream".into()),
+                    ("upload-offset", "0".into()),
+                ],
+                data.to_vec(),
+            )
+            .await;
+            assert_eq!(conflict.status(), 409);
+            assert!(!conflict.headers().contains_key("pishoo-file-metadata"));
+        } else {
+            assert_eq!(
+                value["digest"],
+                blake3::hash(b"abcdef").to_hex().to_string()
+            );
+            assert!(value["expires_at"].is_null());
+        }
+    }
 }
 #[tokio::test]
 async fn zero_byte_file_has_digest_without_patch() {
@@ -160,6 +253,7 @@ async fn checksum_failure_does_not_advance_and_sha1_sha256_work() {
     let (_d, api) = setup();
     let id = make(&api, "checksums", 6).await;
     for (algorithm, checksum, status) in [
+        ("sha1", vec![0; 20], 460),
         ("sha256", vec![0; 32], 460),
         ("sha1", sha1::Sha1::digest(b"abc").to_vec(), 204),
     ] {
@@ -1201,3 +1295,6 @@ async fn aborted_attachment_handler_retains_sqlite_lock_until_index_closes() {
     closed_rx.await.unwrap();
     assert!(!volume.join("database.lock").exists());
 }
+
+#[path = "committed.rs"]
+mod committed_prefix;

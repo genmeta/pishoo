@@ -1,33 +1,20 @@
-//! Native contact collections and outbound delivery; daccess owns relationships and ACL.
+//! Contact resources on the identity's Access database.
 use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use access_control::AccessService;
+use access_control::{AccessService, ContactStatus, NewContact, SubjectId, Visitor};
 use axum::{Router, body::Body, response::IntoResponse};
 use dhttp_home::identity::IdentityProfile;
 use http::{Method, Request, StatusCode};
-use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 mod access;
 mod capabilities;
 mod delivery;
 mod directory;
 mod listing;
-mod storage;
-
-pub(crate) use delivery::contact_jobs;
-pub(crate) use storage::database;
-
-use self::{
-    access::contact,
-    capabilities::selected,
-    delivery::remote,
-    storage::{expire_requests, outbound_request, storage},
-};
 
 type Failure = (u16, String);
 
@@ -37,11 +24,7 @@ fn now() -> i64 {
         .unwrap_or_default()
         .as_secs() as i64
 }
-fn random_id() -> Result<String, Failure> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| fail(500, e.to_string()))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
+
 fn fail(status: u16, message: impl Into<String>) -> Failure {
     (status, message.into())
 }
@@ -108,580 +91,583 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, Failure> {
         .ok_or_else(|| fail(400, format!("invalid {key}")))
 }
 
-fn project_contact(mut contact: Value, draft: &Value) -> Value {
-    if !contact.is_null()
-        && (draft["_contact_id"] != contact["id"]
-            || draft["_contact_subject"] != contact["subject_id"])
-    {
-        return contact;
+fn database_error(error: sea_orm::DbErr) -> Failure {
+    match error {
+        sea_orm::DbErr::RecordNotFound(_) => fail(404, error.to_string()),
+        sea_orm::DbErr::RecordNotUpdated => fail(409, error.to_string()),
+        sea_orm::DbErr::Type(_) => fail(400, error.to_string()),
+        _ => fail(500, error.to_string()),
     }
-    if contact.is_null() {
-        contact = json!({"kind":"name","id":null,"name":draft["target_name"],"subject_id":null,"alias":null,"class":"Human",
-            "description":draft["description"],"status":"pending","incoming":false,
-            "created_at":draft["created_at"],"updated_at":draft["updated_at"],"valid_before":draft["valid_before"],
-            "requested_access":{},"granted_access":{},"offers":{}});
-    }
-    contact["updated_at"] = contact["updated_at"]
-        .as_i64()
-        .unwrap_or(0)
-        .max(draft["updated_at"].as_i64().unwrap_or(0))
-        .into();
-    contact["application_id"] = draft["application_id"].clone();
-    contact["delivery_status"] = draft["status"].clone();
-    contact["delivery_error"] = draft["error_message"].clone();
-    contact
+}
+
+fn is_standard(service: &str) -> bool {
+    service.split_once('/').is_some_and(|(author, package)| {
+        crate::package::is_standard_author(author) && package.starts_with("std/")
+    })
 }
 
 pub(crate) fn contact_router(
-    contact_db: Arc<std::sync::Mutex<rusqlite::Connection>>,
     profile: IdentityProfile,
     endpoint: dhttp::Endpoint,
     access: Arc<AccessService>,
 ) -> Router {
-    crate::routes::access_router(access.clone()).layer(axum::middleware::from_fn(
-        move |request: Request<Body>, next: axum::middleware::Next| {
-            let contact_db = contact_db.clone();
-            let (profile, endpoint, access) = (profile.clone(), endpoint.clone(), access.clone());
-            async move {
-                let path = request.uri().path();
-                if !((path == "/std/contact"
-                    && matches!(
-                        *request.method(),
-                        Method::GET | Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-                    ))
-                    || path == "/std/contact/list" && *request.method() == Method::GET)
-                {
-                    return next.run(request).await;
-                }
-                let result = dispatch(contact_db, profile, endpoint, access, request).await;
-                let mut response = match result {
-                    Ok((204, _)) => StatusCode::NO_CONTENT.into_response(),
-                    Ok((status, value)) => {
-                        (StatusCode::from_u16(status).unwrap(), axum::Json(value)).into_response()
+    crate::routes::access_router(access.clone())
+        .route(
+            "/std/contact/{name}",
+            axum::routing::any(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
+        .layer(axum::middleware::from_fn(
+            move |request: Request<Body>, next: axum::middleware::Next| {
+                let (profile, endpoint, access) =
+                    (profile.clone(), endpoint.clone(), access.clone());
+                async move {
+                    let path = request.uri().path();
+                    if path != "/std/contact" && !path.starts_with("/std/contact/") {
+                        return next.run(request).await;
                     }
-                    Err((status, message)) => (
-                        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                        axum::Json(json!({"error":message})),
-                    )
-                        .into_response(),
-                };
-                response
-                    .headers_mut()
-                    .insert(http::header::CACHE_CONTROL, "no-store".parse().unwrap());
-                response
-            }
-        },
-    ))
+                    let result = dispatch(&profile, &endpoint, &access, request).await;
+                    let mut response = match result {
+                        Ok((204, _)) => StatusCode::NO_CONTENT.into_response(),
+                        Ok((status, value)) => {
+                            let tag = directory::etag(&value);
+                            let mut response =
+                                (StatusCode::from_u16(status).unwrap(), axum::Json(value))
+                                    .into_response();
+                            if let Some(tag) = tag {
+                                response
+                                    .headers_mut()
+                                    .insert(http::header::ETAG, tag.parse().unwrap());
+                            }
+                            response
+                        }
+                        Err((status, message)) => {
+                            let status = StatusCode::from_u16(status)
+                                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                            (status, axum::Json(json!({"error":message}))).into_response()
+                        }
+                    };
+                    response
+                        .headers_mut()
+                        .insert(http::header::CACHE_CONTROL, "no-store".parse().unwrap());
+                    response
+                }
+            },
+        ))
 }
 
 async fn dispatch(
-    contact_db: Arc<std::sync::Mutex<rusqlite::Connection>>,
-    profile: IdentityProfile,
-    endpoint: dhttp::Endpoint,
-    access: Arc<AccessService>,
+    profile: &IdentityProfile,
+    endpoint: &dhttp::Endpoint,
+    access: &Arc<AccessService>,
     request: Request<Body>,
 ) -> Result<(u16, Value), Failure> {
+    let owner = access::owner(endpoint)?;
     let visitor = request
         .extensions()
-        .get::<access_control::Visitor>()
-        .cloned();
-    let verified_owner = access::owner(&endpoint)?;
+        .get::<Visitor>()
+        .cloned()
+        .ok_or_else(|| fail(403, "verified caller required"))?;
     let service = request
         .extensions()
         .get::<Arc<crate::sandbox::Lib>>()
-        .map(|lib| {
-            let subject = lib.author_owner_hash.clone().unwrap_or_else(|| {
-                String::from_utf8_lossy(verified_owner.subject_id().as_bytes()).into_owned()
-            });
-            (lib.id.clone(), subject)
-        });
-    let owner = visitor.as_ref().is_some_and(|v| {
-        v.name() == verified_owner.name() && v.subject_id() == verified_owner.subject_id()
-    });
+        .map(|lib| lib.id.clone());
+    let represented = request
+        .extensions()
+        .get::<crate::routes::signatures::Verified>()
+        .is_some_and(|proof| proof.0["represented"] == owner.name());
+    let workspace = service.is_none() && (visitor == owner || represented);
     let method = request.method().clone();
-    if matches!(
-        method,
-        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    ) && request
-        .headers()
-        .get("sec-fetch-site")
-        .is_some_and(|v| v == "cross-site")
+    if method != Method::GET
+        && request
+            .headers()
+            .get("sec-fetch-site")
+            .is_some_and(|v| v == "cross-site")
     {
         return Err(fail(403, "cross-origin request denied"));
     }
-    let target = request.uri().path_and_query().unwrap().as_str().to_owned();
-    let path = request.uri().path().to_owned();
-    let request_query = request.uri().query().unwrap_or("").to_owned();
-    let bytes = axum::body::to_bytes(
-        request.into_body(),
-        if matches!(
-            method,
-            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-        ) && path == "/std/contact"
-        {
-            65536
-        } else {
-            0
-        },
-    )
-    .await
-    .map_err(|_| fail(400, "invalid request body"))?;
-    let native = |method: Method, uri: String, body: Option<Value>| {
-        let access = access.clone();
-        let visitor = visitor.clone();
-        async move {
-            let mut request = Request::builder()
-                .method(method)
-                .uri(uri)
-                .header("content-type", "application/json")
-                .body(Body::from(body.map_or_else(Vec::new, |value| {
-                    serde_json::to_vec(&value).unwrap()
-                })))
-                .map_err(|error| fail(500, error.to_string()))?;
-            if let Some(visitor) = visitor {
-                request.extensions_mut().insert(visitor);
-            }
-            let response = crate::routes::access_router(access)
-                .oneshot(request)
-                .await
-                .unwrap();
-            let status = response.status().as_u16();
-            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-                .await
-                .map_err(|error| fail(500, error.to_string()))?;
-            if !(200..300).contains(&status) {
-                return Err(fail(status, String::from_utf8_lossy(&bytes).into_owned()));
-            }
-            Ok((
-                status,
-                if bytes.is_empty() {
-                    Value::Null
-                } else {
-                    serde_json::from_slice(&bytes)
-                        .map_err(|_| fail(500, "invalid contact response"))?
-                },
-            ))
-        }
-    };
-    if method == Method::GET
-        && path == "/std/contact"
-        && let Some(id) = parameter(&target, "application_id")?
-    {
-        if form_urlencoded::parse(request_query.as_bytes()).count() != 1
-            || id.len() != 64
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(fail(400, "invalid application_id"));
-        }
-        let applicant = visitor
-            .as_ref()
-            .ok_or_else(|| fail(403, "verified applicant required"))?;
-        return Ok((
-            200,
-            access::receipt(&access, &verified_owner, applicant, &id).await?,
-        ));
-    }
-    if path == "/std/contact" && method == Method::PUT {
-        let doc: Value = serde_json::from_slice(&bytes).map_err(|_| fail(400, "invalid JSON"))?;
-        return Ok((
-            200,
-            directory::put(&access, &doc, service.as_ref(), now()).await?,
-        ));
-    }
-    if path == "/std/contact"
-        && method == Method::GET
-        && service.is_some()
-        && let Some(target) = parameter(&target, "name")?
-        && !target.contains('#')
-        && visitor
-            .as_ref()
-            .is_none_or(|person| person.name() != name(&target).unwrap_or_default())
-    {
-        let target = name(&target)?;
-        let contact = access
-            .find_contact_by_name(&target)
-            .await
-            .map_err(|error| fail(404, error.to_string()))?;
-        let status = access_control::ContactStatus::try_from(contact.status)
-            .map_err(|_| fail(500, "invalid contact status"))?;
-        return Ok((
-            200,
-            json!({"name":contact.name,"status":status,"subject_id":String::from_utf8_lossy(contact.subject_id.as_bytes())}),
-        ));
-    }
-    let directory_target = parameter(&target, "name")?.filter(|name| name.contains("~#"));
-    if path == "/std/contact"
-        && let Some(target) = directory_target
-    {
-        if service.is_some() || !owner {
-            if method != Method::GET {
-                return Err(fail(403, "verified owner required"));
-            }
-            let source = service
-                .as_ref()
-                .ok_or_else(|| fail(403, "verified owner required"))?;
-            if !source.0.split_once('/').is_some_and(|(author, package)| {
-                crate::package::is_standard_author(author) && package.starts_with("std/")
-            }) {
-                return Err(fail(403, "local standard service required"));
-            }
-        }
-        let mut value = match method {
-            Method::GET => directory::entry(access.database(), &target).await?,
-            Method::PATCH => {
-                let doc = serde_json::from_slice(&bytes).map_err(|_| fail(400, "invalid JSON"))?;
-                directory::patch(&access, &target, &doc, now()).await?
-            }
-            Method::DELETE => return Err(fail(405, "use Group to leave a group")),
-            _ => return Err(fail(405, "method not allowed")),
-        };
-        if service
-            .as_ref()
-            .is_some_and(|(id, _)| !owner || !directory::is_group_provider(id))
-        {
-            value.as_object_mut().unwrap().remove("alias");
-        }
-        return Ok((200, value));
-    }
-    if method == Method::PATCH {
-        return native(
-            method,
-            target,
-            Some(serde_json::from_slice(&bytes).map_err(|_| fail(400, "invalid JSON"))?),
-        )
-        .await;
-    }
-    let kind = parameter(&target, "kind")?.unwrap_or_else(|| "name".into());
-    if !["name", "group", "all"].contains(&kind.as_str()) {
-        return Err(fail(400, "invalid contact kind"));
-    }
-    if kind != "name" && (!owner || service.is_some()) {
-        return Err(fail(403, "verified owner required"));
-    }
-    let manager = if let Some(visitor) = &visitor {
-        matches!(
-            access
-                .auth(
-                    access_control::Headers {
-                        method: Method::GET,
-                        path: "/std/contact/list".into(),
-                        fields: http::HeaderMap::new()
-                    },
-                    Some(visitor.name()),
-                    Some(visitor.subject_id())
-                )
-                .await
-                .map_err(|error| fail(500, error.to_string()))?,
-            access_control::AuthResult::Allowed
-        )
+    let uri = request.uri().clone();
+    let target = uri.path_and_query().unwrap().as_str();
+    let tag = request
+        .headers()
+        .get("if-match")
+        .and_then(|header| header.to_str().ok())
+        .map(str::to_owned);
+    let bytes = axum::body::to_bytes(request.into_body(), 65536)
+        .await
+        .map_err(|_| fail(400, "invalid contact body"))?;
+    let body = if bytes.is_empty() {
+        Value::Null
     } else {
-        false
+        serde_json::from_slice(&bytes).map_err(|_| fail(400, "invalid contact JSON"))?
     };
-    if method == Method::GET {
-        if !manager {
-            return native(method, target, None).await;
+    if uri.path() == "/std/contact/list" && method == Method::GET {
+        let kind = parameter(target, "kind")?.unwrap_or_else(|| "name".into());
+        if !matches!(kind.as_str(), "name" | "group" | "all") {
+            return Err(fail(400, "invalid contact kind"));
         }
-        if path == "/std/contact" {
-            let name =
-                name(&parameter(&target, "name")?.ok_or_else(|| fail(400, "name is required"))?)?;
-            let draft = tokio::task::spawn_blocking(move || {
-                let db = contact_db
-                    .lock()
-                    .map_err(|_| fail(500, "contact database lock poisoned"))?;
-                outbound_request(&db, &name)
-            })
-            .await
-            .map_err(|e| fail(500, e.to_string()))??;
-            let response = native(Method::GET, target, None)
-                .await
-                .map(|(status, mut value)| {
-                    value["kind"] = "name".into();
-                    (status, value)
-                });
-            return match (response, draft.as_ref()) {
-                (Ok((status, value)), Some(draft)) => Ok((status, project_contact(value, draft))),
-                (Err((404, _)), Some(draft)) if draft["_contact_id"].is_null() => {
-                    Ok((200, project_contact(Value::Null, draft)))
-                }
-                (response, _) => response,
-            };
-        }
+        let (profile, target) = (profile.clone(), target.to_string());
         let list = tokio::task::spawn_blocking(move || listing::read(&profile, &target, &kind))
             .await
-            .map_err(|error| fail(500, error.to_string()))??;
+            .map_err(|e| fail(500, e.to_string()))??;
         return Ok((200, list));
     }
-    if method == Method::DELETE {
-        let names = if let Some(name_value) = parameter(&target, "name")? {
-            if !bytes.is_empty() {
-                return Err(fail(400, "provide name or names, not both"));
+    if uri.path() == "/std/contact" {
+        if method == Method::DELETE && uri.query().is_none() {
+            if !workspace {
+                return Err(fail(403, "verified workspace actor required"));
             }
-            vec![name(&name_value)?]
-        } else {
-            let value: Value =
-                serde_json::from_slice(&bytes).map_err(|_| fail(400, "names array is required"))?;
-            if value.as_object().is_none_or(|object| object.len() != 1) {
-                return Err(fail(400, "only names is accepted"));
-            }
-            value["names"]
+            let raw = body["names"]
                 .as_array()
-                .filter(|values| !values.is_empty())
-                .ok_or_else(|| fail(400, "names must not be empty"))?
+                .filter(|names| !names.is_empty())
+                .ok_or_else(|| fail(400, "names are required"))?;
+            let mut names = raw
                 .iter()
                 .map(|value| {
-                    name(
-                        value
-                            .as_str()
-                            .ok_or_else(|| fail(400, "invalid contact name"))?,
-                    )
+                    value
+                        .as_str()
+                        .ok_or_else(|| fail(400, "invalid contact"))
+                        .and_then(name)
                 })
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let db = database(&profile)?;
-        db.execute_batch("BEGIN IMMEDIATE").map_err(storage)?;
-        let mut persisted = Vec::new();
-        for name in &names {
-            let lease: Option<Option<i64>> = db
-                .query_row(
-                    "SELECT lease_until FROM outbound_contact_request WHERE target_name=?1",
-                    [name],
-                    |r| r.get(0),
+                .collect::<Result<Vec<_>, _>>()?;
+            names.sort_unstable();
+            names.dedup();
+            for target in &names {
+                let segment = crate::routes::identity_segment(target, &["list"])
+                    .map_err(|e| fail(400, e.to_string()))?;
+                let headers = access_control::Headers {
+                    method: Method::DELETE,
+                    path: format!("/std/contact/{segment}"),
+                    fields: Default::default(),
+                };
+                if !matches!(
+                    access
+                        .auth(headers, Some(visitor.name()), Some(visitor.subject_id()))
+                        .await
+                        .map_err(database_error)?,
+                    access_control::AuthResult::Allowed
+                ) {
+                    return Err(fail(403, "contact deletion denied"));
+                }
+            }
+            access
+                .delete_contacts(&names)
+                .await
+                .map_err(database_error)?;
+            return Ok((204, Value::Null));
+        }
+        #[cfg(feature = "released-wire")]
+        if let Some(provider) = service.as_deref().filter(|provider| is_standard(provider)) {
+            if method == Method::GET {
+                let target =
+                    parameter(target, "name")?.ok_or_else(|| fail(400, "contact name required"))?;
+                if !target.contains("~#") {
+                    let record = access
+                        .find_contact_by_name(&name(&target)?)
+                        .await
+                        .map_err(database_error)?;
+                    return Ok((200, person_identity(&record)?));
+                }
+                let mut value =
+                    directory::entry(access.database(), &directory::group_name(&target)?).await?;
+                value["id"] = value["updated_at"].clone();
+                return Ok((200, value));
+            }
+            if method == Method::PUT && directory::is_group_provider(provider) {
+                let group = directory::group_name(string(&body, "name")?)?;
+                if body["type"] == "remove_group" {
+                    let current = directory::entry(access.database(), &group).await;
+                    match current {
+                        Err((404, _)) => (),
+                        Err(error) => return Err(error),
+                        Ok(value)
+                            if value["bound_subject"] == body["bound_subject"]
+                                && value["updated_at"] == body["id"] =>
+                        {
+                            directory::remove(access, &group, directory::etag(&value).as_deref())
+                                .await?;
+                        }
+                        Ok(_) => (),
+                    }
+                    return Ok((200, json!({"status":"ok"})));
+                }
+                let mut value = directory::put(
+                    access,
+                    &group,
+                    string(&body, "bound_subject")?,
+                    provider,
+                    now(),
                 )
-                .optional()
-                .map_err(storage)?;
-            if lease.flatten().is_some_and(|until| until > now()) {
-                return Err(fail(409, "contact delivery is in progress; retry deletion"));
+                .await?;
+                value["id"] = value["updated_at"].clone();
+                return Ok((200, value));
             }
-            match access.find_contact_by_name(name).await {
-                Ok(_) => persisted.push(name.clone()),
-                Err(sea_orm::DbErr::RecordNotFound(_)) if lease.is_some() => {}
-                Err(sea_orm::DbErr::RecordNotFound(_)) => {
-                    return Err(fail(404, "contact not found"));
-                }
-                Err(error) => return Err(fail(500, error.to_string())),
-            }
-            db.execute(
-                "DELETE FROM outbound_contact_request WHERE target_name=?1",
-                [name],
-            )
-            .map_err(storage)?;
         }
-        if !persisted.is_empty() {
-            native(
-                Method::DELETE,
-                "/std/contact".into(),
-                Some(json!({"names":persisted})),
-            )
-            .await?;
-        }
-        db.execute_batch("COMMIT").map_err(storage)?;
-        return Ok((204, Value::Null));
+        return Err(fail(405, "method not allowed"));
     }
-    if path == "/std/contact" && method == Method::POST {
-        let doc: Value = serde_json::from_slice(&bytes).map_err(|_| fail(400, "invalid JSON"))?;
-        let from = name(string(&doc, "from")?)?;
-        let to = name(string(&doc, "to")?)?;
-        if from == to {
-            return Err(fail(400, "cannot contact yourself"));
-        }
-        if from != endpoint.name() {
-            if to != endpoint.name() {
-                return Err(fail(400, "contact recipient does not match this identity"));
-            }
-            return native(Method::POST, "/std/contact".into(), Some(doc)).await;
-        }
-        if service.is_some() {
-            return Err(fail(403, "direct owner required"));
-        }
-        let verified_owner = access::owner(&endpoint)?;
-        let visitor = visitor
-            .as_ref()
-            .filter(|visitor| {
-                visitor.name() == verified_owner.name()
-                    && visitor.subject_id() == verified_owner.subject_id()
-            })
-            .ok_or_else(|| fail(403, "verified owner required"))?;
-        if doc.as_object().is_none_or(|object| {
-            object.keys().any(|key| {
-                ![
-                    "from",
-                    "to",
-                    "description",
-                    "requested_capabilities",
-                    "offered_capabilities",
-                    "expires_after",
-                    "valid_before",
-                ]
-                .contains(&key.as_str())
-            })
-        }) {
-            return Err(fail(400, "invalid contact request fields"));
-        }
-        let target = to;
-        if target == endpoint.name() {
-            return Err(fail(400, "cannot contact yourself"));
-        }
-        let description = string(&doc, "description")?;
-        if description.chars().count() > 80 || description.chars().any(char::is_control) {
-            return Err(fail(400, "invalid description"));
-        }
-        let existing = match contact(&access, &endpoint, &target).await {
-            Ok(contact) => Some(contact),
-            Err((404, _)) => None,
-            Err(error) => return Err(error),
-        };
-        if existing
-            .as_ref()
-            .is_some_and(|contact| contact["status"] == "blocked")
-        {
-            return Err(fail(409, "local contact is blocked"));
-        }
-        let expected = existing.as_ref().and_then(|row| row["subject_id"].as_str());
-        let selection = doc["requested_capabilities"]
-            .as_array()
-            .ok_or_else(|| fail(400, "invalid requested capabilities"))?;
-        let mut catalog_subject = expected.map(str::to_owned);
-        let requested = if selection.is_empty() {
-            json!({"groups":[],"access":{}})
-        } else {
-            match remote(
-                &endpoint,
-                &target,
-                Method::GET,
-                "/std/acl/permissions",
-                None,
-                expected,
-            )
-            .await
-            {
-                Ok((_, catalog, sid)) => {
-                    catalog_subject = Some(sid);
-                    let ops = capabilities::expand(&catalog, selection)?;
-                    json!({"groups":ops.iter().map(|c|&c["id"]).collect::<Vec<_>>(),"access":capabilities::requested(&ops)})
+    if uri.query().is_some() {
+        return Err(fail(400, "unexpected contact query"));
+    }
+    let resource = uri
+        .path()
+        .strip_prefix("/std/contact/")
+        .filter(|path| !path.is_empty() && !path.contains('/') && *path != "list")
+        .ok_or_else(|| fail(404, "contact not found"))?;
+    if resource.contains("~%23") {
+        let group = directory::group_name(&resource.replace("~%23", "~#"))?;
+        return match method {
+            Method::GET if workspace || service.as_deref().is_some_and(is_standard) => {
+                let mut value = directory::entry(access.database(), &group).await?;
+                if !workspace
+                    && service
+                        .as_deref()
+                        .is_some_and(|id| !directory::is_group_provider(id))
+                {
+                    value.as_object_mut().unwrap().remove("alias");
                 }
-                Err(e) if matches!(e.0, 502 | 503 | 504) && expected.is_some() => {
-                    let db = database(&profile)?;
-                    let cached:Option<String>=db.query_row("SELECT requested FROM outbound_contact_request WHERE target_name=?1 AND target_subject=?2",
-                        params![target,expected],|r|r.get(0)).optional().map_err(storage)?;
-                    let cached = cached
-                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                        .filter(|v| v["groups"] == doc["requested_capabilities"])
-                        .ok_or_else(|| {
-                            fail(503, "verified remote permission catalog unavailable")
-                        })?;
-                    cached
-                }
-                Err(e) => return Err(e),
+                Ok((200, value))
             }
+            Method::PATCH if workspace => {
+                Ok((200, directory::patch(access, &group, &body, now()).await?))
+            }
+            Method::PUT if service.as_deref().is_some_and(directory::is_group_provider) => {
+                if body.as_object().is_none_or(|obj| obj.len() != 1) {
+                    return Err(fail(400, "expected bound_subject"));
+                }
+                Ok((
+                    200,
+                    directory::put(
+                        access,
+                        &group,
+                        string(&body, "bound_subject")?,
+                        service.as_deref().unwrap(),
+                        now(),
+                    )
+                    .await?,
+                ))
+            }
+            Method::DELETE if service.as_deref().is_some_and(directory::is_group_provider) => {
+                directory::remove(access, &group, tag.as_deref()).await?;
+                Ok((204, Value::Null))
+            }
+            _ => Err(fail(403, "verified owner or standard service required")),
         };
-        let valid_before = request_expiry(&doc)?;
-        let offered_capabilities = selected(
-            &profile,
-            &endpoint,
-            &doc["offered_capabilities"],
-            endpoint.name(),
-        )
-        .await?;
-        let operations = if offered_capabilities.is_empty() {
-            Vec::new()
-        } else {
-            vec![(Method::PATCH, "/std/acl/allow".to_owned())]
-        };
-        for (method, path) in operations {
-            let headers = access_control::Headers {
-                method,
-                path,
-                fields: http::HeaderMap::new(),
+    }
+    let person = name(resource)?;
+    match method {
+        Method::GET => {
+            let local_service = service.is_some();
+            let shared = !local_service
+                && (workspace || access::shared_detail(access, &visitor, resource).await?);
+            if !local_service && !shared && visitor.name() != person {
+                return Err(fail(403, "verified contact subject required"));
+            }
+            let record = access
+                .find_contact_by_name(&person)
+                .await
+                .map_err(database_error)?;
+            if local_service {
+                return Ok((200, person_identity(&record)?));
+            }
+            if !shared && visitor.subject_id() != &record.subject_id {
+                return Err(fail(403, "verified contact subject required"));
+            }
+            Ok((200, contact_value(record, shared)?))
+        }
+        Method::POST if service.is_none() && visitor.name() == person && visitor != owner => {
+            let data: Incoming = if body.is_null() {
+                Incoming::default()
+            } else {
+                serde_json::from_value(body).map_err(|_| fail(400, "invalid contact request"))?
             };
-            if !matches!(
-                access
-                    .auth(headers, Some(visitor.name()), Some(visitor.subject_id()))
-                    .await
-                    .map_err(|e| fail(500, e.to_string()))?,
-                access_control::AuthResult::Allowed
-            ) {
-                return Err(fail(
-                    403,
-                    "contact creation or offered capability denied by ACL",
-                ));
+            access
+                .record_outbound_contact(NewContact {
+                    name: person.clone(),
+                    subject_id: visitor.subject_id().clone(),
+                    class: String::new(),
+                    description: data.description,
+                    requested_access: data.requested_access,
+                    offers: data.offers,
+                    created_at: now(),
+                    updated_at: now(),
+                })
+                .await
+                .map_err(database_error)?;
+            let record = access
+                .find_contact_by_name(&person)
+                .await
+                .map_err(database_error)?;
+            if &record.subject_id != visitor.subject_id() {
+                return Err(fail(409, "contact subject changed"));
             }
+            Ok((
+                200,
+                json!({"name":owner.name(),"subject_id":String::from_utf8_lossy(owner.subject_id().as_bytes()),
+                "status":ContactStatus::try_from(record.status).map_err(|_|fail(500,"invalid contact status"))?}),
+            ))
         }
-        let offered = json!({"groups":offered_capabilities.iter().map(|c|&c["id"]).collect::<Vec<_>>(),"access":capabilities::offered(&offered_capabilities)});
-        let db = database(&profile)?;
-        db.execute_batch("BEGIN IMMEDIATE").map_err(storage)?;
-        expire_requests(&db)?;
-        let pending:Option<String>=db.query_row("SELECT application_id FROM outbound_contact_request WHERE target_name=?1 AND state IN ('queued','pending')",
-            [&target],|r|r.get(0)).optional().map_err(storage)?;
-        if let Some(id) = pending {
-            return Ok((
-                409,
-                json!({"error":"contact request already pending","application_id":id}),
-            ));
+        Method::PUT if workspace => send(profile, endpoint, access, &visitor, &person, body).await,
+        Method::PATCH if workspace => {
+            let record = access
+                .find_contact_by_name(&person)
+                .await
+                .map_err(database_error)?;
+            let fields = body
+                .as_object()
+                .ok_or_else(|| fail(400, "invalid contact patch"))?;
+            if let Some(status) = fields.get("status") {
+                if fields
+                    .keys()
+                    .any(|field| !matches!(field.as_str(), "status" | "capabilities"))
+                {
+                    return Err(fail(400, "expected status and optional capabilities"));
+                }
+                let status = match status.as_str() {
+                    Some("active") => ContactStatus::Active,
+                    Some("denied") => ContactStatus::Denied,
+                    Some("blocked") => ContactStatus::Blocked,
+                    _ => return Err(fail(400, "invalid contact decision")),
+                };
+                let selected = selection(&body, "capabilities")?;
+                if status == ContactStatus::Blocked
+                    || (status == ContactStatus::Active
+                        && record.status == ContactStatus::Blocked as i32)
+                {
+                    if !selected.is_empty() {
+                        return Err(fail(400, "relationship update cannot grant capabilities"));
+                    }
+                    access
+                        .patch_contact(
+                            &person,
+                            access_control::ContactPatch::LocalUpdate {
+                                status: Some(status),
+                                alias: None,
+                            },
+                        )
+                        .await
+                        .map_err(database_error)?;
+                    return Ok((204, Value::Null));
+                }
+                if status == ContactStatus::Denied && !selected.is_empty() {
+                    return Err(fail(400, "denial cannot grant capabilities"));
+                }
+                let groups = if selected.is_empty() {
+                    Vec::new()
+                } else {
+                    capabilities::expand(&capabilities::catalog(profile)?, selected)?
+                };
+                capabilities::authorize_grants(access, &visitor, &person, &groups).await?;
+                let rules = grants(&groups, &person)?;
+                access
+                    .decide_contact(&person, &record.subject_id, status, &rules)
+                    .await
+                    .map_err(database_error)?;
+            } else {
+                if fields.len() != 1 {
+                    return Err(fail(400, "expected alias"));
+                }
+                let alias = string(&body, "alias")?.to_owned();
+                access
+                    .patch_contact(
+                        &person,
+                        access_control::ContactPatch::LocalUpdate {
+                            status: None,
+                            alias: Some(alias),
+                        },
+                    )
+                    .await
+                    .map_err(database_error)?;
+            }
+            Ok((204, Value::Null))
         }
-        let current = match contact(&access, &endpoint, &target).await {
-            Ok(c) => Some(c),
-            Err((404, _)) => None,
-            Err(e) => return Err(e),
-        };
-        if existing.as_ref().map(|c| (&c["id"], &c["subject_id"]))
-            != current.as_ref().map(|c| (&c["id"], &c["subject_id"]))
-        {
-            return Err(fail(409, "contact changed during application"));
+        Method::DELETE if workspace && body.is_null() => {
+            access
+                .delete_contacts(&[person])
+                .await
+                .map_err(database_error)?;
+            Ok((204, Value::Null))
         }
-        if let Some(c) = &current
-            && !offered_capabilities.is_empty()
-        {
-            access::apply_offered(
-                &access,
-                &endpoint,
-                &target,
-                string(c, "subject_id")?,
-                &offered["access"],
-            )
-            .await?;
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE => {
+            Err(fail(403, "contact operation denied"))
         }
-        let time = now();
-        db.execute(
-            "DELETE FROM outbound_contact_request WHERE target_name=?1",
-            [&target],
-        )
-        .map_err(storage)?;
-        db.execute("INSERT INTO outbound_contact_request(target_name,description,requested,offered,application_id,state,local_deadline,next_attempt_at,created_at,updated_at,contact_id,target_subject)
-            VALUES(?1,?2,?3,?4,?5,'queued',?6,?7,?7,?7,?8,?9)",params![target,description,requested.to_string(),offered.to_string(),random_id()?,valid_before,time,
-            current.as_ref().and_then(|c|c["id"].as_i64()),catalog_subject]).map_err(storage)?;
-        let draft =
-            outbound_request(&db, &target)?.ok_or_else(|| fail(500, "missing inserted request"))?;
-        db.execute_batch("COMMIT").map_err(storage)?;
-        return Ok((202, project_contact(current.unwrap_or(Value::Null), &draft)));
+        _ => Err(fail(405, "method not allowed")),
     }
-    Err(fail(405, "method not allowed"))
 }
 
-#[cfg(test)]
-#[path = "../tests/unit/contact/tests.rs"]
-mod tests;
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Incoming {
+    description: String,
+    requested_access: access_control::RequestedAccess,
+    offers: access_control::GrantedAccess,
+}
 
-fn request_expiry(body: &Value) -> Result<i64, Failure> {
-    let time = now();
-    let valid_before = match (body.get("expires_after"), body.get("valid_before")) {
-        (Some(_), Some(_)) => return Err(fail(400, "use expires_after or valid_before")),
-        (Some(seconds), None) => {
-            let seconds = seconds
-                .as_i64()
-                .filter(|seconds| *seconds > 0)
-                .ok_or_else(|| fail(400, "invalid expires_after"))?;
-            time.checked_add(seconds)
-                .ok_or_else(|| fail(400, "expiry overflow"))?
-        }
-        (None, Some(time)) => time
-            .as_i64()
-            .ok_or_else(|| fail(400, "invalid valid_before"))?,
-        (None, None) => time + 7 * 86400,
-    };
-    if valid_before <= time {
-        return Err(fail(400, "valid_before must be in the future"));
+fn selection<'a>(body: &'a Value, key: &str) -> Result<&'a [Value], Failure> {
+    match body.get(key) {
+        None => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items),
+        _ => Err(fail(400, "invalid capability selection")),
     }
-    Ok(valid_before)
+}
+
+fn grants(
+    groups: &[Value],
+    person: &str,
+) -> Result<Vec<(access_control::Method, String)>, Failure> {
+    let mut rules = Vec::new();
+    for group in groups {
+        for (method, path) in crate::routes::grants::grant_rule_paths(group, person)
+            .map_err(|e| fail(400, e.to_string()))?
+        {
+            let method = method
+                .parse()
+                .map_err(|_| fail(400, "invalid capability method"))?;
+            rules.push((method, path));
+        }
+    }
+    Ok(rules)
+}
+
+async fn send(
+    profile: &IdentityProfile,
+    endpoint: &dhttp::Endpoint,
+    access: &Arc<AccessService>,
+    visitor: &Visitor,
+    target: &str,
+    body: Value,
+) -> Result<(u16, Value), Failure> {
+    if target == endpoint.name() {
+        return Err(fail(400, "cannot contact yourself"));
+    }
+    if !body.is_null()
+        && body.as_object().is_none_or(|fields| {
+            fields.keys().any(|field| {
+                !matches!(
+                    field.as_str(),
+                    "description" | "requested_capabilities" | "offered_capabilities"
+                )
+            })
+        })
+    {
+        return Err(fail(400, "invalid contact request fields"));
+    }
+    let current = match access.find_contact_by_name(target).await {
+        Ok(record) if !matches!(record.status, 0 | 2 | 7) => {
+            return Err(fail(409, "local contact is unavailable"));
+        }
+        Ok(record) => Some(record),
+        Err(sea_orm::DbErr::RecordNotFound(_)) => None,
+        Err(error) => return Err(database_error(error)),
+    };
+    let known = current
+        .as_ref()
+        .and_then(|record| std::str::from_utf8(record.subject_id.as_bytes()).ok());
+    if current.is_some() && known.is_none() {
+        return Err(fail(409, "invalid contact subject"));
+    }
+    let mut expected = known.map(str::to_owned);
+    let description = body
+        .get("description")
+        .map_or(Ok(""), |_| string(&body, "description"))?;
+    if description.chars().count() > 80 || description.chars().any(char::is_control) {
+        return Err(fail(400, "invalid description"));
+    }
+    let requested = selection(&body, "requested_capabilities")?;
+    let offered = selection(&body, "offered_capabilities")?;
+    let requested = if requested.is_empty() {
+        json!({})
+    } else {
+        let (_, catalog, subject) = delivery::remote(
+            endpoint,
+            target,
+            Method::GET,
+            "/std/acl/permissions",
+            None,
+            known,
+        )
+        .await?;
+        expected = Some(subject);
+        let mut groups = capabilities::expand(&catalog, requested)?;
+        capabilities::bind_peer(&mut groups, endpoint.name())?;
+        capabilities::requested(&groups)
+    };
+    let groups = if offered.is_empty() {
+        Vec::new()
+    } else {
+        capabilities::selected(
+            profile,
+            endpoint,
+            &Value::Array(offered.to_vec()),
+            endpoint.name(),
+        )
+        .await?
+    };
+    capabilities::authorize_grants(access, visitor, target, &groups).await?;
+    let offered_rules = grants(&groups, target)?;
+    let mut offers = groups;
+    capabilities::bind_peer(&mut offers, target)?;
+    let offers = capabilities::offered(&offers);
+    let peer_path = crate::routes::identity_segment(endpoint.name(), &["list"])
+        .map_err(|e| fail(400, e.to_string()))?;
+    let payload = json!({"description":description,"requested_access":requested,"offers":offers});
+    let (_, response, subject) = delivery::remote(
+        endpoint,
+        target,
+        Method::POST,
+        &format!("/std/contact/{peer_path}"),
+        Some(&payload),
+        expected.as_deref(),
+    )
+    .await?;
+    if response["name"] != target || response["subject_id"] != subject {
+        return Err(fail(409, "contact result does not match verified peer"));
+    }
+    match response["status"].as_str() {
+        Some("pending" | "denied") => (),
+        Some("active") => {
+            access
+                .confirm_contact(
+                    NewContact {
+                        name: target.to_owned(),
+                        subject_id: SubjectId::new(subject.as_bytes())
+                            .map_err(|_| fail(409, "invalid contact subject"))?,
+                        class: String::new(),
+                        description: String::new(),
+                        requested_access: Default::default(),
+                        offers: Default::default(),
+                        created_at: now(),
+                        updated_at: now(),
+                    },
+                    &offered_rules,
+                )
+                .await
+                .map_err(database_error)?;
+        }
+        _ => return Err(fail(502, "invalid contact result")),
+    }
+    Ok((200, response))
+}
+
+fn person_identity(record: &access_control::ContactRecord) -> Result<Value, Failure> {
+    let status =
+        ContactStatus::try_from(record.status).map_err(|_| fail(500, "invalid contact status"))?;
+    Ok(json!({"name":record.name,"status":status,
+        "subject_id":String::from_utf8_lossy(record.subject_id.as_bytes())}))
+}
+
+fn contact_value(record: access_control::ContactRecord, full: bool) -> Result<Value, Failure> {
+    let status =
+        ContactStatus::try_from(record.status).map_err(|_| fail(500, "invalid contact status"))?;
+    let mut value = json!({"kind":"name","name":record.name,
+        "subject_id":String::from_utf8_lossy(record.subject_id.as_bytes()),"status":status,
+        "granted_access":record.granted_access});
+    if full {
+        value["alias"] = json!(record.alias);
+        value["class"] = record.class.into();
+        value["description"] = record.description.into();
+        value["created_at"] = record.created_at.into();
+        value["updated_at"] = record.updated_at.into();
+        value["requested_access"] = json!(record.requested_access);
+        value["offers"] = json!(record.offers);
+    }
+    Ok(value)
 }

@@ -34,7 +34,6 @@ struct Server {
     endpoint: dhttp::Endpoint,
     config: ServerConfig,
     config_db: Mutex<rusqlite::Connection>,
-    contact_db: Arc<Mutex<rusqlite::Connection>>,
     access: Arc<access_control::AccessService>,
     router: Arc<RwLock<axum::Router>>,
     sandbox: Arc<RwLock<Sandbox>>,
@@ -64,11 +63,19 @@ fn native_router(server: &Server) -> Router {
             server.profile.join("file"),
             server.endpoint.clone(),
         ))
+        .merge(crate::file::library_resources(
+            server.profile.join("file"),
+            server.endpoint.clone(),
+            Arc::downgrade(&server.router),
+        ))
         .merge(crate::contact::contact_router(
-            server.contact_db.clone(),
             server.profile.clone(),
             server.endpoint.clone(),
             server.access.clone(),
+        ))
+        .merge(crate::routes::agents::router(
+            server.profile.clone(),
+            server.endpoint.clone(),
         ))
         .merge(config_router(
             server.profile.clone(),
@@ -220,9 +227,16 @@ fn current_router(server: &Server) -> Router {
             )),
         )
         .layer(axum::Extension(server.sandbox.clone()))
+        .layer(axum::middleware::from_fn(crate::routes::normalize_method))
+        .layer(axum::middleware::from_fn(
+            crate::routes::signatures::ingress,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            server.access.clone(),
+            crate::routes::delegation::cors,
+        ))
         .layer(axum::Extension(server.profile.clone()))
         .layer(axum::Extension(server.endpoint.clone()))
-        .layer(axum::middleware::from_fn(crate::routes::normalize_method))
 }
 
 fn open_access_log(profile: &IdentityProfile) -> Result<std::fs::File> {
@@ -331,20 +345,11 @@ impl Server {
             &profile,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?);
-        let contact_db = Arc::new(Mutex::new(
-            crate::contact::database(&profile)
-                .map_err(|(_, message)| Error::InvalidConfig(message))?,
-        ));
-        if rustix::process::geteuid().is_root() {
-            let directory = std::fs::File::open(profile.path())?;
-            repair_identity_ownership(&directory, &directory.metadata()?)?;
-        }
         let server = Self {
             profile,
             endpoint,
             config,
             config_db,
-            contact_db,
             access,
             router: Arc::new(RwLock::new(Router::new())),
             sandbox: Arc::new(RwLock::new(sandbox)),

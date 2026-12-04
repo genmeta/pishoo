@@ -1319,7 +1319,7 @@ async fn journal_release_registers_capabilities_and_both_runtime_resources() {
             )
         ]
     );
-    let operations = db.prepare("SELECT capability_id,method,path FROM lib_capability_operation WHERE lib_name=?1 ORDER BY capability_id,method,path")
+    let operations = db.prepare("SELECT c.capability_id,json_extract(o.value,'$.method') AS method,json_extract(o.value,'$.path') AS path FROM lib_capability c, json_each(c.operations) o WHERE c.lib_name=?1 ORDER BY c.capability_id,method,path")
         .unwrap().query_map([id.rsplit('/').next().unwrap()], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)))
         .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
     assert_eq!(

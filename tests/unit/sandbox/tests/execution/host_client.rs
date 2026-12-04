@@ -69,8 +69,8 @@ async fn service_can_lookup_a_person_without_a_directory_grant() {
     access
         .database()
         .execute_unprepared(
-            "INSERT INTO contacts(name,subject_id,status,created_at,updated_at,expired_after)
-         VALUES('bob.dhttp.net',X'626F62',2,1,2,3)",
+            "INSERT INTO contacts(name,subject_id,status,created_at,updated_at)
+         VALUES('bob.dhttp.net',X'626F62',2,1,2)",
         )
         .await
         .unwrap();
@@ -81,14 +81,7 @@ async fn service_can_lookup_a_person_without_a_directory_grant() {
     let profile =
         dhttp_home::identity::IdentityProfile::try_from(root.path().join("alice")).unwrap();
     let service = host_lib(&root.path().join("service"));
-    let router = crate::contact::contact_router(
-        std::sync::Arc::new(std::sync::Mutex::new(
-            crate::contact::database(&profile).unwrap(),
-        )),
-        profile,
-        endpoint,
-        access,
-    );
+    let router = crate::contact::contact_router(profile, endpoint, access);
     let get = |target: &str| {
         Request::get(target)
             .extension(owner.clone())
@@ -99,7 +92,7 @@ async fn service_can_lookup_a_person_without_a_directory_grant() {
 
     let person = router
         .clone()
-        .oneshot(get("/std/contact?name=bob.dhttp.net"))
+        .oneshot(get("/std/contact/bob.dhttp.net"))
         .await
         .unwrap();
     assert_eq!(person.status(), 200);
@@ -109,7 +102,7 @@ async fn service_can_lookup_a_person_without_a_directory_grant() {
         json!({"name":"bob.dhttp.net","status":"active","subject_id":"bob"})
     );
     let group = router
-        .oneshot(get("/std/contact?name=alice~%23team"))
+        .oneshot(get("/std/contact/alice~%23team"))
         .await
         .unwrap();
     assert_eq!(group.status(), 403);
@@ -143,6 +136,7 @@ async fn wasi_outgoing_sse_uses_idle_deadlines_and_keeps_finite_response_limits(
                 .body(axum::body::Body::new(StreamBody::new(Box::pin(frames)))).unwrap()
         }));
         let mut outgoing = Outgoing::Granted {
+            profile: None,
             source: None,
             endpoint: endpoint.clone(),
             access: access.clone(),
@@ -318,6 +312,7 @@ async fn local_http_keeps_anonymous_authorization_and_cli_run_uses_native_owner(
         },
         tasks.clone(),
         Outgoing::Granted {
+            profile: None,
             source: None,
             endpoint: endpoint.clone(),
             access: access.clone(),
@@ -339,6 +334,7 @@ async fn local_http_keeps_anonymous_authorization_and_cli_run_uses_native_owner(
         endpoint.clone(),
         tasks.clone(),
         Outgoing::Granted {
+            profile: None,
             source: None,
             endpoint,
             access,
@@ -473,6 +469,7 @@ async fn host_client_real_dhttp_transport_uses_endpoint_credentials() {
         },
         tasks.clone(),
         Outgoing::Granted {
+            profile: None,
             source: None,
             endpoint: endpoint.clone(),
             access,
@@ -507,6 +504,7 @@ async fn granted_http_streams_before_upload_eof_and_checks_local_certificate_seq
         }),
     );
     let mut outgoing = Outgoing::Granted {
+        profile: None,
         source: None,
         endpoint,
         access,
@@ -579,6 +577,7 @@ async fn cli_run_deadline_cancels_and_reaps_the_store_task() {
         endpoint.clone(),
         tasks.clone(),
         Outgoing::Granted {
+            profile: None,
             source: None,
             endpoint,
             access,
@@ -608,6 +607,7 @@ async fn outgoing_default_options_preserve_review_wait_and_body_idle_timeout() {
         }),
     );
     let mut outgoing = Outgoing::Granted {
+        profile: None,
         source: None,
         endpoint,
         access,
@@ -697,6 +697,7 @@ async fn wasi_outgoing_discards_upstream_source_headers_and_sets_direct_lib() {
         }),
     );
     let mut outgoing = Outgoing::Granted {
+        profile: None,
         source: Some(source),
         endpoint,
         access,
@@ -771,5 +772,49 @@ async fn local_group_directory_authorization_preserves_original_anonymous_visito
                 http::StatusCode::FORBIDDEN
             }
         );
+    }
+}
+
+#[tokio::test]
+async fn message_file_acl_probe_requires_the_actual_local_service_and_never_runs_the_operation() {
+    use tower::ServiceExt;
+    let root = tempfile::tempdir().unwrap();
+    let endpoint = endpoint();
+    let (access, _) = native(&endpoint).await;
+    let mut source = host_lib(root.path());
+    Arc::get_mut(&mut source).unwrap().id = "dev.genmeta.tech.dhttp.net/std/comm/message".into();
+    let path = "/std/comm/message/zero.ai/file/001";
+    let app = axum::Router::new()
+        .fallback(axum::routing::any(|| async {
+            http::StatusCode::IM_A_TEAPOT
+        }))
+        .layer(axum::middleware::from_fn_with_state(
+            access.clone(),
+            crate::routes::authorize,
+        ));
+    let request = || {
+        Request::head(path)
+            .extension(endpoint.local_authority().unwrap())
+            .header("pishoo-check-access", "1")
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    assert_eq!(app.clone().oneshot(request()).await.unwrap().status(), 403);
+    for (effect, expected) in [
+        (access_control::Effect::Allow, 204),
+        (access_control::Effect::Deny, 403),
+    ] {
+        access
+            .set_policy(
+                access_control::Method::Specified(http::Method::HEAD),
+                path,
+                effect,
+                access_control::Grantee::One(endpoint.name().into()),
+            )
+            .await
+            .unwrap();
+        let mut check = request();
+        check.extensions_mut().insert(source.clone());
+        assert_eq!(app.clone().oneshot(check).await.unwrap().status(), expected);
     }
 }

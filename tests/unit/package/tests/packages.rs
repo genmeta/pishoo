@@ -911,15 +911,14 @@ fn old_business_prefixes_remain_proxyable() {
 }
 
 #[tokio::test]
-async fn legacy_capability_prefixes_are_projected_then_migrated_without_changing_acl() {
+async fn released_capabilities_are_merged_without_changing_acl() {
     use tower::ServiceExt;
     let root = tempfile::tempdir().unwrap();
     let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
     crate::setup::load_server_config(&profile).unwrap();
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute_batch("DROP TABLE lib_capability_operation")
-        .unwrap();
+    db.execute_batch("DROP TABLE acl.lib_capability").unwrap();
     db.execute_batch(
         &include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -936,49 +935,41 @@ async fn legacy_capability_prefixes_are_projected_then_migrated_without_changing
         INSERT INTO lib_capability_operation VALUES('journal','write','POST','/std/entries'),('message','write','POST','/std/comm/message');").unwrap();
     let acl = rusqlite::Connection::open(profile.join(".volume/sys/access/database")).unwrap();
     acl.execute_batch("CREATE TABLE preserved_rules(api TEXT); INSERT INTO preserved_rules VALUES('/std/entries')").unwrap();
-    for migrated in [false, true] {
-        if migrated {
-            // A normal management write upgrades the constraint and path facts.
-            remove_lib(&profile, "missing").unwrap();
-        }
-        let response = crate::routes::capabilities_router(profile.clone())
-            .oneshot(
-                Request::builder()
-                    .uri("/std/acl/permissions")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let value: Value =
-            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
-                .unwrap();
-        assert_eq!(
-            value,
-            json!({"alice.dhttp.net/journal · Journal":{"/journal/entries":["POST"]},"std.dhttp.net/message · Message":{"/std/comm/message":["POST"]}})
-        );
-        let stored: String = db
-            .query_row(
-                "SELECT path FROM lib_capability_operation WHERE lib_name='journal'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            stored,
-            if migrated {
-                "/journal/entries"
-            } else {
-                "/std/entries"
-            }
-        );
-        assert_eq!(
-            acl.query_row("SELECT api FROM preserved_rules", [], |row| row
-                .get::<_, String>(0))
+    remove_lib(&profile, "missing").unwrap();
+    let response = crate::routes::capabilities_router(profile.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/std/acl/permissions")
+                .body(axum::body::Body::empty())
                 .unwrap(),
-            "/std/entries"
-        );
-    }
+        )
+        .await
+        .unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        value,
+        json!({"alice.dhttp.net/journal · Journal":{"/journal/entries":["POST"]},"std.dhttp.net/message · Message":{"/std/comm/message":["POST"]}})
+    );
+    let stored: String = db.query_row(
+        "SELECT json_extract(operations,'$[0].path') FROM acl.lib_capability WHERE lib_name='journal'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(stored, "/journal/entries");
+    assert_eq!(
+        acl.query_row("SELECT api FROM preserved_rules", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "/std/entries"
+    );
+    assert!(
+        !acl.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='lib_capability_operation')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    );
     assert_eq!(
         db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
             row.get::<_, i64>(0)
@@ -986,14 +977,22 @@ async fn legacy_capability_prefixes_are_projected_then_migrated_without_changing
         .unwrap(),
         0
     );
-    // New prefixes can be stored and the uniqueness constraint still applies.
-    db.execute(
-        "INSERT INTO lib_capability_operation VALUES('journal','write','GET','/journal/std/xxxx')",
-        [],
-    )
-    .unwrap();
-    assert!(db.execute("INSERT INTO lib_capability_operation VALUES('message','write','GET','/journal/std/xxxx')", []).is_err());
-    remove_lib(&profile, "missing").unwrap();
+    // The declaration write still rejects a method/path claimed by another Lib.
+    let mut db = db;
+    let tx = db.transaction().unwrap();
+    assert!(
+        crate::routes::permissions(
+            &tx,
+            "message",
+            &[(
+                "read".into(),
+                "Conflicting".into(),
+                vec![("POST".into(), "/journal/entries".into())]
+            )],
+        )
+        .is_err()
+    );
+    tx.rollback().unwrap();
 }
 
 #[test]
@@ -1141,7 +1140,7 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     assert_eq!(
-        db.query_row("SELECT path FROM lib_capability_operation", [], |row| {
+        db.query_row("SELECT json_extract(o.value,'$.path') FROM lib_capability c, json_each(c.operations) o", [], |row| {
             row.get::<_, String>(0)
         })
         .unwrap(),
@@ -1395,7 +1394,7 @@ async fn std_capabilities_are_atomic_persistent_and_routes_have_one_provider() {
     );
     assert_eq!(
         db.query_row(
-            "SELECT method,path FROM lib_capability_operation",
+            "SELECT json_extract(o.value,'$.method'),json_extract(o.value,'$.path') FROM lib_capability c, json_each(c.operations) o",
             [],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         )
@@ -1428,7 +1427,7 @@ async fn std_capabilities_are_atomic_persistent_and_routes_have_one_provider() {
     }
     let saved_snapshot =
         files::disk_bytes(&profile, &files::lib_root(&profile).unwrap(), id).unwrap();
-    db.execute_batch("CREATE TRIGGER acl.reject_capability BEFORE INSERT ON lib_capability_operation BEGIN SELECT RAISE(ABORT,'injected registration failure'); END;").unwrap();
+    db.execute_batch("CREATE TRIGGER acl.reject_capability BEFORE INSERT ON lib_capability BEGIN SELECT RAISE(ABORT,'injected registration failure'); END;").unwrap();
     assert!(
         install_lib(
             &profile,
@@ -1512,14 +1511,15 @@ async fn std_capabilities_are_atomic_persistent_and_routes_have_one_provider() {
         0
     );
     assert_eq!(
-        db.query_row("SELECT count(*) FROM lib_capability_operation", [], |r| {
-            r.get::<_, i64>(0)
-        })
+        db.query_row(
+            "SELECT count(*) FROM lib_capability c, json_each(c.operations)",
+            [],
+            |r| { r.get::<_, i64>(0) }
+        )
         .unwrap(),
         0
     );
-    db.execute_batch("DROP TABLE acl.lib_capability_operation; DROP TABLE acl.lib_capability;")
-        .unwrap();
+    db.execute_batch("DROP TABLE acl.lib_capability;").unwrap();
     let access = access_control::AccessService::load_from_db(
         &format!(
             "sqlite://{}?mode=rwc",
@@ -1568,7 +1568,7 @@ async fn std_capabilities_are_atomic_persistent_and_routes_have_one_provider() {
     // Startup does not repeat a database-wide foreign-key audit.
     db.pragma_update(None, "foreign_keys", false).unwrap();
     db.execute(
-        "INSERT INTO lib_capability VALUES('missing','test','Broken')",
+        "INSERT INTO lib_capability VALUES('missing','test','Broken','[]')",
         [],
     )
     .unwrap();

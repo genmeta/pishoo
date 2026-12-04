@@ -113,7 +113,7 @@ async fn access_groups_register_mounted_operations_and_populate_catalog() {
                 );
                 assert_eq!(
                     db.query_row(
-                        "SELECT method,path FROM lib_capability_operation WHERE method='POST'",
+                        "SELECT json_extract(o.value,'$.method'),json_extract(o.value,'$.path') FROM lib_capability c, json_each(c.operations) o WHERE json_extract(o.value,'$.method')='POST'",
                         [],
                         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                     )

@@ -271,8 +271,9 @@ async fn selected_permission_titles_resolve_to_actual_operations() {
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     db.execute_batch("INSERT INTO package (has_lib,has_app,name, author, version) VALUES (1,0,'message', 'dev.dhttp.net', '1.0.0');
-        INSERT INTO lib_capability VALUES ('message', 'read', 'read message'), ('message', 'history', 'read message');
-        INSERT INTO lib_capability_operation VALUES ('message', 'read', 'GET', '/std/message'), ('message', 'read', 'HEAD', '/std/message'), ('message', 'history', 'GET', '/std/message/history');").unwrap();
+        INSERT INTO lib_capability VALUES
+        ('message','read','read message',json_array(json_object('method','GET','path','/std/message'),json_object('method','HEAD','path','/std/message'))),
+        ('message','history','read message',json_array(json_object('method','GET','path','/std/message/history')));").unwrap();
     assert_eq!(
         catalog(&profile).unwrap(),
         json!({"dev.dhttp.net/message · read message":{"/message/message":["GET","HEAD"],"/message/message/history":["GET"]}})
@@ -335,8 +336,7 @@ async fn selected_permission_titles_resolve_to_actual_operations() {
         400
     );
     db.execute_batch("INSERT INTO package (has_lib,has_app,name, author, version) VALUES (1,0,'archive', 'other.dhttp.net', '1.0.0');
-        INSERT INTO lib_capability VALUES ('archive', 'read', 'read message');
-        INSERT INTO lib_capability_operation VALUES ('archive', 'read', 'GET', '/archive/entries');").unwrap();
+        INSERT INTO lib_capability VALUES ('archive','read','read message',json_array(json_object('method','GET','path','/archive/entries')));").unwrap();
     assert_eq!(
         selected(
             &profile,
@@ -358,8 +358,7 @@ async fn selected_permission_titles_resolve_to_actual_operations() {
     );
     db.execute_batch("INSERT INTO package (has_lib,has_app,name,author,version)
         VALUES (1,1,'std/calendar','dev.genmeta.tech.dhttp.net','1.0.0');
-        INSERT INTO lib_capability VALUES ('std/calendar','open','open calendar');
-        INSERT INTO lib_capability_operation VALUES ('std/calendar','open','GET','/app/std/calendar');").unwrap();
+        INSERT INTO lib_capability VALUES ('std/calendar','open','open calendar',json_array(json_object('method','GET','path','/app/std/calendar')));").unwrap();
     let calendar = selected(
         &profile,
         &endpoint,
@@ -419,20 +418,23 @@ async fn contact_routes_follow_acl_and_accept_an_authorized_manager() {
         access.clone(),
         crate::routes::authorize,
     ));
-    let request = || {
-        let mut request = Request::builder()
-            .uri("/std/contact/list")
-            .body(Body::empty())
-            .unwrap();
+    let request = |uri: &str| {
+        let mut request = Request::builder().uri(uri).body(Body::empty()).unwrap();
         request
             .extensions_mut()
             .insert(manager.local_authority().unwrap());
         request
     };
-    assert_eq!(
-        router.clone().oneshot(request()).await.unwrap().status(),
-        StatusCode::FORBIDDEN
-    );
+    for uri in [
+        "/std/contact/list",
+        "/std/contact/list?kind=group",
+        "/std/contact/list?kind=all",
+    ] {
+        assert_eq!(
+            router.clone().oneshot(request(uri)).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
     access
         .set_policy(
             access_control::Method::Specified(Method::GET),
@@ -442,10 +444,16 @@ async fn contact_routes_follow_acl_and_accept_an_authorized_manager() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        router.clone().oneshot(request()).await.unwrap().status(),
-        StatusCode::OK
-    );
+    for uri in [
+        "/std/contact/list",
+        "/std/contact/list?kind=group",
+        "/std/contact/list?kind=all",
+    ] {
+        assert_eq!(
+            router.clone().oneshot(request(uri)).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
     let mut cross_site = Request::builder()
         .method(Method::POST)
         .uri("/std/contact")
@@ -545,6 +553,79 @@ async fn contact_submission_without_capabilities_queues_without_contacting_the_p
         assert_eq!(entry["delivery_status"], "queued");
         assert!(entry["subject_id"].is_null());
     }
+    // Public contact POST permits an inbound application, not delegation.
+    let manager = crate::test_support::identity::endpoint("zero.ai.dhttp.net");
+    let actor = owner(&manager).unwrap();
+    let target_path = "/std/contact/one.ai";
+    let request = |uri: &str, doc: Value| {
+        Request::post(uri)
+            .extension(manager.local_authority().unwrap().clone())
+            .body(Body::from(doc.to_string()))
+            .unwrap()
+    };
+    access
+        .set_policy(
+            access_control::Method::Specified(Method::POST),
+            "/std/contact",
+            access_control::Effect::Allow,
+            access_control::Grantee::Named,
+        )
+        .await
+        .unwrap();
+    let application =
+        json!({"description":"test","requested_capabilities":[],"offered_capabilities":[]});
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(target_path, application.clone()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let contacts = Connection::open(profile.join(".volume/sys/access/database")).unwrap();
+    contacts.execute("INSERT INTO contacts(name,subject_id,class,status,expired_after,created_at,updated_at) VALUES(?1,?2,'Human',2,9999999999,1,1)",
+        params![actor.name(),actor.subject_id().as_bytes()]).unwrap();
+    let grantee = access_control::Grantee::One(actor.name().to_owned());
+    access
+        .set_policy(
+            access_control::Method::Unspecified,
+            "/",
+            access_control::Effect::Allow,
+            grantee.clone(),
+        )
+        .await
+        .unwrap();
+    // Even a named root grant does not turn the authenticated peer into this owner.
+    let response = router
+        .clone()
+        .oneshot(request(target_path, application.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(queued.query_row("SELECT count(*) FROM outbound_contact_request WHERE target_name='one.ai.dhttp.net'", [], |row| row.get::<_,i64>(0)).unwrap(), 0);
+    let spoofed = json!({"application_id":"a".repeat(64),"description":"test"});
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(target_path, spoofed))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    access
+        .remove_policy(access_control::Method::Unspecified, "/", grantee)
+        .await
+        .unwrap();
+    assert_eq!(
+        router
+            .oneshot(request(target_path, application))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
 }
 
 #[test]
@@ -713,21 +794,24 @@ async fn outbound_submission_requires_both_verified_owner_name_and_subject() {
             access_control::SubjectId::new(b"impostor").unwrap(),
         ),
     ] {
-        let mut request = Request::builder().method(Method::POST).uri("/std/contact").header("content-type", "application/json").body(Body::from(json!({"from":endpoint.name(),"to":"bob.dhttp.net","description":"","requested_capabilities":[],"offered_capabilities":[]}).to_string())).unwrap();
-        request.extensions_mut().insert(visitor);
-        assert_eq!(
-            dispatch(
-                Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
-                profile.clone(),
-                endpoint.clone(),
-                access.clone(),
-                request
-            )
-            .await
-            .unwrap_err()
-            .0,
-            403
+        let router = contact_router(
+            Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
+            profile.clone(),
+            endpoint.clone(),
+            access.clone(),
         );
+        let request = Request::put("/std/contact/bob")
+            .extension(visitor.clone())
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"description":""}).to_string()))
+            .unwrap();
+        assert_eq!(router.clone().oneshot(request).await.unwrap().status(), 403);
+        #[cfg(feature = "released-wire")]
+        {
+            let legacy=Request::post("/std/contact").extension(visitor).header("content-type","application/json")
+                .body(Body::from(json!({"from":endpoint.name(),"to":"bob.dhttp.net","description":"","requested_capabilities":[],"offered_capabilities":[]}).to_string())).unwrap();
+            assert_eq!(router.oneshot(legacy).await.unwrap().status(), 403);
+        }
     }
     assert!(!profile.join(".volume/sys/contact/.db").exists());
 }
@@ -1198,6 +1282,373 @@ async fn receipts_are_scoped_to_the_application_and_verified_applicant() {
     assert_eq!(
         router
             .oneshot(lookup(&"b".repeat(64), peer))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+}
+
+#[tokio::test]
+async fn named_applications_share_a_receipt_across_wire_formats_and_are_decided_by_id() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("usopp.li")).unwrap();
+    let endpoint = crate::test_support::identity::endpoint("usopp.li.dhttp.net");
+    let receiver = owner(&endpoint).unwrap();
+    let applicant = owner(&crate::test_support::identity::endpoint(
+        "zero.ai.dhttp.net",
+    ))
+    .unwrap();
+    let access = Arc::new(
+        AccessService::load_from_db("sqlite::memory:", endpoint.name(), receiver.subject_id())
+            .await
+            .unwrap(),
+    );
+    let router = contact_router(
+        Arc::new(Mutex::new(database(&profile).unwrap())),
+        profile,
+        endpoint,
+        access,
+    );
+    let id = "c".repeat(64);
+    let submit = |path: &str, body: Value, actor: access_control::Visitor| {
+        Request::post(path)
+            .extension(actor)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let new = json!({"description":"colleague","application_id":id});
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(submit(
+                "/std/contact/zero.ai",
+                new.clone(),
+                applicant.clone()
+            ))
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    let old = json!({"description":"colleague","application_id":id,"class":"Human","from":"zero.ai.dhttp.net","to":"usopp.li.dhttp.net","requested_access":{},"offers":{}});
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(submit("/std/contact", old, applicant.clone()))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(submit("/std/contact/other", new.clone(), applicant.clone()))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let mut conflict = new;
+    conflict["description"] = "other".into();
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(submit("/std/contact/zero.ai", conflict, applicant.clone()))
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    let target = format!("/std/contact/requests/{id}");
+    let decide = |actor: access_control::Visitor| {
+        Request::patch(&target)
+            .extension(actor)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"status":"active"}"#))
+            .unwrap()
+    };
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(decide(applicant.clone()))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(decide(receiver.clone()))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(decide(receiver.clone()))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let get = Request::get(&target)
+        .extension(applicant.clone())
+        .body(Body::empty())
+        .unwrap();
+    let reply = router.clone().oneshot(get).await.unwrap();
+    assert_eq!(reply.status(), 200);
+    let value: Value =
+        serde_json::from_slice(&axum::body::to_bytes(reply.into_body(), 8192).await.unwrap())
+            .unwrap();
+    assert_eq!(value["application_id"], id);
+    assert_eq!(value["status"], "active");
+    let extra = "d".repeat(64);
+    let body = json!({"application_id":extra,"description":"more access","requested_access":{"/std/comm/message/zero.ai":["POST"]}});
+    let response = router
+        .clone()
+        .oneshot(submit("/std/contact/zero.ai", body, applicant.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    let v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["status"], "pending");
+    let deny = Request::patch(format!("/std/contact/requests/{extra}"))
+        .extension(receiver)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"status":"denied"}"#))
+        .unwrap();
+    assert_eq!(router.clone().oneshot(deny).await.unwrap().status(), 200);
+    let status = router
+        .oneshot(
+            Request::get(&target)
+                .extension(applicant)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(status.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["status"], "active");
+}
+
+#[tokio::test]
+async fn active_directory_and_detail_report_current_grants_after_revocation() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(temp.path().join("usopp.li")).unwrap();
+    let endpoint = crate::test_support::identity::endpoint("usopp.li.dhttp.net");
+    let owner = owner(&endpoint).unwrap();
+    std::fs::create_dir_all(profile.join(".volume/sys/access")).unwrap();
+    let uri = format!(
+        "sqlite://{}?mode=rwc",
+        profile.join(".volume/sys/access/database").display()
+    );
+    let access = Arc::new(
+        AccessService::load_from_db(&uri, endpoint.name(), owner.subject_id())
+            .await
+            .unwrap(),
+    );
+    let peer = "zero.ai.dhttp.net";
+    let subject = "a".repeat(64);
+    access::record_outbound(
+        &access,
+        peer,
+        &subject,
+        json!({}),
+        json!({}),
+        now() + 3600,
+        now(),
+    )
+    .await
+    .unwrap();
+    local_api(
+        &access,
+        &endpoint,
+        Method::PATCH,
+        "/std/contact?name=zero.ai.dhttp.net",
+        Some(&json!({"status":"active"})),
+    )
+    .await
+    .unwrap();
+    let app = contact_router(
+        Arc::new(Mutex::new(database(&profile).unwrap())),
+        profile,
+        endpoint,
+        access.clone(),
+    );
+    let who = access_control::Grantee::One(peer.into());
+    let method = access_control::Method::Specified(Method::POST);
+    let path = "/std/comm/message/zero.ai";
+    access
+        .set_policy(
+            method.clone(),
+            path,
+            access_control::Effect::Allow,
+            who.clone(),
+        )
+        .await
+        .unwrap();
+    for granted in [true, false] {
+        if !granted {
+            access
+                .remove_policy(method.clone(), path, who.clone())
+                .await
+                .unwrap();
+        }
+        for resource in ["/std/contact/zero.ai", "/std/contact/list"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(resource)
+                        .extension(owner.clone())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let value: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let row = if resource.ends_with("/list") {
+                &value["items"][0]
+            } else {
+                &value
+            };
+            assert_eq!(
+                row["granted_access"][path]["allow"],
+                if granted {
+                    json!(["POST"])
+                } else {
+                    Value::Null
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn received_legacy_permission_templates_display_only_the_applicants_resources() {
+    let mut row = json!({"incoming":true,"name":"zero.ai.dhttp.net","requested_access":{
+        "/std/comm/message/{name}":["POST","DELETE"],"/std/comm/message":["POST"],
+        "/std/comm/message/{name}/file/{file_id}":["HEAD","GET"],"/std/comm/group/{topic}/member/{name}":["PUT"]
+    }});
+    capabilities::incoming_request(&mut row);
+    assert_eq!(
+        row["requested_access"],
+        json!({"/std/comm/message/zero.ai":["POST"],"/std/comm/message/zero.ai/file":["HEAD","GET"]})
+    );
+}
+
+#[tokio::test]
+async fn outbound_application_can_only_be_cancelled_before_delivery_starts() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("usopp.li")).unwrap();
+    let endpoint = crate::test_support::identity::endpoint("usopp.li.dhttp.net");
+    let actor = owner(&endpoint).unwrap();
+    let access = Arc::new(
+        AccessService::load_from_db("sqlite::memory:", endpoint.name(), actor.subject_id())
+            .await
+            .unwrap(),
+    );
+    let db = Arc::new(Mutex::new(database(&profile).unwrap()));
+    let router = contact_router(db.clone(), profile, endpoint, access);
+    let send = |method, path: String, body: Body| {
+        router.clone().oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .extension(actor.clone())
+                .body(body)
+                .unwrap(),
+        )
+    };
+    let start = || {
+        send(
+            Method::PUT,
+            "/std/contact/zero.ai".into(),
+            Body::from(r#"{"description":"hello"}"#),
+        )
+    };
+    let response = start().await.unwrap();
+    assert_eq!(response.status(), 202);
+    let receipt: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let id = receipt["application_id"].as_str().unwrap();
+    let path = format!("/std/contact/requests/{id}");
+    assert_eq!(
+        send(Method::GET, path.clone(), Body::empty())
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(start().await.unwrap().status(), 202);
+    for change in [
+        "lease_until=1",
+        "lease_until=NULL,last_error='no response'",
+        "last_error=NULL,state='pending'",
+    ] {
+        db.lock()
+            .unwrap()
+            .execute(
+                &format!("UPDATE outbound_contact_request SET {change} WHERE application_id=?1"),
+                [id],
+            )
+            .unwrap();
+        assert_eq!(
+            send(Method::DELETE, path.clone(), Body::empty())
+                .await
+                .unwrap()
+                .status(),
+            409
+        );
+        assert_eq!(
+            send(Method::GET, path.clone(), Body::empty())
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE outbound_contact_request SET state='queued' WHERE application_id=?1",
+            [id],
+        )
+        .unwrap();
+    assert_eq!(
+        send(Method::DELETE, path.clone(), Body::empty())
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(
+        send(Method::DELETE, path, Body::empty())
             .await
             .unwrap()
             .status(),

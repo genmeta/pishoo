@@ -283,11 +283,10 @@ async fn permission_declarations_follow_install_replace_delete_and_uninstall() {
         )
         .await
         .unwrap();
-    // A storage failure after deleting the old declarations must roll back
-    // both tables, rather than exposing a partial or empty catalog.
+    // A failure after deleting the old declarations restores the catalog.
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute_batch("CREATE TRIGGER acl.reject_permissions BEFORE INSERT ON lib_capability_operation BEGIN SELECT RAISE(ABORT,'test failure'); END;").unwrap();
+    db.execute_batch("CREATE TRIGGER acl.reject_permissions BEFORE INSERT ON lib_capability BEGIN SELECT RAISE(ABORT,'test failure'); END;").unwrap();
     assert_eq!(
         call(
             &router,
@@ -479,7 +478,7 @@ async fn permission_declarations_follow_install_replace_delete_and_uninstall() {
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     assert_eq!(
         db.query_row(
-            "SELECT count(*) FROM acl.lib_capability_operation WHERE lib_name='message'",
+            "SELECT count(*) FROM acl.lib_capability c, json_each(c.operations) WHERE c.lib_name='message'",
             [],
             |row| row.get::<_, i64>(0)
         )

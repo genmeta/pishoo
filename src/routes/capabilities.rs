@@ -37,40 +37,51 @@ pub(crate) fn capabilities_router(profile: IdentityProfile) -> Router {
             response
         }
     };
-    Router::new().route(
-        "/std/acl/permissions",
-        axum::routing::get(move |request: Request<Body>| {
-            let profile = profile.clone();
-            let details = form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
-                .any(|(key, value)| key == "details" && value == "1");
-            async move {
-                let result =
-                    tokio::task::spawn_blocking(move || permission_catalog(&profile, details))
-                        .await;
-                let mut response = match result {
-                    Ok(Ok(value)) => axum::Json(value).into_response(),
-                    Ok(Err(error)) => (error.status(), error.to_string()).into_response(),
-                    Err(error) => {
-                        (http::StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
-                    }
-                };
-                response.headers_mut().insert(
-                    http::header::CACHE_CONTROL,
-                    http::HeaderValue::from_static("no-store"),
-                );
-                response
-            }
-        })
-        .put(write.clone())
-        .delete(write),
-    )
+    Router::new()
+        .route(
+            "/std/acl/permissions/{*package}",
+            axum::routing::put(write.clone()),
+        )
+        .route(
+            "/std/acl/permissions",
+            axum::routing::get(move |request: Request<Body>| {
+                let profile = profile.clone();
+                let details =
+                    form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
+                        .any(|(key, value)| key == "details" && value == "1");
+                async move {
+                    let result =
+                        tokio::task::spawn_blocking(move || permission_catalog(&profile, details))
+                            .await;
+                    let mut response = match result {
+                        Ok(Ok(value)) => axum::Json(value).into_response(),
+                        Ok(Err(error)) => (error.status(), error.to_string()).into_response(),
+                        Err(error) => (http::StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                            .into_response(),
+                    };
+                    response.headers_mut().insert(
+                        http::header::CACHE_CONTROL,
+                        http::HeaderValue::from_static("no-store"),
+                    );
+                    response
+                        .headers_mut()
+                        .insert("pishoo-http-signatures", "1".parse().unwrap());
+                    response
+                        .headers_mut()
+                        .insert("pishoo-contact-resources", "1".parse().unwrap());
+                    response
+                }
+            })
+            .put(write.clone())
+            .delete(write),
+        )
 }
 
 pub(crate) fn permission_catalog(profile: &IdentityProfile, details: bool) -> Result<Value> {
     let mut db = crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = db.transaction()?;
     let ready: bool = tx.query_row(
-        "SELECT count(*)=2 FROM pragma_table_list WHERE type='table' AND name IN ('lib_capability','lib_capability_operation')",
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('lib_capability','acl') WHERE name='operations')",
         [], |row| row.get(0),
     )?;
     if !ready {
@@ -165,13 +176,20 @@ async fn write_request(profile: IdentityProfile, request: Request<Body>) -> Resu
     if visitor.name() != local.name() || visitor.subject_id() != &subject {
         return Err(Error::Denied);
     }
-    let query = form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
-        .into_owned()
-        .collect::<Vec<_>>();
-    if query.len() != 1 || query[0].0 != "name" {
-        return Err(Error::BadRequest("exactly one Lib name is required".into()));
-    }
-    let name = query[0].1.clone();
+    let name = if let Some(package) = request.uri().path().strip_prefix("/std/acl/permissions/") {
+        if request.uri().query().is_some() {
+            return Err(Error::BadRequest("unexpected permissions query".into()));
+        }
+        package.to_owned()
+    } else {
+        let query = form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
+            .into_owned()
+            .collect::<Vec<_>>();
+        if query.len() != 1 || query[0].0 != "name" {
+            return Err(Error::BadRequest("exactly one Lib name is required".into()));
+        }
+        query[0].1.clone()
+    };
     crate::package::valid_id(&name)?;
     let method = request.method().clone();
     if method == Method::PUT
@@ -369,17 +387,29 @@ pub(crate) fn permissions(
     groups: &[(String, String, Vec<(String, String)>)],
 ) -> Result<()> {
     tx.execute("DELETE FROM acl.lib_capability WHERE lib_name=?1", [name])?;
+    let mut declared = BTreeSet::new();
     for (id, title, endpoints) in groups {
-        tx.execute(
-            "INSERT INTO acl.lib_capability VALUES(?1,?2,?3)",
-            rusqlite::params![name, id, title],
-        )?;
         for (method, path) in endpoints {
-            tx.execute(
-                "INSERT INTO acl.lib_capability_operation VALUES(?1,?2,?3,?4)",
-                rusqlite::params![name, id, method, path],
+            let used = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM acl.lib_capability c, json_each(c.operations) o
+                  WHERE json_extract(o.value,'$.method')=?1 AND json_extract(o.value,'$.path')=?2)",
+                rusqlite::params![method, path],
+                |row| row.get::<_, bool>(0),
             )?;
+            if used || !declared.insert((method, path)) {
+                return Err(Error::BadRequest(format!(
+                    "operation {method} {path} already belongs to a capability"
+                )));
+            }
         }
+        let operations: Vec<_> = endpoints
+            .iter()
+            .map(|(method, path)| serde_json::json!({"method":method,"path":path}))
+            .collect();
+        tx.execute(
+            "INSERT INTO acl.lib_capability (lib_name,capability_id,title,operations) VALUES(?1,?2,?3,?4)",
+            rusqlite::params![name,id,title,serde_json::Value::Array(operations).to_string()],
+        )?;
     }
     Ok(())
 }

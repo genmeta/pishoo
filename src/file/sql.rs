@@ -55,7 +55,6 @@ FROM files WHERE id=?1;
 "#;
 
 pub(super) const IMPORT_FILE: &str = r#"
-INSERT INTO native_files(id,request_id,directory,name,media_type,size,offset,checkpoint,digest,created_at,storage_name)
-VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
-ON CONFLICT(id) DO NOTHING;
+INSERT OR IGNORE INTO native_files(id,request_id,directory,name,media_type,size,offset,checkpoint,digest,created_at,storage_name)
+VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11);
 "#;

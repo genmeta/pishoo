@@ -38,12 +38,26 @@ pub(super) fn access_version(path: &std::path::Path) -> Result<Option<i64>> {
         if objects == 0 && user_version == 0 {
             return Ok(None);
         }
+        if user_version == 4 {
+            for sql in [
+                "SELECT name,subject_id,alias,class,description,offers,requests,status,created_at,updated_at FROM contacts LIMIT 0",
+                "SELECT grantee,method,api,effect,grantee_subject,updated_at,created_at FROM access_rules LIMIT 0",
+                "SELECT id,visitor,visitor_sid,method,api,stage,reason,expired_after,remember,consumed_at,invalidated_at FROM access_reviews LIMIT 0",
+            ] {
+                conn.prepare(sql)?;
+            }
+            return Ok(Some(4));
+        }
         let module: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_list WHERE type='table' AND name='module')",
             [],
             |row| row.get(0),
         )?;
-        if !module && conn.query_row("SELECT count(*)=2 FROM sqlite_master WHERE name IN ('lib_capability','lib_capability_operation')",[],|r|r.get::<_,bool>(0))? && objects==2 {
+        if !module && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lib_capability')
+             AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'
+                            AND name NOT IN ('lib_capability','lib_capability_operation'))",
+            [],|r|r.get::<_,bool>(0))? {
             return Ok(None);
         }
         if !module {
@@ -129,6 +143,116 @@ fn snapshot_access(source: &std::path::Path, destination: &std::path::Path) -> R
     Ok(())
 }
 
+// Apply the same canonical spelling to stored rules before daccess constructs
+// its in-memory policy tree. A rule copied from another spelling must never
+// turn an explicit deny or review for the same subject into an allow.
+fn canonicalize_communication_rules(path: &std::path::Path) -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+    // macOS exposes the temporary root through /var. Resolve the containing
+    // directory and continue to refuse symlinks at the database itself.
+    let directory = path
+        .parent()
+        .ok_or_else(|| Error::InvalidConfig("missing access database directory".into()))?
+        .canonicalize()?;
+    let file = path
+        .file_name()
+        .ok_or_else(|| Error::InvalidConfig("missing access database filename".into()))?;
+    let mut conn = rusqlite::Connection::open_with_flags(
+        directory.join(file),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut affected = BTreeSet::new();
+    let mut rules = BTreeMap::new();
+    {
+        let mut stmt=tx.prepare("SELECT api,method,grantee,grantee_type,effect,created_at FROM access_rules
+            WHERE api GLOB '/std/contact/*' OR api GLOB '/std/comm/message/*' OR api GLOB '/std/comm/group/*' OR api GLOB '/std/forward/*'")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let api: String = row.get(0)?;
+            let Ok(canonical) = crate::routes::canonical_communication_path(&api) else {
+                continue;
+            };
+            let method: String = row.get(1)?;
+            let key = (canonical, method);
+            if key.0 != api {
+                affected.insert(key.clone());
+            }
+            let grantee: String = row.get(2)?;
+            let kind: i32 = row.get(3)?;
+            let effect: String = row.get(4)?;
+            let created: i64 = row.get(5)?;
+            rules
+                .entry(key)
+                .or_insert_with(BTreeMap::new)
+                .entry(api)
+                .or_insert_with(BTreeMap::new)
+                .insert((grantee, kind), (effect, created));
+        }
+    }
+    for (canonical, method) in affected {
+        let spellings = &rules[&(canonical.clone(), method.clone())];
+        let mut selectors: BTreeSet<_> = spellings
+            .values()
+            .flat_map(|entries| entries.keys().cloned())
+            .collect();
+        if selectors.contains(&("*?".into(), 4))
+            && (selectors.contains(&("**".into(), 2)) || selectors.contains(&("?".into(), 3)))
+        {
+            selectors.remove(&("*?".into(), 4));
+            selectors.insert(("**".into(), 2));
+            selectors.insert(("?".into(), 3));
+        }
+        if spellings.len() > 1 {
+            tracing::warn!(%canonical,%method, original=?spellings, "combining equivalent communication ACL paths; conflicting decisions use the more restrictive effect");
+        }
+        for api in spellings.keys() {
+            tx.execute(
+                "DELETE FROM access_rules WHERE api=? AND method=?",
+                rusqlite::params![api, method],
+            )?;
+        }
+        for (grantee, kind) in selectors {
+            let mut effects = spellings.values().filter_map(|entries| {
+                entries
+                    .get(&(grantee.clone(), kind))
+                    .or_else(|| {
+                        (kind == 0 || kind == 1)
+                            .then(|| entries.get(&("**".into(), 2)))
+                            .flatten()
+                    })
+                    .or_else(|| entries.get(&("*?".into(), 4)))
+            });
+            let Some((effect, created)) = effects.next() else {
+                continue;
+            };
+            let severity = |effect: &str| match effect {
+                "deny" => 2,
+                "review" => 1,
+                _ => 0,
+            };
+            let (effect, created) = effects.fold(
+                (effect, *created),
+                |(strongest, oldest), (effect, created)| {
+                    (
+                        if severity(effect) > severity(strongest) {
+                            effect
+                        } else {
+                            strongest
+                        },
+                        oldest.min(*created),
+                    )
+                },
+            );
+            tx.execute("INSERT INTO access_rules(method,api,effect,grantee_type,grantee,updated_at,created_at) VALUES(?,?,?,?,?,unixepoch(),?)",
+                rusqlite::params![method,canonical,effect,kind,grantee,created])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) async fn load_access(
     profile: &IdentityProfile,
     subject: &access_control::SubjectId,
@@ -149,7 +273,10 @@ pub(crate) async fn load_access(
         }
         Ok(access)
     };
-    if version.is_some() {
+    if let Some(version) = version {
+        if version < 4 {
+            canonicalize_communication_rules(&path)?;
+        }
         return load().await;
     }
     // Nothing partially initialized is ever published at the application's database path.
@@ -256,28 +383,38 @@ CREATE TABLE IF NOT EXISTS lib_capability (
     lib_name TEXT NOT NULL,
     capability_id TEXT NOT NULL CHECK (length(capability_id) > 0),
     title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    operations TEXT NOT NULL CHECK (json_valid(operations) AND json_type(operations)='array'),
     PRIMARY KEY (lib_name, capability_id)
-);
-CREATE TABLE IF NOT EXISTS lib_capability_operation (
-    lib_name TEXT NOT NULL,
-    capability_id TEXT NOT NULL,
-    method TEXT NOT NULL CHECK (length(method) > 0 AND method = upper(method)),
-    path TEXT NOT NULL CHECK (substr(path, 1, 1) = '/' AND length(path) > 1),
-    PRIMARY KEY (lib_name, capability_id, method, path),
-    UNIQUE (method, path),
-    FOREIGN KEY (lib_name, capability_id)
-        REFERENCES lib_capability(lib_name, capability_id) ON DELETE CASCADE
 );
 "#,
             )?;
-            tx.execute_batch("INSERT INTO main.lib_capability SELECT * FROM pending.lib_capability; INSERT INTO main.lib_capability_operation SELECT * FROM pending.lib_capability_operation;")?;
+            let merged: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('lib_capability','pending') WHERE name='operations')",
+                [], |row| row.get(0),
+            )?;
+            if merged {
+                tx.execute_batch(
+                    "INSERT INTO main.lib_capability SELECT * FROM pending.lib_capability;",
+                )?;
+            } else {
+                tx.execute_batch(
+                    "INSERT INTO main.lib_capability
+                    SELECT c.lib_name,c.capability_id,c.title,(
+                      SELECT json_group_array(json_object('method',method,'path',path)) FROM (
+                        SELECT method,path FROM pending.lib_capability_operation
+                        WHERE lib_name=c.lib_name AND capability_id=c.capability_id
+                        ORDER BY method,path
+                      )
+                    ) FROM pending.lib_capability AS c;",
+                )?;
+            }
             tx.commit()?;
         }
     }
     let ready = tempfile::NamedTempFile::new_in(staging.path())?;
     inherit_identity_owner(ready.as_file(), profile)?;
     snapshot_access(working.path(), ready.path())?;
-    if access_version(ready.path())? != Some(3) {
+    if access_version(ready.path())? != Some(4) {
         return Err(Error::InvalidConfig(
             "initialized access database failed version validation".into(),
         ));

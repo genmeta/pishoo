@@ -85,7 +85,6 @@ pub(super) fn initialize_directories(profile: &IdentityProfile) -> Result<()> {
         ".volume",
         ".volume/sys",
         ".volume/sys/access",
-        ".volume/sys/contact",
         ".volume/sys/setting",
         ".volume/sys/pkg",
         ".volume/std",
@@ -112,10 +111,7 @@ pub(super) fn initialize_directories(profile: &IdentityProfile) -> Result<()> {
         }
     }
     // SQLite backup includes committed WAL content and leaves the old database intact.
-    for (old, new) in [
-        ("db/access.db", ".volume/sys/access/database"),
-        ("db/contact.db", ".volume/sys/contact/database"),
-    ] {
+    for (old, new) in [("db/access.db", ".volume/sys/access/database")] {
         let source = profile.join(old);
         let target = profile.join(new);
         if !target.try_exists()? && source.try_exists()? {

@@ -120,7 +120,7 @@ fn failed_commits_restore_runtime_registration_and_permission_declarations() {
     assert!(install_package(&profile, id, &package("1.0.0", true, true), &runtime).is_err());
     assert!(!profile.join("lib/calendar.wasm.1.0.0").exists());
     assert!(!profile.join("app/calendar").exists());
-    for table in ["package", "lib_capability", "lib_capability_operation"] {
+    for table in ["package", "lib_capability"] {
         assert_eq!(
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
                 row.get::<_, i64>(0)
@@ -156,7 +156,7 @@ fn failed_commits_restore_runtime_registration_and_permission_declarations() {
         );
         assert_eq!(
             db.query_row(
-                "SELECT c.title,o.method,o.path FROM acl.lib_capability c JOIN acl.lib_capability_operation o USING(lib_name,capability_id)",
+                "SELECT c.title,json_extract(o.value,'$.method'),json_extract(o.value,'$.path') FROM acl.lib_capability c, json_each(c.operations) o",
                 [],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
             ).unwrap(),
@@ -165,7 +165,7 @@ fn failed_commits_restore_runtime_registration_and_permission_declarations() {
     }
     db.execute_batch("DROP TRIGGER pkg_registry.reject_upgrade; DROP TRIGGER pkg_registry.reject_removal; DROP TABLE pkg_registry.fail_commit;").unwrap();
     remove_package(&profile, id).unwrap();
-    for table in ["package", "lib_capability", "lib_capability_operation"] {
+    for table in ["package", "lib_capability"] {
         assert_eq!(
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
                 row.get::<_, i64>(0)

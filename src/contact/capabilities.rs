@@ -5,6 +5,37 @@ use serde_json::{Value, json};
 
 use super::{Failure, delivery::remote, fail};
 
+pub(super) async fn authorize_grants(
+    access: &access_control::AccessService,
+    actor: &access_control::Visitor,
+    grantee: &str,
+    groups: &[Value],
+) -> Result<(), Failure> {
+    for group in groups {
+        let paths = crate::routes::grants::grant_rule_paths(group, grantee)
+            .map_err(|error| fail(400, error.to_string()))?;
+        for (method, resource) in paths {
+            let path = format!("/std/acl/rules/{grantee}/{method}{resource}");
+            let decision = access
+                .auth(
+                    access_control::Headers {
+                        method: Method::PUT,
+                        path,
+                        fields: Default::default(),
+                    },
+                    Some(actor.name()),
+                    Some(actor.subject_id()),
+                )
+                .await
+                .map_err(|error| fail(500, error.to_string()))?;
+            if !matches!(decision, access_control::AuthResult::Allowed) {
+                return Err(fail(403, "capability grant denied by ACL"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn requested(selected: &[Value]) -> Value {
     let mut access = json!({});
     for capability in selected {
@@ -35,6 +66,40 @@ pub(super) fn offered(selected: &[Value]) -> Value {
     access
 }
 
+/// A permission catalog advertises operations before the peer or group is known.
+/// Only materialize instances that the authenticated friendship actually identifies.
+pub(super) fn bind_peer(groups: &mut [Value], peer: &str) -> Result<(), Failure> {
+    let peer = crate::routes::identity_segment(peer, &["list", "history"])
+        .map_err(|_| fail(400, "invalid peer"))?;
+    for group in groups {
+        let endpoints = group["endpoints"]
+            .as_array_mut()
+            .ok_or_else(|| fail(502, "invalid catalog"))?;
+        let named_message = endpoints
+            .iter()
+            .any(|op| op["path"] == "/std/comm/message/{name}" && op["method"] == "POST");
+        endpoints.retain_mut(|op| {
+            if named_message {
+                if op["path"] == "/std/comm/message" && op["method"] == "POST" {
+                    return false;
+                }
+                if op["path"] == "/std/comm/message/{name}" {
+                    op["path"] = format!("/std/comm/message/{peer}").into();
+                } else if op["path"] == "/std/comm/message/{name}/file/{filename}"
+                    && matches!(op["method"].as_str(), Some("GET" | "HEAD"))
+                {
+                    op["path"] = format!("/std/comm/message/{peer}/file").into();
+                }
+            }
+            !op["path"].as_str().is_none_or(|p| p.contains(['{', '}']))
+        });
+    }
+    Ok(())
+}
+
+/// Old applicants may copy literal templates from a new catalog. Present the
+/// peer's concrete operations while preserving the original signed-in applicant
+/// payload and its retry digest in daccess.
 pub(super) fn catalog(profile: &IdentityProfile) -> Result<Value, Failure> {
     crate::routes::permission_catalog(profile, false).map_err(|error| fail(500, error.to_string()))
 }

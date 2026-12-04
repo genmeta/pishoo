@@ -69,15 +69,6 @@ CREATE TABLE IF NOT EXISTS acl.lib_capability (
     lib_name TEXT NOT NULL,
     capability_id TEXT NOT NULL CHECK (length(capability_id) > 0),
     title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    operations TEXT NOT NULL CHECK (json_valid(operations) AND json_type(operations) = 'array'),
     PRIMARY KEY (lib_name, capability_id)
-);
-CREATE TABLE IF NOT EXISTS acl.lib_capability_operation (
-    lib_name TEXT NOT NULL,
-    capability_id TEXT NOT NULL,
-    method TEXT NOT NULL CHECK (length(method) > 0 AND method = upper(method)),
-    path TEXT NOT NULL CHECK (substr(path, 1, 1) = '/' AND length(path) > 1),
-    PRIMARY KEY (lib_name, capability_id, method, path),
-    UNIQUE (method, path),
-    FOREIGN KEY (lib_name, capability_id)
-        REFERENCES lib_capability(lib_name, capability_id) ON DELETE CASCADE
 );

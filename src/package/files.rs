@@ -274,20 +274,18 @@ fn installation_database(profile: &IdentityProfile, create: bool) -> Result<rusq
 
 fn migrate_registration(conn: &mut rusqlite::Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let operation_sql: String = tx.query_row(
-        "SELECT sql FROM acl.sqlite_master WHERE name='lib_capability_operation'",
+    tx.execute(
+        "UPDATE acl.lib_capability AS c SET operations=(
+           SELECT json_group_array(json_object('method',json_extract(o.value,'$.method'),'path',
+             CASE WHEN substr(json_extract(o.value,'$.path'),1,5)='/std/'
+                  THEN '/'||c.lib_name||substr(json_extract(o.value,'$.path'),5)
+                  ELSE json_extract(o.value,'$.path') END))
+           FROM json_each(c.operations) AS o)
+         WHERE EXISTS(SELECT 1 FROM pkg_registry.package p WHERE p.name=c.lib_name AND p.has_lib=1
+                      AND (p.author IS NULL OR p.author NOT IN ('std.dhttp.net','dev.genmeta.tech.dhttp.net')))
+           AND EXISTS(SELECT 1 FROM json_each(c.operations) o WHERE substr(json_extract(o.value,'$.path'),1,5)='/std/')",
         [],
-        |r| r.get(0),
     )?;
-    if operation_sql.contains("'/std/'") {
-        tx.execute_batch(
-            "ALTER TABLE acl.lib_capability_operation RENAME TO pishoo_legacy_operation",
-        )?;
-        tx.execute_batch(include_str!("schema.sql"))?;
-        tx.execute_batch("INSERT INTO acl.lib_capability_operation SELECT * FROM acl.pishoo_legacy_operation; DROP TABLE acl.pishoo_legacy_operation;")?;
-    }
-
-    tx.execute("UPDATE lib_capability_operation SET path='/'||lib_name||substr(path,5) WHERE substr(path,1,5)='/std/' AND lib_name IN (SELECT name FROM package WHERE has_lib=1 AND (author IS NULL OR author NOT IN ('std.dhttp.net','dev.genmeta.tech.dhttp.net')))",[])?;
     tx.execute(
         r#"
 UPDATE pkg_registry.package_operation AS o
@@ -300,6 +298,20 @@ WHERE substr(path,1,5)='/std/' AND EXISTS (
 "#,
         [],
     )?;
+    let duplicate: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM acl.lib_capability c, json_each(c.operations) o
+            GROUP BY json_extract(o.value,'$.method'),json_extract(o.value,'$.path')
+            HAVING count(*)>1
+        )",
+        [],
+        |r| r.get(0),
+    )?;
+    if duplicate {
+        return Err(Error::BadRequest(
+            "operation registration is ambiguous".into(),
+        ));
+    }
     for schema in ["pkg_registry", "acl"] {
         if tx
             .prepare(&format!("PRAGMA {schema}.foreign_key_check"))?
@@ -1114,7 +1126,7 @@ SELECT json_object(
  'package',json((SELECT json_array(name,author,version,title,description,license,repository,installed_at,upgraded_at,has_lib,has_app,author_owner_hash,package_sha256,signer_leaf_fingerprint_sha256) FROM package WHERE name=?1)),
  'dependencies',json((SELECT json_group_array(json_array(dependency_name,version)) FROM (SELECT dependency_name,version FROM package_dependency WHERE package_name=?1 ORDER BY dependency_name))),
  'capabilities',json((SELECT json_group_array(json_array(capability_id,title)) FROM (SELECT capability_id,title FROM lib_capability WHERE lib_name=?1 ORDER BY capability_id))),
- 'operations',json((SELECT json_group_array(json_array(capability_id,method,path)) FROM (SELECT capability_id,method,path FROM lib_capability_operation WHERE lib_name=?1 ORDER BY capability_id,method,path)))
+ 'operations',json((SELECT json_group_array(json_array(capability_id,method,path)) FROM (SELECT c.capability_id,json_extract(o.value,'$.method') AS method,json_extract(o.value,'$.path') AS path FROM lib_capability c, json_each(c.operations) o WHERE c.lib_name=?1 ORDER BY capability_id,method,path)))
 )
 "#;
 const REGISTRATION_FACTS_V3: &str = r#"
@@ -1123,7 +1135,7 @@ SELECT json_object(
  'package',json((SELECT json_array(name,author,version,title,description,license,repository,installed_at,upgraded_at,has_lib,has_app) FROM package WHERE name=?1)),
  'dependencies',json((SELECT json_group_array(json_array(dependency_name,version)) FROM (SELECT dependency_name,version FROM package_dependency WHERE package_name=?1 ORDER BY dependency_name))),
  'capabilities',json((SELECT json_group_array(json_array(capability_id,title)) FROM (SELECT capability_id,title FROM lib_capability WHERE lib_name=?1 ORDER BY capability_id))),
- 'operations',json((SELECT json_group_array(json_array(capability_id,method,path)) FROM (SELECT capability_id,method,path FROM lib_capability_operation WHERE lib_name=?1 ORDER BY capability_id,method,path)))
+ 'operations',json((SELECT json_group_array(json_array(capability_id,method,path)) FROM (SELECT c.capability_id,json_extract(o.value,'$.method') AS method,json_extract(o.value,'$.path') AS path FROM lib_capability c, json_each(c.operations) o WHERE c.lib_name=?1 ORDER BY capability_id,method,path)))
 )
 "#;
 
@@ -1769,6 +1781,22 @@ pub(super) fn install_packages(
         metadata["author_owner_hash"] = facts["author_owner_hash"].clone();
         metadata["package_sha256"] = proof["package_sha256"].clone();
         metadata["signer_leaf_fingerprint_sha256"] = facts["leaf_fingerprint_sha256"].clone();
+        if let Some(from) = tx
+            .query_row(
+                "SELECT version FROM pkg_registry.package_active WHERE name=?",
+                [name],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            super::communication_migration::transition(
+                &tx,
+                id,
+                &from,
+                version,
+                proof["_acl_revision"].as_str(),
+            )?;
+        }
         check_resource_identity(&metadata, id)?;
         check_name(&tx, id)?;
         let current = match version_metadata(&tx, id, Some(version)).or_else(|error| match error {
@@ -2032,6 +2060,13 @@ pub(super) fn install_packages(
         package_stage.sync_all()?;
         stages.push(package_stage);
     }
+    for lib in libs.values() {
+        super::access_migrations::validate_dependency(lib, |key| {
+            libs.get(key)
+                .or_else(|| sandbox.versions.get(key))
+                .map(AsRef::as_ref)
+        })?;
+    }
     let entry_names = changed
         .iter()
         .zip(&stages)
@@ -2230,6 +2265,21 @@ pub(super) fn activate_installed_version(
             }
             lib = Some(Arc::new(loaded));
         }
+    }
+    if let Some(candidate) = lib.as_deref() {
+        super::access_migrations::validate_dependency(candidate, |key| {
+            sandbox.versions.get(key).map(AsRef::as_ref)
+        })?;
+    }
+    if let Some(from) = tx
+        .query_row(
+            "SELECT version FROM pkg_registry.package_active WHERE name=?",
+            [package_name(id)],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        super::communication_migration::transition(&tx, id, &from, version, None)?;
     }
     tx.execute(
         r#"
@@ -3064,3 +3114,7 @@ mod test_support;
 pub(crate) use test_support::{
     disk_bytes, install_app, install_lib, install_package, installed_libs, remove_app, remove_lib,
 };
+
+#[cfg(test)]
+#[path = "../../tests/unit/package/files/preview_transition.rs"]
+mod preview_transition;

@@ -23,6 +23,10 @@ mod runtime;
 
 use crate::package::{app_file, installed_apps, lib_root, package_name};
 
+/// The exact provider whose OpenAPI authorized a guest-side access check.
+#[derive(Clone)]
+pub(crate) struct AuthorizedProvider(pub(crate) Arc<Lib>);
+
 pub(crate) struct Sandbox {
     pub(crate) libs: HashMap<String, Arc<Lib>>,
     pub(crate) versions: HashMap<(String, String), Arc<Lib>>,
@@ -75,6 +79,7 @@ pub(crate) struct Invocation {
 pub(crate) enum Outgoing {
     Denied,
     Granted {
+        profile: Option<IdentityProfile>,
         source: Option<Arc<Lib>>,
         endpoint: dhttp::Endpoint,
         access: Arc<access_control::AccessService>,
@@ -226,15 +231,21 @@ impl Sandbox {
                     };
                     let version = lib.openapi.info.version.clone();
                     if request.uri().path().starts_with("/std/") {
-                        let methods = lib
-                            .openapi
-                            .paths
-                            .as_ref()
-                            .unwrap()
-                            .iter()
-                            .find(|(pattern, _)| crate::package::api_path_matches(pattern, &path))
+                        let paths = lib.openapi.paths.as_ref().unwrap();
+                        let methods = paths
+                            .get(&path)
+                            .or_else(|| {
+                                paths
+                                    .iter()
+                                    .filter(|(pattern, _)| {
+                                        crate::package::api_path_matches(pattern, &path)
+                                    })
+                                    .min_by_key(|(pattern, _)| {
+                                        pattern.bytes().filter(|b| *b == b'{').count()
+                                    })
+                                    .map(|(_, item)| item)
+                            })
                             .ok_or(Error::RouteNotFound)?
-                            .1
                             .methods()
                             .into_iter()
                             .map(|(method, _)| method.as_str().to_owned())
@@ -264,6 +275,7 @@ impl Sandbox {
                         handshake,
                         tasks,
                         Outgoing::Granted {
+                            profile: request.extensions().get::<IdentityProfile>().cloned(),
                             source: None,
                             endpoint,
                             access,
@@ -361,7 +373,7 @@ pub(crate) fn requested_version(request: &http::Request<axum::body::Body>) -> Re
 
 pub(crate) fn select_library(
     sandbox: &Sandbox,
-    endpoint: &dhttp::Endpoint,
+    _endpoint: &dhttp::Endpoint,
     request: &http::Request<axum::body::Body>,
 ) -> Result<(Arc<Lib>, String)> {
     let path = request.uri().path();
@@ -463,8 +475,15 @@ pub(crate) fn select_library(
             status: http::StatusCode::SERVICE_UNAVAILABLE,
         })?
     };
-    if preview.is_some_and(|preview| Arc::ptr_eq(preview, lib)) {
-        crate::package::require_owner(endpoint, request)?;
+    if request
+        .extensions()
+        .get::<AuthorizedProvider>()
+        .is_some_and(|checked| !Arc::ptr_eq(&checked.0, lib))
+    {
+        return Err(Error::PackagePolicy {
+            code: "package_changed_during_authorization",
+            status: http::StatusCode::CONFLICT,
+        });
     }
     let lib = Arc::clone(lib);
     let path = if standard {
@@ -582,7 +601,31 @@ pub(crate) fn app_response(
             app_file(directory, &file)?
         }
     };
-    let mut response = crate::static_files::response(opened, &file, request)?;
+    let gzip = file
+        .rsplit_once('.')
+        .filter(|(_, extension)| matches!(*extension, "js" | "mjs" | "css"))
+        .and_then(|_| app_file(directory, &format!("{file}.gz")).ok());
+    let varies = gzip.is_some();
+    let gzip = gzip.filter(|_| {
+        let headers = request.headers();
+        (request.method() == Method::HEAD
+            || (!headers.contains_key(header::RANGE) && !headers.contains_key(header::IF_RANGE)))
+            && accepts_gzip(headers)
+    });
+    let compressed = gzip.is_some();
+    let mut response = crate::static_files::response(gzip.unwrap_or(opened), &file, request)?;
+    if varies {
+        response.headers_mut().append(
+            header::VARY,
+            http::HeaderValue::from_static("Accept-Encoding"),
+        );
+    }
+    if compressed && matches!(response.status(), StatusCode::OK | StatusCode::NOT_MODIFIED) {
+        response.headers_mut().insert(
+            header::CONTENT_ENCODING,
+            http::HeaderValue::from_static("gzip"),
+        );
+    }
     for (name, value) in [
         ("referrer-policy", "no-referrer"),
         ("cross-origin-resource-policy", "same-origin"),
@@ -593,6 +636,30 @@ pub(crate) fn app_response(
             .insert(name, http::HeaderValue::from_static(value));
     }
     Ok(response)
+}
+
+fn accepts_gzip(headers: &http::HeaderMap) -> bool {
+    let mut gzip = None;
+    let mut wildcard = None;
+    for entry in headers
+        .get_all(http::header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+    {
+        let (coding, quality) = entry.split_once(';').unwrap_or((entry, "q=1"));
+        let accepted = quality
+            .trim()
+            .strip_prefix("q=")
+            .and_then(|quality| quality.parse::<f32>().ok())
+            .is_some_and(|quality| quality > 0.0 && quality <= 1.0);
+        if coding.trim().eq_ignore_ascii_case("gzip") {
+            gzip = Some(gzip.unwrap_or(true) && accepted);
+        } else if coding.trim() == "*" {
+            wildcard = Some(wildcard.unwrap_or(true) && accepted);
+        }
+    }
+    gzip.or(wildcard).unwrap_or(false)
 }
 
 fn reject_api(error: Error) -> axum::response::Response {

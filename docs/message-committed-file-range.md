@@ -1,0 +1,7 @@
+# Committed upload ranges for the Message service
+
+The private native file router is rooted in the executing library’s volume. A successful resource HEAD from the locally executing standard `std/comm/message` library advertises `pishoo-file-committed-range: 1` on `/std/file/{id}`, including during upload. The caller is identified by the library instance supplied by the host. Ordinary file downloads retain their whole-file completion requirement.
+
+On a host advertising the feature, Message can issue a GET to the same native resource with `pishoo-file-committed-range: 1` and one explicit `Range: bytes=first-last`. Both indices are inclusive. The response is 206 if the entire interval is within the committed offset. `Content-Range` carries the declared whole-file size as its denominator, `Content-Length` gives the returned length, and `Upload-Offset` and `Upload-Length` come from the same committed index record. The response uses `Cache-Control: no-store`. Only a completed file has a final BLAKE3 ETag. An optional `If-Match` requires that completed validator.
+
+An unsupported caller receives 403. A malformed, open-ended, suffix or multiple range receives 400. An interval past the current offset receives 416 with the current offset and declared size. A missing upload receives 404, an expired one receives 410, and an unmatched precondition receives 412. A read pins the file descriptor while it holds the same index transaction that selected the offset, so appending, cancelling or reusing the original filename cannot extend or redirect an in-flight response.
