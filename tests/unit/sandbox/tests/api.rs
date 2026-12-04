@@ -48,6 +48,91 @@ fn request(method: Method, path: &str) -> Request<AxumBody> {
         .unwrap()
 }
 
+#[tokio::test]
+async fn app_static_gzip_negotiates_a_separate_representation() {
+    let root = tempfile::tempdir().unwrap();
+    let style = b"body { color: black; }";
+    let gzip = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\xca\x4f\xa9\x54\xa8\x56\x48\xce\xcf\xc9\x2f\xb2\x52\x48\xca\x49\x4c\xce\xb6\x56\xa8\x05\x00\x74\xec\x97\x17\x16\x00\x00\x00";
+    std::fs::write(root.path().join("style.css"), style).unwrap();
+    std::fs::write(root.path().join("style.css.gz"), gzip).unwrap();
+    let directory = std::fs::File::open(root.path()).unwrap();
+    let serve = |method: Method, fields: &[(&str, &str)]| {
+        let mut request = request(method, "/app/hello/style.css");
+        for (name, value) in fields {
+            request.headers_mut().insert(
+                http::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        app_response(&directory, "/style.css", &request).unwrap()
+    };
+    let identity = serve(Method::GET, &[("accept-encoding", "gzip;q=0, *;q=1")]);
+    assert_eq!(identity.headers()["vary"], "Accept-Encoding");
+    assert!(!identity.headers().contains_key("content-encoding"));
+    let identity_tag = identity.headers()["etag"].clone();
+    assert_eq!(
+        identity.into_body().collect().await.unwrap().to_bytes(),
+        &style[..]
+    );
+
+    let compressed = serve(Method::GET, &[("accept-encoding", "br, gzip")]);
+    assert_eq!(compressed.headers()["content-type"], "text/css");
+    assert_eq!(compressed.headers()["content-encoding"], "gzip");
+    assert_eq!(compressed.headers()["cache-control"], "private, no-cache");
+    let tag = compressed.headers()["etag"].clone();
+    assert_ne!(tag, identity_tag);
+    assert_eq!(
+        compressed.into_body().collect().await.unwrap().to_bytes(),
+        &gzip[..]
+    );
+
+    let conditional = serve(
+        Method::GET,
+        &[
+            ("accept-encoding", "gzip"),
+            ("if-none-match", tag.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        conditional.headers()["content-length"],
+        gzip.len().to_string()
+    );
+    assert_eq!(conditional.headers()["vary"], "Accept-Encoding");
+    assert!(
+        conditional
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+
+    let range = serve(
+        Method::GET,
+        &[("accept-encoding", "gzip"), ("range", "bytes=0-3")],
+    );
+    assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(!range.headers().contains_key("content-encoding"));
+    assert_eq!(
+        range.into_body().collect().await.unwrap().to_bytes(),
+        &style[..4]
+    );
+
+    let head = serve(Method::HEAD, &[("accept-encoding", "gzip")]);
+    assert_eq!(head.headers()["content-encoding"], "gzip");
+    assert_eq!(head.headers()["content-length"], gzip.len().to_string());
+    assert!(
+        head.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+}
+
 async fn status(router: &Router, method: Method, path: &str) -> StatusCode {
     router
         .clone()
