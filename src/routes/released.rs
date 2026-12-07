@@ -1,6 +1,6 @@
 //! Published transport and authorization adapters. Remove together after old clients retire.
 use super::{
-    resource::{GROUP, MESSAGE, canonical, conversation, invalid, segment},
+    resource::{GROUP, MESSAGE, conversation, invalid},
     *,
 };
 fn query(uri: &http::Uri, key: &str) -> Result<Option<String>> {
@@ -40,66 +40,59 @@ pub(super) async fn operation(
     let local = request
         .extensions()
         .get::<dhttp::Endpoint>()
-        .map(|e| e.name().to_owned());
-    let actor = visitor.map(|v| v.name());
+        .map(|endpoint| endpoint.name().to_owned());
+    let actor = visitor.map(|visitor| visitor.name());
     let owner = actor.is_some() && actor == local.as_deref();
-    let actor_or_local = actor.unwrap_or("");
-    match (path.as_str(), &method) {
+    let message_name = |name| wire_name(name, &["list", "history"]);
+    let member_name = |name| identity_segment(name, &["list"]);
+    let original = || Ok(Some((method.clone(), path.clone())));
+    let operation = match (path.as_str(), &method) {
         (GROUP, &Method::GET) => {
-            if let (Some(group), Some(person)) =
+            let (Some(group), Some(person)) =
                 (query(request.uri(), "membership")?, local.as_deref())
-            {
-                return Ok(Some((
-                    method,
-                    format!(
-                        "{GROUP}/{}/member/{}",
-                        wire_name(&group, &[])?,
-                        identity_segment(person, &["list"])?
-                    ),
-                )));
-            }
+            else {
+                return original();
+            };
+            let group = wire_name(&group, &[])?;
+            let member = member_name(person)?;
+            (method, format!("{GROUP}/{group}/member/{member}"))
         }
         (GROUP, &Method::POST) => {
             let doc = json_request(request, 3 * 1024 * 1024).await?;
-            if doc["type"] == "request_join" {
-                let group = wire_name(doc["topic"].as_str().ok_or_else(invalid)?, &[])?;
-                let member =
-                    identity_segment(local.as_deref().ok_or(Error::MissingHandshake)?, &["list"])?;
-                return Ok(Some((
-                    Method::PUT,
-                    format!("{GROUP}/{group}/member/{member}"),
-                )));
+            if doc["type"] != "request_join" {
+                return original();
             }
+            let group = wire_name(doc["topic"].as_str().ok_or_else(invalid)?, &[])?;
+            let member = member_name(local.as_deref().ok_or(Error::MissingHandshake)?)?;
+            (Method::PUT, format!("{GROUP}/{group}/member/{member}"))
         }
         ("/std/comm/message/list", &Method::GET) => {
-            if request
+            let events = request
                 .headers()
                 .get_all(header::ACCEPT)
                 .iter()
                 .filter_map(|value| value.to_str().ok())
-                .any(super::accepts_events)
-            {
+                .any(super::accepts_events);
+            if events {
                 return Ok(Some((method, format!("{MESSAGE}/history"))));
             }
             if query(request.uri(), "view")?.as_deref() == Some("conversations") {
-                return Ok(Some((method, path)));
+                return original();
             }
-            if let Some(name) = query(request.uri(), "name")? {
-                return Ok(Some((
-                    method,
-                    format!(
-                        "{MESSAGE}/{}/history",
-                        wire_name(&name, &["list", "history"])?
-                    ),
-                )));
-            }
+            let Some(name) = query(request.uri(), "name")? else {
+                return original();
+            };
+            let name = message_name(&name)?;
+            (method, format!("{MESSAGE}/{name}/history"))
         }
-        (MESSAGE, &Method::POST)
-            if !request
+        (MESSAGE, &Method::POST) => {
+            if request
                 .headers()
                 .get(header::CONTENT_TYPE)
-                .is_some_and(|v| v.as_bytes().starts_with(b"multipart/")) =>
-        {
+                .is_some_and(|value| value.as_bytes().starts_with(b"multipart/"))
+            {
+                return if resolves_files { Ok(None) } else { original() };
+            }
             let doc = json_request(request, 3 * 1024 * 1024).await?;
             let kind = doc["type"].as_str().unwrap_or("");
             if resolves_files
@@ -115,152 +108,94 @@ pub(super) async fn operation(
                         | "group_attachment_offer"
                 )
             {
+                // The Message adapter resolves the file and checks its concrete ACL.
                 return Ok(None);
             }
-            let peer = match kind {
+            let send = if owner { Method::PUT } else { Method::POST };
+            let (peer, verb, suffix) = match kind {
                 "text" | "image" | "file" => {
-                    if let Some(group) = ["from", "to"]
+                    let group = ["from", "to"]
                         .into_iter()
                         .filter_map(|field| doc[field].as_str())
-                        .find(|v| v.contains("~#"))
-                    {
-                        Some(group)
-                    } else if owner {
-                        doc["to"].as_str()
-                    } else {
-                        actor
-                    }
+                        .find(|value| value.contains("~#"));
+                    let peer = if owner { doc["to"].as_str() } else { actor };
+                    (group.or(peer), send, "")
                 }
-                "group_history" => doc["topic"].as_str(),
-                "group_push" | "broadcast" => doc["from"].as_str(),
-                "retry" => doc["to"].as_str(),
-                "file_import" | "upload" => doc["peer"].as_str(),
-                "file_read" | "file_info" if !owner => {
-                    if let (Some(peer), Some(file)) = (actor, doc["id"].as_str()) {
-                        let name = identity_segment(peer, &["list", "history"])?;
-                        return Ok(Some((
-                            if kind == "file_read" {
-                                Method::GET
-                            } else {
-                                Method::HEAD
-                            },
-                            format!("{MESSAGE}/{name}/file/{}", segment(file)?),
-                        )));
-                    }
-                    None
-                }
-                _ => None,
+                "group_history" => (doc["topic"].as_str(), Method::GET, "/history"),
+                "group_push" | "broadcast" => (doc["from"].as_str(), Method::POST, ""),
+                "file_import" | "upload" => (doc["peer"].as_str(), Method::POST, "/file"),
+                _ => return original(),
             };
-            if let Some(peer) = peer.filter(|v| *v != "~") {
-                let name = wire_name(peer, &["list", "history"])?;
-                let suffix = match kind {
-                    "upload" | "file_import" => "/file",
-                    "group_history" => "/history",
-                    _ => "",
-                };
-                return Ok(Some((
-                    if kind == "group_history" {
-                        Method::GET
-                    } else if owner && matches!(kind, "text" | "image" | "file" | "retry") {
-                        Method::PUT
-                    } else {
-                        method
-                    },
-                    format!("{MESSAGE}/{name}{suffix}"),
-                )));
-            }
+            let Some(peer) = peer.filter(|name| *name != "~") else {
+                return original();
+            };
+            let name = message_name(peer)?;
+            (verb, format!("{MESSAGE}/{name}{suffix}"))
         }
-        // The verified Message resource adapter checks the concrete upload or
-        // group-file grant after decoding the bounded multipart metadata.
-        (MESSAGE, &Method::POST) if resolves_files => return Ok(None),
-        _ => (),
-    }
-    if let (Some(slug), Some(local)) = (path.strip_prefix("/std/comm/group/"), local.as_deref()) {
-        let parts: Vec<_> = slug.split('/').collect();
-        if !parts[0].contains("%23") {
-            let recipient = identity_segment(local, &["list"])?;
+        _ => {
+            let (Some(slug), Some(local)) =
+                (path.strip_prefix("/std/comm/group/"), local.as_deref())
+            else {
+                return original();
+            };
+            let parts: Vec<_> = slug.split('/').collect();
+            if parts[0].contains("%23") {
+                return original();
+            }
+            let recipient = member_name(local)?;
             let local = identity_segment(local, &[])?;
-            let mut group = wire_name(&format!("{local}~#{}", parts[0]), &[])?;
+            let group = wire_name(&format!("{local}~#{}", parts[0]), &[])?;
             let root = format!("{GROUP}/{group}");
-            if method == Method::GET || method == Method::DELETE {
-                match parts.as_slice() {
-                    [_, "member", "list"] => return Ok(Some((method, format!("{root}/member")))),
-                    [_, "member", person, field] => {
-                        return Ok(Some((
-                            method,
-                            format!(
-                                "{root}/profile/{}/{}",
-                                identity_segment(person, &["list"])?,
-                                field
-                            ),
-                        )));
-                    }
-                    [_, "member"] if actor.is_some() => {
-                        return Ok(Some((
-                            method,
-                            format!(
-                                "{root}/member/{}",
-                                identity_segment(actor_or_local, &["list"])?
-                            ),
-                        )));
-                    }
-                    [_, "avatar"] => return Ok(Some((method, format!("{root}/avatar")))),
-                    [_] if method == Method::GET && actor.is_some() => {
-                        return Ok(Some((
-                            method,
-                            format!(
-                                "{root}/member/{}",
-                                identity_segment(actor_or_local, &["list"])?
-                            ),
-                        )));
-                    }
-                    [_] => return Ok(Some((method, root))),
-                    _ => (),
-                }
-            }
-            if method == Method::POST {
-                let doc = json_request(request, 3 * 1024 * 1024).await?;
-                if parts.as_slice() == [parts[0], "broadcast"] {
-                    return Ok(Some((Method::POST, format!("{MESSAGE}/{group}"))));
-                }
-                let action = doc["type"].as_str().unwrap_or("");
-                if parts.len() == 1 && action == "create" {
-                    return Ok(Some((Method::PUT, root)));
-                }
-                if parts.len() == 2 && parts[1] == "member" {
-                    let (verb, collection, member) = match action {
-                        "apply" => (Method::PUT, "member", actor),
-                        "invite" => {
-                            group = wire_name(doc["group"].as_str().ok_or_else(invalid)?, &[])?;
-                            return Ok(Some((
-                                Method::PUT,
-                                format!("{GROUP}/{group}/member/{recipient}"),
-                            )));
+            match method {
+                Method::GET | Method::DELETE => {
+                    let suffix = match (parts.as_slice(), actor, &method) {
+                        ([_, "member", "list"], _, _) => "/member".into(),
+                        ([_, "member", person, field], _, _) => {
+                            format!("/profile/{}/{field}", member_name(person)?)
                         }
-                        "approve" | "add" | "resend" => {
-                            (Method::PUT, "member", doc["name"].as_str())
+                        ([_, "member"], Some(actor), _) | ([_], Some(actor), &Method::GET) => {
+                            format!("/member/{}", member_name(actor)?)
                         }
-                        "dismiss" | "cancel" | "remove" => {
-                            (Method::DELETE, "member", doc["name"].as_str())
-                        }
-                        "leave" => (Method::DELETE, "member", actor),
-                        "nickname" => (Method::PATCH, "member", actor),
-                        _ => return Ok(Some((method, path))),
+                        ([_, "avatar"], _, _) => "/avatar".into(),
+                        ([_], _, _) => String::new(),
+                        _ => return original(),
                     };
-                    if let Some(member) = member {
-                        return Ok(Some((
-                            verb,
-                            format!(
-                                "{GROUP}/{group}/{collection}/{}",
-                                identity_segment(member, &["list"])?
-                            ),
-                        )));
+                    (method, format!("{root}{suffix}"))
+                }
+                Method::POST => {
+                    let doc = json_request(request, 3 * 1024 * 1024).await?;
+                    let action = doc["type"].as_str().unwrap_or("");
+                    match parts.as_slice() {
+                        [_, "broadcast"] => (Method::POST, format!("{MESSAGE}/{group}")),
+                        [_] if action == "create" => (Method::PUT, root),
+                        [_, "member"] if action == "invite" => {
+                            let group = wire_name(doc["group"].as_str().ok_or_else(invalid)?, &[])?;
+                            (Method::PUT, format!("{GROUP}/{group}/member/{recipient}"))
+                        }
+                        [_, "member"] => {
+                            let (verb, member) = match action {
+                                "apply" => (Method::PUT, actor),
+                                "approve" | "add" | "resend" => (Method::PUT, doc["name"].as_str()),
+                                "dismiss" | "cancel" | "remove" => {
+                                    (Method::DELETE, doc["name"].as_str())
+                                }
+                                "leave" => (Method::DELETE, actor),
+                                "nickname" => (Method::PATCH, actor),
+                                _ => return original(),
+                            };
+                            let Some(member) = member else {
+                                return original();
+                            };
+                            (verb, format!("{root}/member/{}", member_name(member)?))
+                        }
+                        _ => return original(),
                     }
                 }
+                _ => return original(),
             }
         }
-    }
-    Ok(Some((method, path)))
+    };
+    Ok(Some(operation))
 }
 
 // The old flat RPC grants have a defined meaning only for authenticated inbound
@@ -273,23 +208,33 @@ pub(super) async fn compatibility_operation(
     visitor: Option<&access_control::Visitor>,
     local: Option<&str>,
 ) -> Result<(Method, String)> {
-    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
     let (Some(visitor), Some(local)) = (visitor, local) else {
         return Ok((method, path));
     };
     let actor = visitor.name();
     let subject = visitor.subject_id().as_bytes().to_vec();
-    if actor == local
-        || !(path.starts_with("/std/comm/message/") || path.starts_with("/std/comm/group/"))
-    {
+    let Some((service @ ("group" | "message"), tail)) = path
+        .strip_prefix("/std/comm/")
+        .and_then(|resource| resource.split_once('/'))
+    else {
+        return Ok((method, path));
+    };
+    if actor == local {
         return Ok((method, path));
     }
     // A legacy private Message RPC grant included authenticated reads of shared
     // files. Never derive those reads from a new conversation-only POST grant.
+    let params: [sea_orm::Value; 4] = [
+        actor.into(),
+        path.as_str().into(),
+        method.as_str().into(),
+        subject.into(),
+    ];
     let peer = identity_segment(actor, &["list", "history"])?;
-    let peer_file = format!("{MESSAGE}/{peer}/file/");
-    if matches!(method, Method::GET | Method::HEAD)
-        && path
+    let peer_file = format!("{peer}/file/");
+    if service == "message"
+        && matches!(method, Method::GET | Method::HEAD)
+        && tail
             .strip_prefix(&peer_file)
             .is_some_and(|id| !id.is_empty() && !id.contains('/'))
     {
@@ -300,146 +245,67 @@ pub(super) async fn compatibility_operation(
                            AND (api='/' OR api=?2 OR instr(?2,api||'/')=1))
             AND NOT EXISTS(SELECT 1 FROM access_rules WHERE method='POST' AND grantee IN (?1,'**','*?')
                            AND length(api)>length('/std/comm/message') AND (api=?2 OR instr(?2,api||'/')=1)) AS legacy";
-        let statement = Statement::from_sql_and_values(
-            DatabaseBackend::Sqlite,
-            LEGACY_READ,
-            [
-                actor.into(),
-                path.as_str().into(),
-                method.as_str().into(),
-                subject.into(),
-            ],
-        );
-        let row = access
-            .database()
-            .query_one_raw(statement)
-            .await
-            .map_err(|e| Error::InvalidConfig(e.to_string()))?;
-        let legacy = row
-            .and_then(|r| r.try_get::<bool>("", "legacy").ok())
-            .unwrap_or(false);
+        let legacy = matches_legacy_rule(access, LEGACY_READ, params).await?;
         return Ok((if legacy { Method::POST } else { method }, path));
     }
     let actor_short = identity_segment(actor, &[])?;
     let local_short = identity_segment(local, &[])?;
-    let (legacy_method, legacy_path) = if let Some(tail) = path.strip_prefix("/std/comm/group/") {
-        let mut parts = tail.split('/');
-        let Some((host, topic)) = parts.next().and_then(|g| g.split_once("~%23")) else {
-            return Ok((method, path));
-        };
-        let suffix = parts.collect::<Vec<_>>();
-        let self_member = host == local_short;
-        let intake = match suffix.as_slice() {
-            ["member", member]
-                if self_member
-                    && *member == peer
-                    && matches!(method, Method::PUT | Method::PATCH | Method::DELETE) =>
-            {
-                true
-            }
-            ["requests" | "leaves", member]
-                if self_member && *member == peer && method == Method::PUT =>
-            {
-                true
-            }
-            ["inbox", "invitation"] if host == actor_short && method == Method::PUT => true,
-            _ => false,
-        };
+    let mut parts = tail.split('/');
+    let Some((host, topic)) = parts.next().and_then(|name| name.split_once("~%23")) else {
+        return Ok((method, path));
+    };
+    let suffix = (parts.next(), parts.next(), parts.next());
+    let legacy_path = if service == "group" {
+        let intake = matches!(suffix, (Some("member"), _, None))
+            && host == local_short
+            && suffix.1 == Some(peer.as_str())
+            && matches!(method, Method::PUT | Method::PATCH | Method::DELETE);
         if !intake {
             return Ok((method, path));
         }
-        (Method::POST, format!("{GROUP}/{topic}/member"))
-    } else if let Some(tail) = path.strip_prefix("/std/comm/message/") {
-        let mut parts = tail.split('/');
-        let Some((host, topic)) = parts.next().and_then(|g| g.split_once("~%23")) else {
-            return Ok((method, path));
-        };
+        format!("{GROUP}/{topic}/member")
+    } else {
         if host != local_short && host != actor_short {
             return Ok((method, path));
         }
-        match (parts.next(), parts.next(), parts.next()) {
-            (None, None, None) if method == Method::POST => {
-                (Method::POST, format!("{GROUP}/{topic}/broadcast"))
-            }
-            (Some("history"), None, None) if method == Method::GET => {
-                (Method::POST, MESSAGE.to_owned())
-            }
+        match suffix {
+            (None, None, None) if method == Method::POST => format!("{GROUP}/{topic}/broadcast"),
+            (Some("history"), None, None) if method == Method::GET => MESSAGE.to_owned(),
             (Some("file"), Some(id), None)
                 if !id.is_empty()
                     && matches!(method, Method::GET | Method::HEAD | Method::PATCH) =>
             {
-                (Method::POST, MESSAGE.to_owned())
+                MESSAGE.to_owned()
             }
             _ => return Ok((method, path)),
         }
-    } else {
-        return Ok((method, path));
     };
     const LEGACY_GROUP: &str = "
         SELECT EXISTS(SELECT 1 FROM contacts WHERE name=?1 AND subject_id=?4 AND status=2)
-        AND EXISTS(SELECT 1 FROM access_rules WHERE (api=?5 OR instr(?5,api||'/')=1) AND method IN (?6,'*') AND grantee IN (?1,'**','*?'))
+        AND EXISTS(SELECT 1 FROM access_rules WHERE (api=?5 OR instr(?5,api||'/')=1) AND method IN ('POST','*') AND grantee IN (?1,'**','*?'))
         AND NOT EXISTS(SELECT 1 FROM access_rules WHERE method IN (?3,'*') AND grantee IN (?1,'**','*?')
                        AND (api='/' OR api=?2 OR instr(?2,api||'/')=1) AND api NOT IN ('/std/comm/message','/std/comm/group')) AS legacy";
-    let statement = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        LEGACY_GROUP,
-        [
-            actor.into(),
-            path.as_str().into(),
-            method.as_str().into(),
-            subject.into(),
-            legacy_path.as_str().into(),
-            legacy_method.as_str().into(),
-        ],
-    );
+    let params = params.into_iter().chain([legacy_path.as_str().into()]);
+    if matches_legacy_rule(access, LEGACY_GROUP, params).await? {
+        Ok((Method::POST, legacy_path))
+    } else {
+        Ok((method, path))
+    }
+}
+
+async fn matches_legacy_rule(
+    access: &access_control::AccessService,
+    sql: &str,
+    params: impl IntoIterator<Item = sea_orm::Value>,
+) -> Result<bool> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let statement = Statement::from_sql_and_values(DatabaseBackend::Sqlite, sql, params);
     let row = access
         .database()
         .query_one_raw(statement)
         .await
-        .map_err(|e| Error::InvalidConfig(e.to_string()))?;
-    let legacy = row
-        .and_then(|r| r.try_get::<bool>("", "legacy").ok())
-        .unwrap_or(false);
-    Ok(if legacy {
-        (legacy_method, legacy_path)
-    } else {
-        (method, path)
-    })
-}
-
-// Canonicalize concrete paths at rule creation and deletion as well as at use.
-pub(super) async fn rule_target(request: &mut Request<AxumBody>) -> Result<()> {
-    if request.uri().path() == "/std/acl/access"
-        && let Some(query) = request.uri().query()
-    {
-        let mut params = form_urlencoded::Serializer::new(String::new());
-        for (k, v) in form_urlencoded::parse(query.as_bytes()) {
-            if k == "api" {
-                params.append_pair(&k, &canonical(&v)?);
-            } else {
-                params.append_pair(&k, &v);
-            }
-        }
-        let mut parts = request.uri().clone().into_parts();
-        parts.path_and_query = Some(
-            format!("/std/acl/access?{}", params.finish())
-                .parse()
-                .map_err(|_| invalid())?,
-        );
-        *request.uri_mut() = http::Uri::from_parts(parts).map_err(|_| invalid())?;
-    } else if request.uri().path() == "/std/acl/allow"
-        && matches!(*request.method(), Method::PATCH | Method::DELETE)
-    {
-        let mut doc = json_request(request, 65536).await?;
-        if let Some(raw) = doc["api"].as_str() {
-            let path = canonical(raw)?;
-            if path != raw {
-                doc["api"] = path.into();
-                let bytes = serde_json::to_vec(&doc).map_err(|_| invalid())?;
-                request.headers_mut().remove(header::CONTENT_LENGTH);
-                *request.body_mut() = AxumBody::from(bytes);
-            }
-        }
-    }
-    Ok(())
+        .map_err(|error| Error::InvalidConfig(error.to_string()))?;
+    Ok(row
+        .and_then(|row| row.try_get::<bool>("", "legacy").ok())
+        .unwrap_or(false))
 }

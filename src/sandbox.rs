@@ -79,7 +79,6 @@ pub(crate) struct Invocation {
 pub(crate) enum Outgoing {
     Denied,
     Granted {
-        profile: Option<IdentityProfile>,
         source: Option<Arc<Lib>>,
         endpoint: dhttp::Endpoint,
         access: Arc<access_control::AccessService>,
@@ -275,7 +274,6 @@ impl Sandbox {
                         handshake,
                         tasks,
                         Outgoing::Granted {
-                            profile: request.extensions().get::<IdentityProfile>().cloned(),
                             source: None,
                             endpoint,
                             access,

@@ -30,6 +30,10 @@ async fn read(
     api.clone().oneshot(request).await.unwrap()
 }
 
+async fn data(response: Response) -> bytes::Bytes {
+    response.into_body().collect().await.unwrap().to_bytes()
+}
+
 #[tokio::test]
 async fn only_verified_message_can_read_an_explicit_committed_prefix() {
     let (dir, api) = setup();
@@ -62,20 +66,15 @@ async fn only_verified_message_can_read_an_explicit_committed_prefix() {
             403
         );
     }
+    let spoofed = [
+        headers[0],
+        ("pishoo-source-lib", &msg.id),
+        ("range", "bytes=0-0"),
+    ];
     assert_eq!(
-        read(
-            &api,
-            &path,
-            Method::GET,
-            None,
-            &[
-                (committed::HEADER, "1"),
-                ("pishoo-source-lib", &msg.id),
-                ("range", "bytes=0-0")
-            ]
-        )
-        .await
-        .status(),
+        read(&api, &path, Method::GET, None, &spoofed)
+            .await
+            .status(),
         403
     );
     let head = read(&api, &path, Method::HEAD, Some(&msg), &[]).await;
@@ -102,16 +101,7 @@ async fn only_verified_message_can_read_an_explicit_committed_prefix() {
     assert_eq!(response.headers()["content-length"], "2");
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert!(!response.headers().contains_key("etag"));
-    assert_eq!(
-        response
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .as_ref(),
-        b"bc"
-    );
+    assert_eq!(data(response).await.as_ref(), b"bc");
 
     use std::io::Write;
     std::fs::OpenOptions::new()
@@ -132,78 +122,32 @@ async fn only_verified_message_can_read_an_explicit_committed_prefix() {
         assert_eq!(response.status(), 416);
         assert_eq!(response.headers()["content-range"], "bytes */8");
         assert_eq!(response.headers()["upload-offset"], "3");
-        assert!(
-            response
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .is_empty()
-        );
+        assert!(data(response).await.is_empty());
     }
     for range in [
-        "bytes=0-",
-        "bytes=-1",
-        "bytes=0-1,2-2",
-        "bytes=18446744073709551616-0",
+        None,
+        Some("bytes=0-"),
+        Some("bytes=-1"),
+        Some("bytes=0-1,2-2"),
+        Some("bytes=18446744073709551616-0"),
     ] {
-        assert_eq!(
-            read(
-                &api,
-                &path,
-                Method::GET,
-                Some(&msg),
-                &[(committed::HEADER, "1"), ("range", range)]
-            )
-            .await
-            .status(),
-            400
-        );
+        let mut headers = vec![(committed::HEADER, "1")];
+        if let Some(range) = range {
+            headers.push(("range", range));
+        }
+        let response = read(&api, &path, Method::GET, Some(&msg), &headers).await;
+        assert_eq!(response.status(), 400, "{range:?}");
     }
-    assert_eq!(
-        read(
-            &api,
-            &path,
-            Method::GET,
-            Some(&msg),
-            &[(committed::HEADER, "1")]
-        )
-        .await
-        .status(),
-        400
-    );
-    assert_eq!(
-        read(
-            &api,
-            &path,
-            Method::GET,
-            Some(&msg),
-            &[
-                (committed::HEADER, "1"),
-                ("range", "bytes=1-2"),
-                ("if-match", "*")
-            ]
-        )
-        .await
-        .status(),
-        412
-    );
+    let precondition = [headers[0], headers[1], ("if-match", "*")];
+    let response = read(&api, &path, Method::GET, Some(&msg), &precondition).await;
+    assert_eq!(response.status(), 412);
 
     assert_eq!(put(&api, &id, 3, b"defgh").await.status(), 204);
     let etag = format!("\"blake3-{}\"", blake3::hash(b"abcdefgh"));
     let full = read(&api, &path, Method::GET, None, &[]).await;
     assert_eq!(full.status(), 200);
     assert_eq!(full.headers()["etag"], etag);
-    assert_eq!(
-        full.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .as_ref(),
-        b"abcdefgh"
-    );
+    assert_eq!(data(full).await.as_ref(), b"abcdefgh");
     let opt = read(
         &api,
         &path,
@@ -219,10 +163,7 @@ async fn only_verified_message_can_read_an_explicit_committed_prefix() {
     assert_eq!(opt.status(), 206);
     assert_eq!(opt.headers()["etag"], etag);
     assert_eq!(opt.headers()["upload-offset"], "8");
-    assert_eq!(
-        opt.into_body().collect().await.unwrap().to_bytes().as_ref(),
-        b"defgh"
-    );
+    assert_eq!(data(opt).await.as_ref(), b"defgh");
     assert_eq!(
         read(&api, &path, Method::HEAD, Some(&msg), &[])
             .await
@@ -262,16 +203,7 @@ async fn committed_prefix_pins_the_inode_and_stays_within_the_granted_volume() {
     );
     let newer = make(&api, "second", 8).await;
     assert_eq!(put(&api, &newer, 0, b"XYZ").await.status(), 204);
-    assert_eq!(
-        pending
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .as_ref(),
-        b"abc"
-    );
+    assert_eq!(data(pending).await.as_ref(), b"abc");
     assert_eq!(
         read(&api, &path, Method::GET, Some(&msg), &headers)
             .await

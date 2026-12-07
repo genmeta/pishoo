@@ -8,7 +8,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::{Failure, fail};
 
-async fn remote_response(
+pub(super) async fn remote(
     endpoint: &dhttp::Endpoint,
     target: &str,
     method: Method,
@@ -16,8 +16,8 @@ async fn remote_response(
     body: Option<&Value>,
     expected: Option<&str>,
 ) -> Result<(u16, Value, String), Failure> {
-    let emitted = std::sync::atomic::AtomicBool::new(false);
-    tokio::time::timeout(Duration::from_secs(15), async {
+    let mut emitted = false;
+    let response = tokio::time::timeout(Duration::from_secs(15), async {
         let uri: http::Uri = format!("https://{target}{path}")
             .parse()
             .map_err(|_| fail(400, "invalid contact URI"))?;
@@ -29,41 +29,34 @@ async fn remote_response(
                 .map_err(|_| fail(409, "invalid contact identity"))?;
             request = request.expect_remote_owner_hash(hash);
         }
-        let response = if let Some(body) = body {
-            let (mut writer, response) = request
-                .header(
-                    http::header::CONTENT_TYPE,
-                    "application/json".parse().unwrap(),
-                )
-                .body(dhttp::WndBuf::new(65536))
-                .await
-                .map_err(|e| fail(502, e.to_string()))?;
+        if body.is_some() {
+            request = request.header(
+                http::header::CONTENT_TYPE,
+                "application/json".parse().unwrap(),
+            );
+        }
+        let (mut writer, response) = request
+            .body(dhttp::WndBuf::new(65536))
+            .await
+            .map_err(|error| fail(502, error.to_string()))?;
+        if let Some(body) = body {
             writer
                 .write_all(&serde_json::to_vec(body).unwrap())
                 .await
-                .map_err(|e| fail(502, e.to_string()))?;
-            emitted.store(true, std::sync::atomic::Ordering::Relaxed);
-            writer
-                .shutdown()
-                .await
-                .map_err(|_| fail(504, "contact request outcome unknown"))?;
-            response
-                .await
-                .map_err(|_| fail(504, "contact request outcome unknown"))?
-        } else {
-            let (mut writer, response) = request
-                .body(dhttp::WndBuf::new(65536))
-                .await
-                .map_err(|e| fail(502, e.to_string()))?;
-            writer
-                .shutdown()
-                .await
-                .map_err(|e| fail(502, e.to_string()))?;
-            emitted.store(true, std::sync::atomic::Ordering::Relaxed);
-            response
-                .await
-                .map_err(|_| fail(504, "contact request outcome unknown"))?
-        };
+                .map_err(|error| fail(502, error.to_string()))?;
+            emitted = true;
+        }
+        writer.shutdown().await.map_err(|error| {
+            if emitted {
+                fail(504, "contact request outcome unknown")
+            } else {
+                fail(502, error.to_string())
+            }
+        })?;
+        emitted = true;
+        let response = response
+            .await
+            .map_err(|_| fail(504, "contact request outcome unknown"))?;
         let authority = response
             .extensions()
             .get::<dhttp::RemoteAuthority>()
@@ -99,23 +92,12 @@ async fn remote_response(
     })
     .await
     .map_err(|_| {
-        if emitted.load(std::sync::atomic::Ordering::Relaxed) {
+        if emitted {
             fail(504, "contact request outcome unknown")
         } else {
             fail(504, "contact connection timed out")
         }
-    })?
-}
-
-pub(super) async fn remote(
-    endpoint: &dhttp::Endpoint,
-    target: &str,
-    method: Method,
-    path: &str,
-    body: Option<&Value>,
-    expected: Option<&str>,
-) -> Result<(u16, Value, String), Failure> {
-    let response = remote_response(endpoint, target, method, path, body, expected).await?;
+    })??;
     if !matches!(response.0, 200 | 201) {
         let reason = response.1["error"]
             .as_str()

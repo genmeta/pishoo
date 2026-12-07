@@ -11,20 +11,7 @@ async fn signed_forward_checks_appointment_and_records_the_authenticated_result(
         root.path(),
         &[("alice", "alice.dhttp.net"), ("bob", "bob.dhttp.net")],
     );
-    dhttp::DhttpNetwork::init().await.unwrap();
-    qtls::RootCerts::set([qtls::CertificateDer::from(
-        std::fs::read(root.path().join("ca.der")).unwrap(),
-    )])
-    .unwrap();
-    let socket = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(socket.local_addr().unwrap());
-    qprotocol::Dock::global()
-        .add(socket.clone())
-        .unwrap()
-        .unwrap();
-    let _socket = scopeguard::guard(socket, |s| {
-        qprotocol::Dock::global().remove(&s);
-    });
+    let (address, _socket) = loopback_quic(root.path()).await;
     dhttp::resolve::Resolver::add(Arc::new(PeerResolver(address)));
     let runtime = Arc::new(WasmRuntime::new().unwrap());
     let mut a = Server::load(profile(root.path(), "alice"), runtime.clone())
@@ -42,7 +29,7 @@ async fn signed_forward_checks_appointment_and_records_the_authenticated_result(
         .as_str()
         .to_owned();
         crate::setup::open_config(&local.profile,rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap().execute(
-            "INSERT INTO acl.contacts(name,subject_id,status,created_at,updated_at,expired_after) VALUES(?1,?2,2,1,2,3)",
+            "INSERT INTO acl.contacts(name,subject_id,status,created_at,updated_at) VALUES(?1,?2,2,1,2)",
             params![peer.endpoint.name(),subject.as_bytes()]).unwrap();
     }
     b.access
@@ -153,38 +140,13 @@ async fn signed_forward_checks_appointment_and_records_the_authenticated_result(
     let status = response.status();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    for (server, direction) in [(&a, "out"), (&b, "in")] {
-        let db =
-            crate::setup::open_config(&server.profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap();
-        let (json, status): (String, u16) = db
-            .query_row(
-                "SELECT evidence,http_status FROM signed_http_operation WHERE direction=?",
-                [direction],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        let proof: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(status, 200);
-        assert_eq!(proof["operator"], "alice.dhttp.net");
-        assert_eq!(proof["represented"], "bob.dhttp.net");
-        assert!(
-            proof["signature_input"]
-                .as_str()
-                .unwrap()
-                .contains("\"pishoo-package-version\"")
-        );
-        assert!(
-            proof["signed_content"]
-                .as_str()
-                .unwrap()
-                .contains("\"pishoo-package-version\": 0.3.8")
-        );
-        assert_eq!(proof["target_uri"], "https://bob.dhttp.net/std/sys/listen");
-        if direction == "in" {
-            assert_eq!(proof["appointment_id"], first["version"]);
-        }
-    }
+    let db = crate::setup::open_config(&b.profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM signed_http_nonce", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
     // An authenticated write carries an independently recomputable body digest.
     use tokio::io::AsyncWriteExt;
     b.access
@@ -221,11 +183,7 @@ async fn signed_forward_checks_appointment_and_records_the_authenticated_result(
         "internal"
     );
     let before: i64 = db
-        .query_row(
-            "SELECT count(*) FROM signed_http_operation WHERE direction='in'",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT count(*) FROM signed_http_nonce", [], |r| r.get(0))
         .unwrap();
     // Exercise the normal verifier with an invalid digest; no write reaches settings.
     let target = "https://bob.dhttp.net/std/sys/listen";
@@ -244,12 +202,10 @@ async fn signed_forward_checks_appointment_and_records_the_authenticated_result(
     .as_str()
     .to_owned();
     crate::routes::signatures::sign(
-        &a.profile,
         &a.endpoint,
         &mut parts,
         write,
         Some((b.endpoint.name(), &b_subject)),
-        None,
     )
     .unwrap();
     let (mut writer, response) = a
@@ -265,11 +221,9 @@ async fn signed_forward_checks_appointment_and_records_the_authenticated_result(
         "internal"
     );
     assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM signed_http_operation WHERE direction='in'",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
+        db.query_row("SELECT count(*) FROM signed_http_nonce", [], |r| {
+            r.get::<_, i64>(0)
+        })
         .unwrap(),
         before
     );

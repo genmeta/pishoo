@@ -11,10 +11,9 @@ use serde_json::{Value, json};
 
 use crate::{Error, Result};
 
-pub(super) fn subject(authority: &dhttp::LocalAuthority) -> Result<String> {
-    let ski =
-        dhttp_home::certificate::extract_dhttp_subject_key_identifier(authority.certificates())
-            .map_err(|_| Error::Denied)?;
+pub(super) fn subject(certificates: &[qtls::CertificateDer<'_>]) -> Result<String> {
+    let ski = dhttp_home::certificate::extract_dhttp_subject_key_identifier(certificates)
+        .map_err(|_| Error::Denied)?;
     Ok(ski.owner_hash().as_str().to_owned())
 }
 
@@ -24,13 +23,17 @@ pub(super) fn database(profile: &IdentityProfile) -> Result<Connection> {
 
 pub(super) fn active(
     db: &Connection,
-    owner: &str,
     owner_subject: &str,
     agent: &str,
     agent_subject: &str,
 ) -> Result<Option<String>> {
-    Ok(db.query_row("SELECT version FROM identity_delegation WHERE owner_name=?1 AND owner_subject=?2 AND agent_name=?3 AND agent_subject=?4 AND revoked_at IS NULL",
-        params![owner,owner_subject,agent,agent_subject],|r|r.get(0)).optional()?)
+    Ok(db
+        .query_row(
+            "SELECT version FROM identity_delegation WHERE owner_subject=?1 AND agent_name=?2 AND agent_subject=?3",
+            params![owner_subject, agent, agent_subject],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 pub(super) fn bound_contact(db: &Connection, name: &str) -> Result<String> {
@@ -87,7 +90,7 @@ async fn handle(
     request: Request<Body>,
 ) -> Result<Response> {
     let owner = endpoint.name();
-    let owner_subject = subject(&endpoint.local_authority()?)?;
+    let owner_subject = subject(endpoint.local_authority()?.certificates())?;
     let visitor = request
         .extensions()
         .get::<access_control::Visitor>()
@@ -108,10 +111,16 @@ async fn handle(
     let method = request.method().clone();
     let mut db = database(profile)?;
     if method == Method::GET {
-        let mut query=db.prepare("SELECT agent_name,agent_subject,version,appointed_at FROM identity_delegation WHERE owner_name=? AND owner_subject=? AND revoked_at IS NULL ORDER BY agent_name")?;
-        let rows=query.query_map(params![owner,owner_subject],|r|Ok(json!({
-            "name":r.get::<_,String>(0)?,"subject_id":r.get::<_,String>(1)?,"version":r.get::<_,String>(2)?,"appointed_at":r.get::<_,i64>(3)?
-        })))?.collect::<rusqlite::Result<Vec<Value>>>()?;
+        let mut query = db.prepare(
+            "SELECT agent_name,agent_subject,version,appointed_at FROM identity_delegation WHERE owner_subject=? ORDER BY agent_name",
+        )?;
+        let rows = query
+            .query_map([&owner_subject], |r| {
+                Ok(json!({
+                    "name":r.get::<_,String>(0)?,"subject_id":r.get::<_,String>(1)?,"version":r.get::<_,String>(2)?,"appointed_at":r.get::<_,i64>(3)?
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<Value>>>()?;
         return Ok(Json(json!({"items":rows})).into_response());
     }
     let agent = request
@@ -129,8 +138,10 @@ async fn handle(
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix('"')?.strip_suffix('"'))
             .ok_or_else(|| Error::BadRequest("If-Match must identify the appointment".into()))?;
-        let changed=db.execute("UPDATE identity_delegation SET revoked_at=unixepoch() WHERE owner_name=?1 AND owner_subject=?2 AND agent_name=?3 AND version=?4 AND revoked_at IS NULL",
-            params![owner,owner_subject,agent,version])?;
+        let changed = db.execute(
+            "DELETE FROM identity_delegation WHERE owner_subject=?1 AND agent_name=?2 AND version=?3",
+            params![owner_subject, agent, version],
+        )?;
         if changed != 1 {
             return Err(conflict("appointment_changed"));
         }
@@ -151,15 +162,15 @@ async fn handle(
         return Err(conflict("contact_subject_changed"));
     }
     let version = if let Some(previous) =
-        active(&tx, owner, &owner_subject, &agent, &input.subject_id)?
+        active(&tx, &owner_subject, &agent, &input.subject_id)?
     {
         previous
     } else {
         let version = random_id()?;
-        tx.execute("UPDATE identity_delegation SET revoked_at=unixepoch() WHERE owner_name=?1 AND owner_subject=?2 AND agent_name=?3 AND revoked_at IS NULL",params![owner,owner_subject,agent])?;
         tx.execute(
-            "INSERT INTO identity_delegation VALUES (?1,?2,?3,?4,?5,unixepoch(),NULL)",
-            params![version, owner, owner_subject, agent, input.subject_id],
+            "INSERT INTO identity_delegation(agent_name,owner_subject,agent_subject,version,appointed_at) VALUES (?1,?2,?3,?4,unixepoch())
+             ON CONFLICT(agent_name) DO UPDATE SET owner_subject=excluded.owner_subject,agent_subject=excluded.agent_subject,version=excluded.version,appointed_at=excluded.appointed_at",
+            params![agent, owner_subject, input.subject_id, version],
         )?;
         version
     };

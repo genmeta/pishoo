@@ -2,160 +2,32 @@
 //! Rewrite the authority scopes into the same Access rules that the host evaluates.
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{Error, Result};
+use crate::Result;
 
 const GROUP: &str = "/std/comm/group";
 const MESSAGE: &str = "/std/comm/message";
 const AUTHOR: &str = "dev.genmeta.tech.dhttp.net";
 
-// Old and current routes are relative to the service roots. The current path is
-// absolute where an operation moved between services.
-const MAP: &[(&str, &str, &str, &str, &str)] = &[
+// Paths are relative to their service roots. Group broadcast is the one
+// operation whose authority moves to a different service.
+const GROUP_READS: &[(&str, &str)] = &[
+    ("/{topic}/member/list", "/{own_group}/member"),
+    ("/{topic}/avatar", "/{own_group}/avatar"),
     (
-        GROUP,
-        "POST",
-        "/{topic}/broadcast",
-        "POST",
-        "/std/comm/message/{own_group}",
-    ),
-    (
-        GROUP,
-        "GET",
-        "/{topic}/member/list",
-        "GET",
-        "/std/comm/group/{own_group}/member",
-    ),
-    (
-        GROUP,
-        "GET",
-        "/{topic}/avatar",
-        "GET",
-        "/std/comm/group/{own_group}/avatar",
-    ),
-    (
-        GROUP,
-        "GET",
         "/{topic}/member/{member}/avatar",
-        "GET",
-        "/std/comm/group/{own_group}/profile/{member}/avatar",
+        "/{own_group}/profile/{member}/avatar",
     ),
     (
-        GROUP,
-        "GET",
         "/{topic}/member/{member}/nickname",
-        "GET",
-        "/std/comm/group/{own_group}/member/{member}",
+        "/{own_group}/member/{member}",
     ),
     (
-        GROUP,
-        "GET",
         "/{topic}/member/{member}/introduction",
-        "GET",
-        "/std/comm/group/{own_group}/member/{member}",
+        "/{own_group}/member/{member}",
     ),
-    (
-        GROUP,
-        "GET",
-        "/{topic}/member",
-        "GET",
-        "/std/comm/group/{own_group}/member/{caller}",
-    ),
-    (
-        GROUP,
-        "GET",
-        "/{topic}/member/list",
-        "GET",
-        "/std/comm/group/{own_group}/member/{member}",
-    ),
-    (
-        GROUP,
-        "POST",
-        "/{topic}/member",
-        "PUT",
-        "/std/comm/group/{own_group}/member/{caller}",
-    ),
-    (
-        GROUP,
-        "POST",
-        "/{topic}/member",
-        "PUT",
-        "/std/comm/group/{peer_group}/member/{owner}",
-    ),
-    (
-        GROUP,
-        "POST",
-        "/{topic}/member",
-        "PATCH",
-        "/std/comm/group/{own_group}/member/{caller}",
-    ),
-    (
-        GROUP,
-        "POST",
-        "/{topic}/member",
-        "DELETE",
-        "/std/comm/group/{own_group}/member/{caller}",
-    ),
-    (MESSAGE, "POST", "", "POST", "/std/comm/message/{caller}"),
-    (
-        MESSAGE,
-        "POST",
-        "",
-        "GET",
-        "/std/comm/message/{caller}/file/{file}",
-    ),
-    (
-        MESSAGE,
-        "POST",
-        "",
-        "HEAD",
-        "/std/comm/message/{caller}/file/{file}",
-    ),
-    (
-        MESSAGE,
-        "POST",
-        "",
-        "GET",
-        "/std/comm/message/{own_group}/history",
-    ),
-    (
-        MESSAGE,
-        "POST",
-        "",
-        "GET",
-        "/std/comm/message/{own_group}/file/{file}",
-    ),
-    (
-        MESSAGE,
-        "POST",
-        "",
-        "HEAD",
-        "/std/comm/message/{own_group}/file/{file}",
-    ),
-    (
-        MESSAGE,
-        "POST",
-        "",
-        "PATCH",
-        "/std/comm/message/{own_group}/file/{file}",
-    ),
+    ("/{topic}/member", "/{own_group}/member/{caller}"),
+    ("/{topic}/member/list", "/{own_group}/member/{member}"),
 ];
-
-/// Hash the ACL snapshot, including identity bindings used by the conversion.
-pub(super) fn revision(db: &Connection) -> Result<String> {
-    let mut digest = blake3::Hasher::new();
-    for sql in [
-        "SELECT json_array(grantee,method,api,effect,hex(grantee_subject)) FROM acl.access_rules ORDER BY grantee,method,api",
-        "SELECT json_array(name,hex(subject_id),status) FROM acl.contacts ORDER BY name",
-    ] {
-        let mut q = db.prepare(sql)?;
-        for row in q.query_map([], |r| r.get::<_, String>(0))? {
-            let row = row?;
-            digest.update(row.as_bytes());
-            digest.update(b"\n");
-        }
-    }
-    Ok(digest.finalize().to_hex().to_string())
-}
 
 fn pattern(api: &str, template: &str, target: &str) -> Option<String> {
     let mut bound = target.to_owned();
@@ -186,13 +58,7 @@ fn pattern(api: &str, template: &str, target: &str) -> Option<String> {
     Some(bound)
 }
 
-pub(super) fn transition(
-    db: &Connection,
-    id: &str,
-    from: &str,
-    to: &str,
-    planned: Option<&str>,
-) -> Result<()> {
+pub(super) fn transition(db: &Connection, id: &str, from: &str, to: &str) -> Result<()> {
     let (_, package) = id.split_once('/').unwrap_or(("", id));
     if !id.starts_with(&format!("{AUTHOR}/")) {
         return Ok(());
@@ -213,14 +79,6 @@ pub(super) fn transition(
     {
         return Ok(());
     }
-    if let Some(planned) = planned
-        && planned != revision(db)?
-    {
-        return Err(Error::PackagePolicy {
-            code: "acl_revision_changed",
-            status: http::StatusCode::CONFLICT,
-        });
-    }
     let mut rules = db.prepare("SELECT method,api,effect,grantee,grantee_subject,created_at,updated_at
         FROM acl.access_rules ORDER BY CASE effect WHEN 'deny' THEN 0 WHEN 'review' THEN 1 ELSE 2 END,
             length(api) DESC, (method<>'*') DESC, grantee, api")?;
@@ -237,12 +95,40 @@ pub(super) fn transition(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut mappings = Vec::new();
+    if root == GROUP {
+        mappings.push((
+            "POST",
+            format!("{GROUP}/{{topic}}/broadcast"),
+            "POST",
+            format!("{MESSAGE}/{{own_group}}"),
+        ));
+        for &(old, new) in GROUP_READS {
+            mappings.push(("GET", format!("{GROUP}{old}"), "GET", format!("{GROUP}{new}")));
+        }
+        for &(verb, new) in crate::routes::grants::GROUP_RULES {
+            if verb != "GET" && new.starts_with("/std/comm/group/") {
+                mappings.push(("POST", format!("{GROUP}/{{topic}}/member"), verb, new.into()));
+            }
+        }
+    } else {
+        for &(verb, new) in crate::routes::grants::MESSAGE_RULES
+            .iter()
+            .chain(crate::routes::grants::GROUP_RULES)
+        {
+            if new.starts_with("/std/comm/message/")
+                && !(verb == "POST" && new.contains("{own_group}"))
+            {
+                mappings.push(("POST", MESSAGE.into(), verb, new.into()));
+            }
+        }
+    }
     for (method, api, effect, grantee, subject, created, updated) in rows {
-        for &(service, old_method, old, new_method, target) in MAP {
-            if service != root || (method != "*" && method != old_method) {
+        for (old_method, old, new_method, target) in &mappings {
+            if method != "*" && method != *old_method {
                 continue;
             }
-            let Some(pattern) = pattern(&api, &format!("{service}{old}"), target) else {
+            let Some(pattern) = pattern(&api, old, target) else {
                 continue;
             };
             db.execute(

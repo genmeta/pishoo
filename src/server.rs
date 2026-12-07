@@ -21,9 +21,11 @@ mod run;
 pub(crate) use self::access::load_access as access_for_system;
 pub(crate) use self::run::local_profiles;
 pub use self::run::run;
+#[cfg(test)]
+use self::files::repair_identity_ownership;
 use self::{
     access::load_access,
-    files::{inherit_identity_owner, initialize_directories, repair_identity_ownership},
+    files::{inherit_identity_owner, initialize_directories},
     ocsp::{cache_ocsp, fetch_ocsp},
 };
 

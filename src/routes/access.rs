@@ -9,7 +9,7 @@ use axum::{
 };
 use http::StatusCode;
 
-use crate::Error;
+use crate::{Error, package::standard_package};
 
 // Authorization failures must not outlive the policy decision in a cache.
 // Successful guest/proxy responses retain their own cache semantics.
@@ -36,34 +36,25 @@ pub(crate) async fn authorize(
         return reject(Error::Denied);
     }
     request.headers_mut().remove("pishoo-source-lib");
-    if request.headers().contains_key("pishoo-act-as")
-        || request.headers().contains_key("pishoo-message-delegation")
-    {
-        return reject(Error::Denied);
-    }
     request.extensions_mut().remove::<Visitor>();
+    let to_visitor = |name: &str, certs: &[qtls::CertificateDer<'_>]| -> Option<Visitor> {
+        let subject = super::agents::subject(certs).ok()?;
+        Some(Visitor::new(name, SubjectId::new(subject.as_bytes()).ok()?))
+    };
     let visitor = if let Some(handshake) = request.extensions().get::<dhttp::HandshakeSummary>() {
         if handshake.local.is_none() {
             return reject(Error::MissingHandshake);
         }
         match &handshake.remote {
-            Some(remote) => match dhttp_home::certificate::extract_dhttp_subject_key_identifier(
-                remote.certificates(),
-            )
-            .ok()
-            .and_then(|ski| SubjectId::new(ski.owner_hash().as_str().as_bytes()).ok())
-            {
-                Some(subject) => Some(Visitor::new(remote.name(), subject)),
+            Some(remote) => match to_visitor(remote.name(), remote.certificates()) {
+                Some(visitor) => Some(visitor),
                 None => return reject(Error::Denied),
             },
             None => None,
         }
     } else if let Some(local) = request.extensions().get::<dhttp::LocalAuthority>() {
-        match dhttp_home::certificate::extract_dhttp_subject_key_identifier(local.certificates())
-            .ok()
-            .and_then(|ski| SubjectId::new(ski.owner_hash().as_str().as_bytes()).ok())
-        {
-            Some(subject) => Some(Visitor::new(local.name(), subject)),
+        match to_visitor(local.name(), local.certificates()) {
+            Some(visitor) => Some(visitor),
             None => return reject(Error::Denied),
         }
     } else {
@@ -73,11 +64,7 @@ pub(crate) async fn authorize(
         request.extensions_mut().insert(visitor.clone());
     }
     // The host supplies the direct Lib only for calls within this identity.
-    let standard = |id: &str| {
-        id.split_once('/').is_some_and(|(author, name)| {
-            crate::package::is_standard_author(author) && name.starts_with("std/")
-        })
-    };
+    let standard = |id: &str| standard_package(id).is_some_and(|name| name.starts_with("std/"));
     let service = request.extensions().get::<Arc<crate::sandbox::Lib>>();
     let probe = request.headers().get("pishoo-check-access").is_some();
     if probe
@@ -88,52 +75,44 @@ pub(crate) async fn authorize(
             .count()
             == 1
             && request.headers()["pishoo-check-access"] == "1"
-            && service.is_some_and(|lib| {
-                lib.id.split_once('/').is_some_and(|(author, name)| {
-                    crate::package::is_standard_author(author)
-                        && match name {
-                            "std/comm/message" => {
-                                request.uri().path().starts_with("/std/comm/message/")
-                            }
-                            "std/medical" => {
-                                request.method() == http::Method::DELETE
-                                    && request
-                                        .uri()
-                                        .path()
-                                        .strip_prefix("/std/medical/record/")
-                                        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
-                            }
-                            _ => false,
-                        }
-                })
-            }))
+            && match service.and_then(|lib| standard_package(&lib.id)) {
+                Some("std/comm/message") => request.uri().path().starts_with("/std/comm/message/"),
+                Some("std/medical") => {
+                    request.method() == http::Method::DELETE
+                        && request
+                            .uri()
+                            .path()
+                            .strip_prefix("/std/medical/record/")
+                            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+                }
+                _ => false,
+            })
     {
         return reject(Error::Denied);
     }
     let standard_read = service.is_some_and(|lib| standard(&lib.id))
         && request.method() == http::Method::GET
         && request.uri().path().starts_with("/std/");
-    let service_authorized_provider = service
-        .and_then(|_| {
-            request
-                .extensions()
-                .get::<Arc<std::sync::RwLock<crate::sandbox::Sandbox>>>()
-        })
-        .zip(request.extensions().get::<dhttp::Endpoint>())
-        .and_then(|(sandbox, endpoint)| {
-            crate::sandbox::select_library(&sandbox.read().unwrap(), endpoint, &request)
-                .ok()
-                .map(|(lib, _)| lib)
-        })
-        .filter(|lib| {
-            standard_read && standard(&lib.id)
-                || lib
-                    .openapi
-                    .extensions
-                    .get("pishoo-service-authorization")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-        });
+    let select_provider = |request: &axum::extract::Request| {
+        let extensions = request.extensions();
+        let sandbox = extensions.get::<Arc<std::sync::RwLock<crate::sandbox::Sandbox>>>()?;
+        let endpoint = extensions.get::<dhttp::Endpoint>()?;
+        crate::sandbox::select_library(&sandbox.read().unwrap(), endpoint, request)
+            .ok()
+            .map(|(lib, _)| lib)
+    };
+    let service_authorized_provider =
+        service
+            .and_then(|_| select_provider(&request))
+            .filter(|lib| {
+                standard_read && standard(&lib.id)
+                    || lib
+                        .openapi
+                        .extensions
+                        .get("pishoo-service-authorization")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+            });
     if let Some(provider) = service_authorized_provider.filter(|_| !probe) {
         request
             .extensions_mut()
@@ -199,51 +178,39 @@ pub(crate) async fn authorize(
     let mut scoped = None;
     #[cfg(feature = "released-wire")]
     let provider = request
-        .extensions()
-        .get::<Arc<std::sync::RwLock<crate::sandbox::Sandbox>>>()
-        .zip(request.extensions().get::<dhttp::Endpoint>())
-        .filter(|_| request.uri().path().starts_with("/std/comm/"))
-        .and_then(|(sandbox, endpoint)| {
-            crate::sandbox::select_library(&sandbox.read().unwrap(), endpoint, &request).ok()
-        })
-        .map(|(lib, _)| lib);
+        .uri()
+        .path()
+        .starts_with("/std/comm/")
+        .then(|| select_provider(&request))
+        .flatten();
     #[cfg(feature = "released-wire")]
     let published_provider = provider.as_ref().is_some_and(|lib| {
-        lib.id.split_once('/').is_some_and(|(author, package)| {
-            crate::package::is_standard_author(author)
-                && matches!(
-                    (package, lib.openapi.info.version.as_str()),
-                    ("std/comm/message", "0.3.7") | ("std/comm/group", "0.1.4")
-                )
-        })
+        matches!(
+            (standard_package(&lib.id), lib.openapi.info.version.as_str()),
+            (Some("std/comm/message"), "0.3.7") | (Some("std/comm/group"), "0.1.4")
+        )
     });
     #[cfg(not(feature = "released-wire"))]
     let published_provider = false;
-    let (method, path) = if let Some(app) = app {
-        (http::Method::GET, app)
-    } else if published_provider {
-        (request.method().clone(), request.uri().path().to_owned())
-    } else {
+    let mut operation = (request.method().clone(), request.uri().path().to_owned());
+    if let Some(app) = app {
+        operation = (http::Method::GET, app);
+    } else if !published_provider {
         #[cfg(feature = "released-wire")]
-        let (method, path) = {
-            let file_provider = if !probe
-                && request.method() == http::Method::POST
-                && request.uri().path() == "/std/comm/message"
-            {
-                provider.clone().filter(|lib| {
-                    lib.id.split_once('/').is_some_and(|(author, name)| {
-                        crate::package::is_standard_author(author) && name == "std/comm/message"
-                    }) && lib
+        {
+            let file_provider = provider.filter(|lib| {
+                !probe
+                    && operation.0 == http::Method::POST
+                    && operation.1 == "/std/comm/message"
+                    && standard_package(&lib.id) == Some("std/comm/message")
+                    && lib
                         .openapi
                         .extensions
                         .get("pishoo-resource-acl")
                         .and_then(serde_json::Value::as_bool)
                         == Some(true)
-                })
-            } else {
-                None
-            };
-            match super::released::operation(
+            });
+            operation = match super::released::operation(
                 &mut request,
                 visitor.as_ref(),
                 file_provider.is_some(),
@@ -261,57 +228,52 @@ pub(crate) async fn authorize(
                     return next.run(request).await;
                 }
                 Err(error) => return reject(error),
-            }
-        };
-        #[cfg(not(feature = "released-wire"))]
-        let (method, path) = (request.method().clone(), request.uri().path().to_owned());
+            };
+        }
         let local = request
             .extensions()
             .get::<dhttp::Endpoint>()
             .map(dhttp::Endpoint::name);
-        let original = (method, path);
-        scoped =
-            match super::grants::decide(&access, &original.0, &original.1, visitor.as_ref(), local)
-                .await
-            {
-                Ok(decision) => decision,
-                Err(e) => return reject(e),
-            };
-        #[cfg(not(feature = "released-wire"))]
+        scoped = match super::grants::decide(
+            &access,
+            &operation.0,
+            &operation.1,
+            visitor.as_ref(),
+            local,
+        )
+        .await
         {
-            original
-        }
+            Ok(decision) => decision,
+            Err(error) => return reject(error),
+        };
         #[cfg(feature = "released-wire")]
-        if scoped.is_some() {
-            original
-        } else {
-            match super::released::compatibility_operation(
+        if scoped.is_none() {
+            let mapped = match super::released::compatibility_operation(
                 &access,
-                original.0.clone(),
-                original.1.clone(),
+                operation.0.clone(),
+                operation.1.clone(),
                 visitor.as_ref(),
                 local,
             )
             .await
             {
-                Ok(op) => {
-                    if op != original {
-                        if original.0 == http::Method::GET
-                            && original.1.contains("~%23")
-                            && original.1.ends_with("/history")
-                        {
-                            request
-                                .headers_mut()
-                                .insert("pishoo-member-history", "1".parse().unwrap());
-                        }
-                        compatibility = Some((original, op.clone()));
-                    }
-                    op
-                }
+                Ok(op) => op,
                 Err(error) => return reject(error),
+            };
+            if mapped != operation {
+                let (verb, path) = &operation;
+                if verb == http::Method::GET && path.contains("~%23") && path.ends_with("/history")
+                {
+                    request
+                        .headers_mut()
+                        .insert("pishoo-member-history", "1".parse().unwrap());
+                }
+                compatibility = Some((operation, mapped.clone()));
+                operation = mapped;
             }
         }
-    };
+    }
+    let (method, path) = operation;
     let stream = if method == http::Method::GET
         && (path == "/std/comm/message/history" || path.starts_with("/std/forward/"))
         && !probe
@@ -331,17 +293,6 @@ pub(crate) async fn authorize(
             .headers_mut()
             .insert("pishoo-member-history", "1".parse().unwrap());
     }
-    // Reuse the installed receipt policy for the resource address. The
-    // handler checks the verified subject against the particular receipt.
-    let path = if method == http::Method::GET
-        && path
-            .strip_prefix("/std/acl/review/")
-            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        "/std/acl/status".to_owned()
-    } else {
-        path
-    };
     let headers = Headers {
         method,
         path,
@@ -361,15 +312,7 @@ pub(crate) async fn authorize(
         Ok(AuthResult::Reviewing(review)) => {
             // Project the wire contract independently of the pinned daccess
             // DTO, so both old and updated DTO releases produce the same reply.
-            let legacy = matches!(
-                request.uri().path(),
-                "/std/comm/message" | "/std/contact" | "/std/comm/group"
-            );
-            let location = if legacy {
-                format!("/std/acl/status?id={}", review.id())
-            } else {
-                format!("/std/acl/review/{}", review.id())
-            };
+            let location = format!("/std/acl/status?id={}", review.id());
             let mut body = serde_json::to_value(PendingReviewResponse::from(review))
                 .expect("review response contains only serializable values");
             body.as_object_mut().unwrap().remove("error");
@@ -466,8 +409,7 @@ pub(crate) async fn authorize(
         )
             .into_response();
     }
-    #[cfg(feature = "released-wire")]
-    if let Err(error) = super::released::rule_target(&mut request).await {
+    if let Err(error) = super::resource::rule_target(&mut request).await {
         return reject(error);
     }
     let owner_subject = if app_head {
@@ -477,12 +419,10 @@ pub(crate) async fn authorize(
             .and_then(|handshake| handshake.local.as_ref())
             .or_else(|| request.extensions().get::<dhttp::LocalAuthority>());
         authority.zip(visitor.as_ref()).and_then(|(local, caller)| {
-            let ski =
-                dhttp_home::certificate::extract_dhttp_subject_key_identifier(local.certificates())
-                    .ok()?;
+            let subject = super::agents::subject(local.certificates()).ok()?;
             (caller.name() == local.name()
-                && caller.subject_id().as_bytes() == ski.owner_hash().as_str().as_bytes())
-            .then(|| http::HeaderValue::from_str(ski.owner_hash().as_str()).ok())
+                && caller.subject_id().as_bytes() == subject.as_bytes())
+            .then(|| http::HeaderValue::from_str(&subject).ok())
             .flatten()
         })
     } else {
@@ -508,24 +448,15 @@ pub(crate) async fn authorize(
     let mut response = next.run(request).await;
     if let Some((path, snapshot)) = stream
         && response.status().is_success()
-        && response
-            .headers()
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(super::event_stream_content_type)
     {
-        use http_body_util::BodyExt;
-        let (parts, mut body) = response.into_parts();
-        let body = axum::body::Body::from_stream(async_stream::stream! {
-            while let Some(frame)=body.frame().await {
-                if !stream_rules(&access,&path).await.is_ok_and(|current|current==snapshot) {break;}
-                match frame {
-                    Ok(frame)=>if let Ok(data)=frame.into_data() {yield Ok(data);},
-                    Err(error)=>{yield Err(error);break;}
+        response = super::guard_event_stream(
+            response,
+            async_stream::stream! {
+                loop {
+                    yield stream_rules(&access, &path).await.is_ok_and(|current| current == snapshot);
                 }
-            }
-        });
-        response = Response::from_parts(parts, body);
+            },
+        );
     }
     if app_head {
         // Let an App read its current transport identity through its existing

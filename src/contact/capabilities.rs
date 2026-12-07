@@ -3,60 +3,63 @@ use dhttp_home::identity::IdentityProfile;
 use http::Method;
 use serde_json::{Value, json};
 
-use super::{Failure, delivery::remote, fail};
+use super::{Failure, fail};
 
 pub(super) async fn authorize_grants(
     access: &access_control::AccessService,
     actor: &access_control::Visitor,
     grantee: &str,
     groups: &[Value],
-) -> Result<(), Failure> {
+) -> Result<Vec<(access_control::Method, String)>, Failure> {
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let decision = access
+        .auth(
+            access_control::Headers {
+                method: Method::PATCH,
+                path: "/std/acl/allow".into(),
+                fields: Default::default(),
+            },
+            Some(actor.name()),
+            Some(actor.subject_id()),
+        )
+        .await
+        .map_err(|error| fail(500, error.to_string()))?;
+    if !matches!(decision, access_control::AuthResult::Allowed) {
+        return Err(fail(403, "capability grant denied by ACL"));
+    }
+    let mut rules = Vec::new();
     for group in groups {
         let paths = crate::routes::grants::grant_rule_paths(group, grantee)
             .map_err(|error| fail(400, error.to_string()))?;
         for (method, resource) in paths {
-            let path = format!("/std/acl/rules/{grantee}/{method}{resource}");
-            let decision = access
-                .auth(
-                    access_control::Headers {
-                        method: Method::PUT,
-                        path,
-                        fields: Default::default(),
-                    },
-                    Some(actor.name()),
-                    Some(actor.subject_id()),
-                )
-                .await
-                .map_err(|error| fail(500, error.to_string()))?;
-            if !matches!(decision, access_control::AuthResult::Allowed) {
-                return Err(fail(403, "capability grant denied by ACL"));
-            }
+            let method = method
+                .parse()
+                .map_err(|_| fail(400, "invalid capability method"))?;
+            rules.push((method, resource));
         }
     }
-    Ok(())
+    Ok(rules)
 }
 
 pub(super) fn requested(selected: &[Value]) -> Value {
-    let mut access = json!({});
+    let mut access = serde_json::Map::new();
     for capability in selected {
         for endpoint in capability["endpoints"].as_array().unwrap() {
             let path = endpoint["path"].as_str().unwrap();
-            if access.get(path).is_none() {
-                access[path] = json!([]);
-            }
-            if !access[path]
-                .as_array()
-                .unwrap()
-                .contains(&endpoint["method"])
-            {
-                access[path]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(endpoint["method"].clone());
+            let methods = access
+                .entry(path)
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .unwrap();
+            let method = &endpoint["method"];
+            if !methods.contains(method) {
+                methods.push(method.clone());
             }
         }
     }
-    access
+    Value::Object(access)
 }
 pub(super) fn offered(selected: &[Value]) -> Value {
     let mut access = requested(selected);
@@ -97,42 +100,8 @@ pub(super) fn bind_peer(groups: &mut [Value], peer: &str) -> Result<(), Failure>
     Ok(())
 }
 
-/// Old applicants may copy literal templates from a new catalog. Present the
-/// peer's concrete operations while preserving the original signed-in applicant
-/// payload and its retry digest in daccess.
 pub(super) fn catalog(profile: &IdentityProfile) -> Result<Value, Failure> {
     crate::routes::permission_catalog(profile, false).map_err(|error| fail(500, error.to_string()))
-}
-pub(super) async fn selected(
-    profile: &IdentityProfile,
-    endpoint: &dhttp::Endpoint,
-    ids: &Value,
-    target: &str,
-) -> Result<Vec<Value>, Failure> {
-    let ids = ids
-        .as_array()
-        .ok_or_else(|| fail(400, "invalid capabilities"))?;
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let catalog = if target == endpoint.name() {
-        let profile = profile.clone();
-        tokio::task::spawn_blocking(move || catalog(&profile))
-            .await
-            .map_err(|e| fail(500, e.to_string()))??
-    } else {
-        remote(
-            endpoint,
-            target,
-            Method::GET,
-            "/std/acl/permissions",
-            None,
-            None,
-        )
-        .await?
-        .1
-    };
-    expand(&catalog, ids)
 }
 pub(super) fn expand(catalog: &Value, ids: &[Value]) -> Result<Vec<Value>, Failure> {
     let catalog = catalog

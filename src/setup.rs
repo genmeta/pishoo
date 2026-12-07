@@ -240,6 +240,24 @@ fn initialize_config(profile: &IdentityProfile) -> Result<()> {
             )?;
             tx.commit()?;
         }
+        let pkg_merged: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('package_capability','pkg_registry') WHERE name='operations')",
+            [], |row| row.get(0),
+        )?;
+        if !pkg_merged {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "ALTER TABLE pkg_registry.package_capability ADD COLUMN operations TEXT NOT NULL DEFAULT '[]'
+                    CHECK (json_valid(operations) AND json_type(operations)='array');
+                 UPDATE pkg_registry.package_capability AS c SET operations=(
+                    SELECT json_group_array(json_object('method',method,'path',path))
+                    FROM (SELECT method,path FROM pkg_registry.package_operation
+                          WHERE lib_name=c.lib_name AND version=c.version AND capability_id=c.capability_id
+                          ORDER BY method,path));
+                 DROP TABLE pkg_registry.package_operation;",
+            )?;
+            tx.commit()?;
+        }
         conn.execute_batch(include_str!("setup/sql/identity_delegation.sql"))?;
         return Ok(());
     }

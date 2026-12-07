@@ -163,7 +163,6 @@ fn canonicalize_communication_rules(path: &std::path::Path) -> Result<()> {
     )?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut affected = BTreeSet::new();
     let mut rules = BTreeMap::new();
     {
         let mut stmt=tx.prepare("SELECT api,method,grantee,grantee_type,effect,created_at FROM access_rules
@@ -175,24 +174,22 @@ fn canonicalize_communication_rules(path: &std::path::Path) -> Result<()> {
                 continue;
             };
             let method: String = row.get(1)?;
-            let key = (canonical, method);
-            if key.0 != api {
-                affected.insert(key.clone());
-            }
             let grantee: String = row.get(2)?;
             let kind: i32 = row.get(3)?;
             let effect: String = row.get(4)?;
             let created: i64 = row.get(5)?;
             rules
-                .entry(key)
+                .entry((canonical, method))
                 .or_insert_with(BTreeMap::new)
                 .entry(api)
                 .or_insert_with(BTreeMap::new)
                 .insert((grantee, kind), (effect, created));
         }
     }
-    for (canonical, method) in affected {
-        let spellings = &rules[&(canonical.clone(), method.clone())];
+    for ((canonical, method), spellings) in rules {
+        if spellings.len() == 1 && spellings.contains_key(&canonical) {
+            continue;
+        }
         let mut selectors: BTreeSet<_> = spellings
             .values()
             .flat_map(|entries| entries.keys().cloned())

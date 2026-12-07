@@ -24,14 +24,27 @@ mod lib_http;
 #[path = "network/workspace_split.rs"]
 mod workspace_split;
 
-#[path = "network/communication_workspace.rs"]
-mod communication_workspace;
-
 #[path = "network/signed_http.rs"]
 mod signed_http;
 
 #[path = "network/system.rs"]
 mod system;
+
+async fn loopback_quic(root: &std::path::Path) -> (EndpointAddr, impl Drop) {
+    dhttp::DhttpNetwork::init().await.unwrap();
+    let ca = std::fs::read(root.join("ca.der")).unwrap();
+    qtls::RootCerts::set([qtls::CertificateDer::from(ca)]).unwrap();
+    let socket = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
+    let address = EndpointAddr::direct(socket.local_addr().unwrap());
+    qprotocol::Dock::global()
+        .add(socket.clone())
+        .unwrap()
+        .unwrap();
+    let socket = scopeguard::guard(socket, |socket| {
+        qprotocol::Dock::global().remove(&socket);
+    });
+    (address, socket)
+}
 
 #[tokio::test]
 #[ignore = "run alone; requires OpenSSL/local TCP+UDP and owns global TLS/DNS/DHTTP_HOME"]

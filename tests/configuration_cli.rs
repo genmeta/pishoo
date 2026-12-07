@@ -41,7 +41,7 @@ fn local_cli_initializes_current_schema_and_preserves_unknown_data() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names, ["access", "contact", "pkg", "setting"]);
+    assert_eq!(names, ["access", "pkg", "setting"]);
     let path = profile.join(".volume/sys/setting/database");
     let db = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(

@@ -37,21 +37,15 @@ pub(crate) fn identity_segment(raw: &str, reserved: &[&str]) -> Result<String> {
 }
 
 pub(super) fn segment(raw: &str) -> Result<String> {
-    let mut bytes = raw.bytes();
+    if raw.contains('#') {
+        return Err(invalid());
+    }
     let mut output = String::with_capacity(raw.len());
-    while let Some(byte) = bytes.next() {
-        let decoded = if byte == b'%' {
-            let hex = |c: Option<u8>| c.and_then(|c| (c as char).to_digit(16)).ok_or_else(invalid);
-            (hex(bytes.next())? * 16 + hex(bytes.next())?) as u8
-        } else {
-            byte
-        };
-        if decoded == b'#' && byte == b'%' {
-            output.push_str("%23");
-        } else if decoded.is_ascii_alphanumeric() || b"-._~".contains(&decoded) {
-            output.push(decoded as char);
-        } else {
-            return Err(invalid());
+    for byte in percent_encoding::percent_decode_str(raw) {
+        match byte {
+            b'#' => output.push_str("%23"),
+            b if b.is_ascii_alphanumeric() || b"-._~".contains(&b) => output.push(b as char),
+            _ => return Err(invalid()),
         }
     }
     if output.is_empty() || matches!(output.as_str(), "." | "..") {
@@ -73,19 +67,15 @@ fn file_segment(raw: &str) -> Result<String> {
     {
         return Err(invalid());
     }
-    let mut encoded = String::with_capacity(raw.len());
-    for byte in name.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            encoded.push(byte as char);
-        } else {
-            use std::fmt::Write;
-            write!(&mut encoded, "%{byte:02X}").unwrap();
-        }
-    }
-    Ok(encoded)
+    const ESCAPED: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    Ok(percent_encoding::utf8_percent_encode(&name, ESCAPED).to_string())
 }
 
-pub(super) fn conversation(value: &str, reserved: &[&str]) -> Result<String> {
+pub(crate) fn conversation(value: &str, reserved: &[&str]) -> Result<String> {
     if let Some((host, topic)) = value.split_once("~%23") {
         if topic.is_empty()
             || topic.len() > 80
@@ -119,45 +109,6 @@ pub(crate) fn canonical(path: &str) -> Result<String> {
         if suffix.is_empty() {
             return Ok(prefix);
         }
-    }
-    if let Some(tail) = inner.strip_prefix("/std/acl/rules/")
-        && let Some((grantee, tail)) = tail.split_once('/')
-        && let Some((method, resource)) = tail.split_once('/')
-    {
-        let resource = format!("/{resource}");
-        if resource.starts_with("/std/acl/rules/") {
-            return Err(invalid());
-        }
-        let resource = if resource.contains("%7B") {
-            // Scoped source IDs returned by the policy API use these fixed tokens.
-            // Treat a template as a policy address, never as a business resource.
-            let mut checked = resource.clone();
-            for token in [
-                "own_group",
-                "peer_group",
-                "member",
-                "file",
-                "owner",
-                "peer",
-                "caller",
-            ] {
-                checked = checked.replace(&format!("%7B{token}%7D"), "bound");
-            }
-            if checked.contains("%7B")
-                || checked.contains("%7D")
-                || checked.contains("//")
-                || checked.split('/').any(|p| matches!(p, "." | ".."))
-            {
-                return Err(invalid());
-            }
-            resource
-        } else {
-            canonical(&resource)?
-        };
-        return Ok(format!(
-            "{prefix}/std/acl/rules/{grantee}/{method}{}",
-            resource.trim_end_matches('/')
-        ));
     }
     let path = inner;
     let Some((base, tail)) = [CONTACT, MESSAGE, GROUP].into_iter().find_map(|base| {
@@ -198,10 +149,7 @@ pub(crate) fn canonical(path: &str) -> Result<String> {
                 parts[0] = conversation(&parts[0], &[])?;
             }
             if parts.len() >= 3
-                && matches!(
-                    parts[1].as_str(),
-                    "profile" | "member" | "membership" | "requests" | "invitations" | "leaves"
-                )
+                && matches!(parts[1].as_str(), "profile" | "member")
                 && (parts[2] != "list" || parts[1] == "profile")
             {
                 parts[2] = identity_segment(
@@ -231,4 +179,76 @@ pub(super) fn normalize_uri(uri: &http::Uri) -> Result<http::Uri> {
     };
     parts.path_and_query = Some(target.parse().map_err(|_| invalid())?);
     http::Uri::from_parts(parts).map_err(|_| invalid())
+}
+
+fn rule_path(raw: &str) -> Result<String> {
+    if !raw.starts_with('/') {
+        return Err(invalid());
+    }
+    if raw.contains(['{', '}']) {
+        let mut checked = raw.to_owned();
+        for token in [
+            "own_group",
+            "peer_group",
+            "member",
+            "file",
+            "owner",
+            "peer",
+            "caller",
+        ] {
+            checked = checked.replace(&format!("{{{token}}}"), "bound");
+        }
+        if checked.contains(['{', '}'])
+            || checked.contains("//")
+            || checked.split('/').any(|p| matches!(p, "." | ".."))
+        {
+            return Err(invalid());
+        }
+        return Ok(raw.to_owned());
+    }
+    canonical(raw)
+}
+
+// Canonicalize concrete paths at rule creation and deletion as well as at use.
+pub(super) async fn rule_target(request: &mut Request<AxumBody>) -> Result<()> {
+    if request.uri().path() == "/std/acl/access"
+        && let Some(query) = request.uri().query()
+    {
+        let mut params = form_urlencoded::Serializer::new(String::new());
+        for (k, v) in form_urlencoded::parse(query.as_bytes()) {
+            if k == "api" {
+                params.append_pair(&k, &rule_path(&v)?);
+            } else {
+                params.append_pair(&k, &v);
+            }
+        }
+        let mut parts = request.uri().clone().into_parts();
+        parts.path_and_query = Some(
+            format!("/std/acl/access?{}", params.finish())
+                .parse()
+                .map_err(|_| invalid())?,
+        );
+        *request.uri_mut() = http::Uri::from_parts(parts).map_err(|_| invalid())?;
+    } else if request.uri().path() == "/std/acl/allow"
+        && matches!(*request.method(), Method::PATCH | Method::DELETE)
+    {
+        let body = std::mem::replace(request.body_mut(), AxumBody::empty());
+        let bytes = axum::body::to_bytes(body, 65536)
+            .await
+            .map_err(|_| Error::BadRequest("invalid bounded request body".into()))?;
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| Error::BadRequest("invalid JSON".into()))?;
+        if let Some(raw) = doc["api"].as_str() {
+            let path = rule_path(raw)?;
+            if path != raw {
+                doc["api"] = path.into();
+                let bytes = serde_json::to_vec(&doc).map_err(|_| invalid())?;
+                request.headers_mut().remove(header::CONTENT_LENGTH);
+                *request.body_mut() = AxumBody::from(bytes);
+                return Ok(());
+            }
+        }
+        *request.body_mut() = AxumBody::from(bytes);
+    }
+    Ok(())
 }

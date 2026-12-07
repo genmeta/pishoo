@@ -28,19 +28,7 @@ pub(crate) fn library_router(root: std::path::PathBuf, endpoint: dhttp::Endpoint
                     crate::package::require_owner(&endpoint, &request)
                         .map_err(|_| fail(403, "owner required for personal copies"))?;
                 }
-                let root = blocking(move || {
-                    let fd = rustix::fs::open(
-                        &root,
-                        rustix::fs::OFlags::RDONLY
-                            | rustix::fs::OFlags::DIRECTORY
-                            | rustix::fs::OFlags::NOFOLLOW
-                            | rustix::fs::OFlags::CLOEXEC,
-                        rustix::fs::Mode::empty(),
-                    )
-                    .map_err(|e| io(e.into()))?;
-                    Ok(Dir::from_std_file(std::fs::File::from(fd)))
-                })
-                .await?;
+                let root = blocking(move || open_library(&root).map_err(|e| io(e.into()))).await?;
                 if matches!(*request.method(), Method::GET | Method::HEAD) {
                     read_library(root, request).await
                 } else {
@@ -305,6 +293,16 @@ fn personal_directory(root: &Dir, path: &str) -> Result<Dir, Failure> {
     Ok(dir)
 }
 
+fn open_library(root: &std::path::Path) -> rustix::io::Result<Dir> {
+    use rustix::fs::{Mode, OFlags};
+    rustix::fs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(|fd| Dir::from_std_file(std::fs::File::from(fd)))
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/file/copy.rs"]
 mod tests;
@@ -334,14 +332,11 @@ async fn read_library(root: Dir, request: Request<Body>) -> Result<Response, Fai
     let hash_contents = info && one(request.headers(), "prefer")? != Some("return=minimal");
     let (file,metadata)=blocking(move || {
         if !valid_directory(&path){return Err(fail(400,"invalid personal file path"));}
-        let mut parts=path.split('/').collect::<Vec<_>>();
-        let name=parts.pop().unwrap().to_owned();
-        let mut directory=root;
-        for part in parts{
-            let fd=rustix::fs::openat(&directory,part,rustix::fs::OFlags::RDONLY|rustix::fs::OFlags::DIRECTORY|rustix::fs::OFlags::NOFOLLOW|rustix::fs::OFlags::CLOEXEC,rustix::fs::Mode::empty()).map_err(|e|io(e.into()))?;
-            directory=Dir::from_std_file(std::fs::File::from(fd));
-        }
-        let mut file=open(&directory,&name,false,false)?;
+        let (dir, name) = match path.rsplit_once('/') {
+            Some((parent, name)) => (directory(&root, parent, false)?, name),
+            None => (root, path.as_str()),
+        };
+        let mut file = open(&dir, name, false, false)?;
         let selected = file.metadata().map_err(io)?;
         let size = selected.len();
         if size > MAX_IMPORT_BYTES { return Err(fail(413, "personal file exceeds import limit")); }
@@ -390,11 +385,6 @@ async fn read_library(root: Dir, request: Request<Body>) -> Result<Response, Fai
                 .parse()
                 .unwrap(),
         );
-        if let Some(digest) = metadata["digest"].as_str() {
-            response
-                .headers_mut()
-                .insert("pishoo-file-digest", digest.parse().unwrap());
-        }
         return Ok(response);
     }
     if info {
@@ -447,15 +437,10 @@ pub(crate) fn library_resources(
             })
         }
     };
+    let routes = axum::routing::get(handler.clone()).post(handler);
     Router::new()
-        .route(
-            "/std/sys/files",
-            axum::routing::get(handler.clone()).post(handler.clone()),
-        )
-        .route(
-            "/std/sys/files/{*directory}",
-            axum::routing::get(handler.clone()).post(handler),
-        )
+        .route("/std/sys/files", routes.clone())
+        .route("/std/sys/files/{*directory}", routes)
 }
 
 async fn save_attachment(
@@ -471,17 +456,8 @@ async fn save_attachment(
         file_id: String,
         index: Option<u64>,
     }
-    let directory = percent_encoding::percent_decode_str(
-        request
-            .uri()
-            .path()
-            .strip_prefix("/std/sys/files")
-            .unwrap()
-            .trim_start_matches('/'),
-    )
-    .decode_utf8()
-    .map_err(|_| fail(400, "invalid directory encoding"))?
-    .into_owned();
+    let tail = request.uri().path().strip_prefix("/std/sys/files").unwrap();
+    let directory = decode_directory(tail)?;
     if !directory.is_empty() && !valid_directory(&directory) {
         return Err(fail(400, "invalid personal directory"));
     }
@@ -505,19 +481,14 @@ async fn save_attachment(
     {
         return Err(fail(400, "invalid attachment reference"));
     }
-    let conversation = if let Some((owner, topic)) = selection.conversation.split_once("~#") {
-        if topic.is_empty() || topic.contains(['/', '%', '?', '#']) {
-            return Err(fail(400, "invalid group"));
-        }
-        format!(
-            "{}~%23{topic}",
-            crate::routes::identity_segment(owner, &[])
-                .map_err(|_| fail(400, "invalid group owner"))?
-        )
-    } else {
-        crate::routes::identity_segment(&selection.conversation, &["list", "history"])
-            .map_err(|_| fail(400, "invalid conversation"))?
-    };
+    if selection.conversation.contains('%') {
+        return Err(fail(400, "invalid conversation"));
+    }
+    let conversation = crate::routes::conversation_segment(
+        &selection.conversation.replace("~#", "~%23"),
+        &["list", "history"],
+    )
+    .map_err(|_| fail(400, "invalid conversation"))?;
     let path = crate::routes::canonical_communication_path(&format!(
         "/std/comm/message/{conversation}/file/{}",
         selection.file_id
@@ -556,21 +527,16 @@ async fn save_attachment(
         .decode_utf8()
         .map_err(|_| fail(502, "invalid source filename"))?
         .into_owned();
-    let root = blocking(move || {
-        let fd = rustix::fs::open(
-            &root,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|e| io(e.into()))?;
-        Ok(Dir::from_std_file(std::fs::File::from(fd)))
-    })
-    .await?;
+    let root = blocking(move || open_library(&root).map_err(|e| io(e.into()))).await?;
     store_copy(root, directory, name, size, digest, source.into_body()).await
 }
+fn decode_directory(path: &str) -> Result<String, Failure> {
+    percent_encoding::percent_decode_str(path.trim_start_matches('/'))
+        .decode_utf8()
+        .map(|path| path.into_owned())
+        .map_err(|_| fail(400, "invalid directory encoding"))
+}
+
 async fn list_library(
     root: std::path::PathBuf,
     endpoint: dhttp::Endpoint,
@@ -593,10 +559,7 @@ async fn list_library(
         },
     )?;
     let path = match modern {
-        Some(tail) => percent_encoding::percent_decode_str(tail.trim_start_matches('/'))
-            .decode_utf8()
-            .map_err(|_| fail(400, "invalid directory encoding"))?
-            .into_owned(),
+        Some(tail) => decode_directory(tail)?,
         None => query.get("path").cloned().unwrap_or_default(),
     };
 
@@ -614,8 +577,8 @@ async fn list_library(
     let cursor = query.get("cursor").cloned();
     let page=blocking(move||{
         use std::os::unix::fs::MetadataExt;
-        let root=match rustix::fs::open(&root,rustix::fs::OFlags::RDONLY|rustix::fs::OFlags::DIRECTORY|rustix::fs::OFlags::NOFOLLOW|rustix::fs::OFlags::CLOEXEC,rustix::fs::Mode::empty()){
-            Ok(fd)=>Dir::from_std_file(std::fs::File::from(fd)),
+        let root = match open_library(&root) {
+            Ok(dir) => dir,
             Err(rustix::io::Errno::NOENT)if path.is_empty()=>return Ok(json!({"path":"","items":[],"next_cursor":null})),
             Err(error)=>return Err(io(error.into())),
         };

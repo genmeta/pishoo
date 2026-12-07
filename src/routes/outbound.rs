@@ -31,13 +31,9 @@ pub(crate) async fn forward_dhttp(
                 .ok_or(Error::MissingHandshake)?
         };
         let actual = endpoint.local_authority()?;
-        let local_ski =
-            dhttp_home::certificate::extract_dhttp_subject_key_identifier(local.certificates())
-                .map_err(|_| Error::Denied)?;
-        let actual_ski =
-            dhttp_home::certificate::extract_dhttp_subject_key_identifier(actual.certificates())
-                .map_err(|_| Error::Denied)?;
-        if local.name() != actual.name() || local_ski.owner_hash() != actual_ski.owner_hash() {
+        let local_subject = agents::subject(local.certificates())?;
+        let actual_subject = agents::subject(actual.certificates())?;
+        if local.name() != actual.name() || local_subject != actual_subject {
             return Err(Error::Denied);
         }
         if request.headers().contains_key(header::TRAILER) {
@@ -47,9 +43,6 @@ pub(crate) async fn forward_dhttp(
         }
 
         let (uri, authority) = outbound_uri(request.uri())?;
-        if request.headers().contains_key("pishoo-message-delegation") {
-            return Err(Error::Denied);
-        }
         let represented = request
             .headers()
             .get(signatures::AS)
@@ -74,20 +67,17 @@ pub(crate) async fn forward_dhttp(
                 .parse()
                 .map_err(|_| Error::BadRequest("invalid DHTTP target".into()))?,
         );
-        let mut proof = None;
         let mut bound = None;
         if signed {
             let profile = profile.as_ref().ok_or(Error::Denied)?;
             let target = authority.split(':').next().ok_or(Error::Denied)?;
-            let owner = endpoint.local_authority()?;
-            let owner_subject = agents::subject(&owner)?;
             if let Some(intent) = &represented {
                 let visitor = parts
                     .extensions
                     .get::<access_control::Visitor>()
                     .ok_or(Error::Denied)?;
-                if visitor.name() != owner.name()
-                    || visitor.subject_id().as_bytes() != owner_subject.as_bytes()
+                if visitor.name() != actual.name()
+                    || visitor.subject_id().as_bytes() != actual_subject.as_bytes()
                     || dhttp_home::normalize_name(intent).as_deref() != Some(target)
                     || parts
                         .extensions
@@ -125,14 +115,12 @@ pub(crate) async fn forward_dhttp(
                 .map_err(|_| Error::BadRequest("invalid signed request body".into()))?;
             parts.headers.remove(header::ORIGIN);
             parts.headers.remove("sec-fetch-site");
-            proof = Some(signatures::sign(
-                profile,
+            signatures::sign(
                 &endpoint,
                 &mut parts,
                 &bytes,
                 represented.as_ref().map(|_| (target, subject.as_str())),
-                verified.as_ref().and_then(|v| v["request_id"].as_str()),
-            )?);
+            )?;
             body = AxumBody::from(bytes);
         } else {
             signatures::clear(&mut parts.headers);
@@ -143,11 +131,9 @@ pub(crate) async fn forward_dhttp(
         if let Some(pin) = bound {
             exchange = exchange.expect_remote_owner_hash(pin);
         } else if authority.split(':').next() == Some(endpoint.name()) {
-            let local = endpoint.local_authority()?;
-            let ski =
-                dhttp_home::certificate::extract_dhttp_subject_key_identifier(local.certificates())
-                    .map_err(|_| Error::Denied)?;
-            exchange = exchange.expect_remote_owner_hash(ski.owner_hash().clone());
+            let pin = dhttp_home::certificate::OwnerHash::try_from(actual_subject.as_str())
+                .map_err(|_| Error::Denied)?;
+            exchange = exchange.expect_remote_owner_hash(pin);
         }
         let (mut writer, response) = exchange.await?;
         let upload = scopeguard::guard(
@@ -163,9 +149,6 @@ pub(crate) async fn forward_dhttp(
         let mut response = response.await?;
         // The two stream directions remain independent after response delivery.
         drop(scopeguard::ScopeGuard::into_inner(upload));
-        if let (Some(proof), Some(profile)) = (proof, profile) {
-            signatures::receipt(&profile, "out", &proof, response.status())?;
-        }
         clean_hop_headers(response.headers_mut());
         if matches!(response.status().as_u16(), 202 | 400) {
             let hops = response

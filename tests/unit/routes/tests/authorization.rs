@@ -850,7 +850,7 @@ async fn legacy_and_named_private_messages_use_one_effective_policy() {
                 .unwrap();
             assert_eq!(
                 resource.headers()[header::LOCATION],
-                format!("/std/acl/review/{original}")
+                format!("/std/acl/status?id={original}")
             );
         }
     }

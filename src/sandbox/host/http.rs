@@ -37,13 +37,11 @@ impl WasiHttpHooks for Outgoing {
         let resources = match self {
             Self::Granted {
                 endpoint,
-                profile,
                 access,
                 api,
                 source,
             } => Some((
                 endpoint.clone(),
-                profile.clone(),
                 access.clone(),
                 api.clone(),
                 source.clone(),
@@ -51,7 +49,7 @@ impl WasiHttpHooks for Outgoing {
             Self::Denied => None,
         };
         Box::new(async move {
-            let (endpoint, profile, access, api, source) =
+            let (endpoint, access, api, source) =
                 resources.ok_or(HttpError::HttpRequestDenied)?;
             let config = options.unwrap_or_default();
             if request.uri().scheme_str() != Some("https") {
@@ -185,19 +183,14 @@ impl WasiHttpHooks for Outgoing {
                         .parse()
                         .map_err(|_| HttpError::HttpRequestUriInvalid)?,
                 );
-                let proof = if signed == Some(true) {
-                    let profile = profile.as_ref().ok_or(HttpError::HttpRequestDenied)?;
+                if signed == Some(true) {
                     let bytes = body.collect().await?.to_bytes();
-                    let proof =
-                        signatures::sign(profile, &endpoint, &mut parts, &bytes, None, None)
-                            .map_err(|e| HttpError::InternalError(Some(e.to_string())))?;
+                    signatures::sign(&endpoint, &mut parts, &bytes, None)
+                        .map_err(|e| HttpError::InternalError(Some(e.to_string())))?;
                     body = http_body_util::Full::new(bytes)
                         .map_err(|never| match never {})
                         .boxed_unsync();
-                    Some(proof)
-                } else {
-                    None
-                };
+                }
                 let mut outgoing = endpoint
                     .from_request(Request::from_parts(parts, dhttp::WndBuf::new(64 * 1024)));
                 if let Some(contact) = current {
@@ -260,15 +253,6 @@ impl WasiHttpHooks for Outgoing {
                 .await
                 .map_err(|_| HttpError::ConnectionTimeout)?
                 .map_err(network_error)?;
-                if let Some(proof) = proof {
-                    signatures::receipt(
-                        profile.as_ref().ok_or(HttpError::HttpRequestDenied)?,
-                        "out",
-                        &proof,
-                        response.status(),
-                    )
-                    .map_err(|e| HttpError::InternalError(Some(e.to_string())))?;
-                }
                 (
                     response.map(|body| {
                         body.map_err(|error| HttpError::InternalError(Some(error.to_string())))

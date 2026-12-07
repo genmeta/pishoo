@@ -17,7 +17,10 @@ mod outbound;
 mod released;
 mod resource;
 pub(crate) mod signatures;
-pub(crate) use resource::{canonical as canonical_communication_path, identity_segment};
+pub(crate) use resource::{
+    canonical as canonical_communication_path, conversation as conversation_segment,
+    identity_segment,
+};
 
 mod proxy;
 
@@ -87,6 +90,38 @@ pub(crate) fn event_stream_content_type(value: &str) -> bool {
         .unwrap_or("")
         .trim()
         .eq_ignore_ascii_case("text/event-stream")
+}
+
+// Wait for the next frame before checking its permission. Idle streams do
+// not poll the database, and a revoked stream cannot release another frame.
+fn guard_event_stream(
+    response: Response,
+    allowed: impl futures::Stream<Item = bool> + Send + 'static,
+) -> Response {
+    use futures::StreamExt;
+
+    if !response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(event_stream_content_type)
+    {
+        return response;
+    }
+    response.map(|mut body| {
+        let frames = async_stream::try_stream! {
+            let mut allowed = std::pin::pin!(allowed);
+            while let Some(frame) = body.frame().await {
+                if allowed.next().await != Some(true) {
+                    break;
+                }
+                if let Ok(data) = frame?.into_data() {
+                    yield data;
+                }
+            }
+        };
+        AxumBody::from_stream(frames.map(|frame: std::result::Result<_, axum::Error>| frame))
+    })
 }
 
 pub(crate) fn accepts_events(value: &str) -> bool {

@@ -329,6 +329,21 @@ fn content_dir(root: &Dir, value: &FileRecord) -> Result<Dir, Failure> {
 fn content_name(value: &FileRecord) -> &str {
     value.storage_name.as_deref().unwrap_or("content")
 }
+fn open_content(root: &Dir, value: &FileRecord) -> Result<std::fs::File, Failure> {
+    open(
+        &content_dir(root, value)?,
+        content_name(value),
+        false,
+        false,
+    )
+}
+
+fn content_body(file: std::fs::File, len: u64) -> Body {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::from_std(file).take(len);
+    Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 16 * 1024))
+}
+
 fn fact(value: &FileRecord) -> Value {
     let expires = if value.digest.is_none() {
         chrono::DateTime::from_timestamp(value.created_at + EXPIRES, 0).map(|t| t.to_rfc3339())
@@ -788,8 +803,7 @@ async fn patch(
         {
             return Err(fail(503, "invalid checkpoint"));
         }
-        let dir = content_dir(&files, &snapshot)?;
-        let mut content = open(&dir, content_name(&snapshot), false, false)?;
+        let mut content = open_content(&files, &snapshot)?;
         if content.metadata().map_err(io)?.len() < offset {
             return Err(fail(503, "content shorter than committed offset"));
         }
@@ -1007,12 +1021,7 @@ async fn download(
         Body::empty()
     } else {
         let file = blocking(move || {
-            let mut file = open(
-                &content_dir(&root, &value)?,
-                content_name(&value),
-                false,
-                false,
-            )?;
+            let mut file = open_content(&root, &value)?;
             if file.metadata().map_err(io)?.len() != size {
                 return Err(fail(503, "complete file length changed"));
             }
@@ -1020,11 +1029,7 @@ async fn download(
             Ok(file)
         })
         .await?;
-        use tokio::io::AsyncReadExt;
-        Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
-            tokio::fs::File::from_std(file).take(len),
-            16 * 1024,
-        ))
+        content_body(file, len)
     };
     // All metadata below is captured before moving the record into the opener.
     let mut response = Response::new(body);

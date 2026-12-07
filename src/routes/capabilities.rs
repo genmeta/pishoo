@@ -67,9 +67,6 @@ pub(crate) fn capabilities_router(profile: IdentityProfile) -> Router {
                         .headers_mut()
                         .insert("pishoo-http-signatures", "1".parse().unwrap());
                     response
-                        .headers_mut()
-                        .insert("pishoo-contact-resources", "1".parse().unwrap());
-                    response
                 }
             })
             .put(write.clone())
@@ -169,11 +166,8 @@ async fn write_request(profile: IdentityProfile, request: Request<Body>) -> Resu
         .and_then(|handshake| handshake.local.as_ref())
         .or_else(|| request.extensions().get::<dhttp::LocalAuthority>())
         .ok_or(Error::MissingHandshake)?;
-    let ski = dhttp_home::certificate::extract_dhttp_subject_key_identifier(local.certificates())
-        .map_err(|_| Error::Denied)?;
-    let subject = access_control::SubjectId::new(ski.owner_hash().as_str().as_bytes())
-        .map_err(|_| Error::Denied)?;
-    if visitor.name() != local.name() || visitor.subject_id() != &subject {
+    let subject = super::agents::subject(local.certificates())?;
+    if visitor.name() != local.name() || visitor.subject_id().as_bytes() != subject.as_bytes() {
         return Err(Error::Denied);
     }
     let name = if let Some(package) = request.uri().path().strip_prefix("/std/acl/permissions/") {

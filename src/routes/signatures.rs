@@ -1,13 +1,9 @@
 //! The fixed RFC 9421 signature profile understood by the two Pishoo HTTP endpoints.
-use axum::{
-    body::{Body, Bytes},
-    middleware::Next,
-    response::Response,
-};
+use axum::{body::Body, middleware::Next, response::Response};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dhttp_home::identity::IdentityProfile;
 use http::{HeaderMap, Method, Request, Uri};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -25,7 +21,7 @@ pub(crate) struct Verified(pub(crate) Value);
 
 pub(super) fn appointment_active(profile: &IdentityProfile, version: &str) -> Result<bool> {
     Ok(agents::database(profile)?.query_row(
-        "SELECT EXISTS(SELECT 1 FROM identity_delegation WHERE version=? AND revoked_at IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM identity_delegation WHERE version=?)",
         [version],
         |r| r.get(0),
     )?)
@@ -129,31 +125,6 @@ fn signature(authority: &dhttp::LocalAuthority, input: &[u8]) -> Result<Vec<u8>>
     Err(Error::Denied)
 }
 
-fn store(db: &Connection, direction: &str, proof: &Value, parent: Option<&str>) -> Result<()> {
-    let inserted = db.execute("INSERT INTO signed_http_operation(direction,signer_subject,request_id,evidence,parent_request_id) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(direction,signer_subject,request_id) DO NOTHING",
-        params![direction,proof["operator_subject"].as_str(),proof["request_id"].as_str(),proof.to_string(),parent])?;
-    if inserted != 1 {
-        return Err(Error::Denied);
-    }
-    Ok(())
-}
-
-pub(crate) fn receipt(
-    profile: &IdentityProfile,
-    direction: &str,
-    proof: &Value,
-    status: http::StatusCode,
-) -> Result<()> {
-    let changed=agents::database(profile)?.execute("UPDATE signed_http_operation SET http_status=?1 WHERE direction=?2 AND signer_subject=?3 AND request_id=?4",
-        params![status.as_u16(),direction,proof["operator_subject"].as_str(),proof["request_id"].as_str()])?;
-    if changed != 1 {
-        return Err(Error::InvalidConfig(
-            "signed HTTP request record missing".into(),
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn clear(headers: &mut HeaderMap) {
     for key in [
         PROOF,
@@ -169,16 +140,14 @@ pub(crate) fn clear(headers: &mut HeaderMap) {
 }
 
 pub(crate) fn sign(
-    profile: &IdentityProfile,
     endpoint: &dhttp::Endpoint,
     parts: &mut http::request::Parts,
     body: &[u8],
     represented: Option<(&str, &str)>,
-    parent: Option<&str>,
-) -> Result<Value> {
+) -> Result<()> {
     clear(&mut parts.headers);
     let local = endpoint.local_authority()?;
-    let subject = agents::subject(&local)?;
+    let subject = agents::subject(local.certificates())?;
     if let Some((name, bound)) = represented {
         set(
             &mut parts.headers,
@@ -208,11 +177,7 @@ pub(crate) fn sign(
     );
     set(&mut parts.headers, "signature-input", &input)?;
     set(&mut parts.headers, "signature", &sig)?;
-    let proof = json!({"request_id":nonce,"operator":local.name(),"operator_subject":subject,"represented":represented.map(|v|v.0),
-        "represented_subject":represented.map(|v|v.1),"method":parts.method.as_str(),"target_uri":parts.uri.to_string(),"content_digest":header(&parts.headers,"content-digest")?,
-        "signature_input":input,"signature":sig,"signed_content":signed,"public_key":STANDARD.encode(local.public_key().as_ref()),"certificates":local.certificates().iter().map(|c|STANDARD.encode(c.as_ref())).collect::<Vec<_>>(),"created":created});
-    store(&agents::database(profile)?, "out", &proof, parent)?;
-    Ok(proof)
+    Ok(())
 }
 
 async fn verify(request: &mut Request<Body>, profile: &IdentityProfile) -> Result<Value> {
@@ -228,14 +193,9 @@ async fn verify(request: &mut Request<Body>, profile: &IdentityProfile) -> Resul
     let local = handshake.local.as_ref().ok_or(Error::Denied)?;
     let remote = handshake.remote.as_ref().ok_or(Error::Denied)?;
     let owner = local.name().to_owned();
-    let owner_subject = agents::subject(local)?;
+    let owner_subject = agents::subject(local.certificates())?;
     let operator = remote.name().to_owned();
-    let subject =
-        dhttp_home::certificate::extract_dhttp_subject_key_identifier(remote.certificates())
-            .map_err(|_| Error::Denied)?
-            .owner_hash()
-            .as_str()
-            .to_owned();
+    let subject = agents::subject(remote.certificates())?;
     let public_key = remote.public_key().as_ref().to_vec();
     let certificates = remote
         .certificates()
@@ -320,22 +280,27 @@ async fn verify(request: &mut Request<Body>, profile: &IdentityProfile) -> Resul
     *request.body_mut() = Body::from(body);
     let mut db = agents::database(profile)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM signed_http_nonce WHERE expires_at<?1", [now])?;
+    let inserted = tx.execute(
+        "INSERT INTO signed_http_nonce(signer_subject,request_id,expires_at) VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
+        params![subject, nonce, created + 60],
+    )?;
+    if inserted != 1 {
+        return Err(Error::Denied);
+    }
     let appointment = if represented {
-        agents::active(&tx, &owner, &owner_subject, &operator, &subject)?
+        agents::active(&tx, &owner_subject, &operator, &subject)?
     } else {
         None
     };
+    tx.commit()?;
+    if represented && appointment.is_none() {
+        return Err(Error::Denied);
+    }
     let proof = json!({"request_id":nonce,"operator":operator,"operator_subject":subject,"represented":represented.then_some(owner),
         "represented_subject":represented.then_some(owner_subject),"appointment_id":appointment,"method":request.method().as_str(),
         "target_uri":target.to_string(),"signature_input":expected,"signature":wire,"signed_content":signed,"content_digest":received,
         "public_key":STANDARD.encode(public_key),"certificates":certificates,"created":created});
-    store(&tx, "in", &proof, None)?;
-    if represented && appointment.is_none() {
-        tx.execute("UPDATE signed_http_operation SET http_status=403 WHERE direction='in' AND signer_subject=? AND request_id=?",params![subject,nonce])?;
-        tx.commit()?;
-        return Err(Error::Denied);
-    }
-    tx.commit()?;
     Ok(proof)
 }
 
@@ -371,27 +336,12 @@ pub(crate) async fn ingress(mut request: Request<Body>, next: Next) -> Response 
     }
     request.extensions_mut().insert(Verified(proof.clone()));
     let mut response = next.run(request).await;
-    if let Err(e) = receipt(&profile, "in", &proof, response.status()) {
-        return super::reject(e);
-    }
-    if let Some(appointment) = proof["appointment_id"].as_str()
-        && response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(super::event_stream_content_type)
-    {
-        use http_body_util::BodyExt;
+    if let Some(appointment) = proof["appointment_id"].as_str() {
         let appointment = appointment.to_owned();
-        let (parts, mut stream) = response.into_parts();
-        response = Response::from_parts(
-            parts,
-            Body::from_stream(async_stream::stream! {
-                while let Some(frame)=stream.frame().await {
-                    let valid=appointment_active(&profile,&appointment);
-                    if !matches!(valid,Ok(true)){break;}
-                    match frame {Ok(f)=>if let Ok(data)=f.into_data(){yield Ok::<Bytes,axum::Error>(data);},Err(e)=>{yield Err(e);break;}}
-                }
+        response = super::guard_event_stream(
+            response,
+            futures::stream::repeat_with(move || {
+                matches!(appointment_active(&profile, &appointment), Ok(true))
             }),
         );
     }

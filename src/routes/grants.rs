@@ -173,12 +173,12 @@ pub(crate) fn grant_rule_paths(
     Ok(rules.into_iter().collect())
 }
 
-const MESSAGE_RULES: &[(&str, &str)] = &[
+pub(crate) const MESSAGE_RULES: &[(&str, &str)] = &[
     ("POST", "/std/comm/message/{caller}"),
     ("GET", "/std/comm/message/{caller}/file/{file}"),
     ("HEAD", "/std/comm/message/{caller}/file/{file}"),
 ];
-const GROUP_RULES: &[(&str, &str)] = &[
+pub(crate) const GROUP_RULES: &[(&str, &str)] = &[
     ("PUT", "/std/comm/group/{own_group}/member/{caller}"),
     ("PUT", "/std/comm/group/{peer_group}/member/{owner}"),
     ("DELETE", "/std/comm/group/{own_group}/member/{caller}"),

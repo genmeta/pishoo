@@ -74,20 +74,7 @@ async fn native_contact_real_quic_uses_one_relationship() {
             None => std::env::remove_var("DHTTP_HOME"),
         }
     });
-    dhttp::DhttpNetwork::init().await.unwrap();
-    qtls::RootCerts::set([qtls::CertificateDer::from(
-        std::fs::read(root.path().join("ca.der")).unwrap(),
-    )])
-    .unwrap();
-    let socket = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(socket.local_addr().unwrap());
-    qprotocol::Dock::global()
-        .add(socket.clone())
-        .unwrap()
-        .unwrap();
-    let _socket = scopeguard::guard(socket, |socket| {
-        qprotocol::Dock::global().remove(&socket);
-    });
+    let (address, _socket) = loopback_quic(root.path()).await;
     dhttp::resolve::Resolver::add(Arc::new(Peer(address)));
     let alice = dhttp::Endpoint::load("alice").await.unwrap();
     let bob = dhttp::Endpoint::load("bob").await.unwrap();
@@ -127,27 +114,14 @@ async fn native_contact_real_quic_uses_one_relationship() {
     let profile = &listeners[0].0;
     let alice_contact = "/std/contact/alice.dhttp.net";
     let bob_contact = "/std/contact/bob.dhttp.net";
-    let apply = || {
-        call(
-            &alice,
-            http::Method::PUT,
-            "alice.dhttp.net",
-            bob_contact,
-            json!({"description":"Friend"}),
-        )
-    };
+    let alice_request = |method, value| call(&alice, method, alice.name(), bob_contact, value);
+    let bob_request = |method, value| call(&bob, method, bob.name(), alice_contact, value);
+    let apply = || alice_request(Method::PUT, json!({"description":"Friend"}));
     let (status, pending) = apply().await;
     assert_eq!(status, 200, "{pending}");
     assert_eq!(pending["status"], "pending");
 
-    let (_, incoming) = call(
-        &bob,
-        http::Method::GET,
-        "bob.dhttp.net",
-        alice_contact,
-        Value::Null,
-    )
-    .await;
+    let (_, incoming) = bob_request(Method::GET, Value::Null).await;
     assert_eq!(incoming["status"], "pending", "{incoming}");
     assert_eq!(incoming["description"], "Friend");
     let (status, received) = call(
@@ -162,66 +136,23 @@ async fn native_contact_real_quic_uses_one_relationship() {
     assert_eq!(received["status"], "pending");
     assert!(received.get("alias").is_none());
 
-    let (status, decision) = call(
-        &bob,
-        http::Method::PATCH,
-        "bob.dhttp.net",
-        alice_contact,
-        json!({"status":"active"}),
-    )
-    .await;
+    let (status, decision) = bob_request(Method::PATCH, json!({"status":"active"})).await;
     assert_eq!(status, 204, "{decision}");
     let (status, active) = apply().await;
     assert_eq!(status, 200, "{active}");
     assert_eq!(active["status"], "active");
-    let (status, contact) = call(
-        &alice,
-        http::Method::GET,
-        "alice.dhttp.net",
-        bob_contact,
-        Value::Null,
-    )
-    .await;
+    let (status, contact) = alice_request(Method::GET, Value::Null).await;
     assert_eq!(status, 200, "{contact}");
     assert_eq!(contact["status"], "active");
     assert_eq!(contact["granted_access"], json!({}));
 
-    assert_eq!(
-        call(
-            &alice,
-            http::Method::DELETE,
-            "alice.dhttp.net",
-            bob_contact,
-            Value::Null
-        )
-        .await
-        .0,
-        204
-    );
+    assert_eq!(alice_request(Method::DELETE, Value::Null).await.0, 204);
 
-    assert_eq!(
-        call(
-            &bob,
-            http::Method::DELETE,
-            "bob.dhttp.net",
-            alice_contact,
-            Value::Null
-        )
-        .await
-        .0,
-        204
-    );
+    assert_eq!(bob_request(Method::DELETE, Value::Null).await.0, 204);
     let (status, pending) = apply().await;
     assert_eq!(status, 200, "{pending}");
     assert_eq!(pending["status"], "pending");
-    let (status, decision) = call(
-        &bob,
-        http::Method::PATCH,
-        "bob.dhttp.net",
-        alice_contact,
-        json!({"status":"denied"}),
-    )
-    .await;
+    let (status, decision) = bob_request(Method::PATCH, json!({"status":"denied"})).await;
     assert_eq!(status, 204, "{decision}");
     let (status, denied) = apply().await;
     assert_eq!(status, 200, "{denied}");

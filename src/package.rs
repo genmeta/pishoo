@@ -9,7 +9,6 @@ use dhttp_home::identity::IdentityProfile;
 
 use crate::{Error, Result, sandbox::Sandbox};
 
-mod access_migrations;
 mod communication_migration;
 mod files;
 mod format;
@@ -61,6 +60,11 @@ pub(crate) fn package_name(id: &str) -> &str {
     id.split_once('/')
         .filter(|(author, _)| dhttp_home::normalize_name(author).as_deref() == Some(*author))
         .map_or(id, |(_, name)| name)
+}
+
+pub(crate) fn standard_package(id: &str) -> Option<&str> {
+    let (author, package) = id.split_once('/')?;
+    is_standard_author(author).then_some(package)
 }
 
 pub(crate) fn is_standard_author(author: &str) -> bool {
@@ -208,8 +212,6 @@ pub(crate) fn pkg_management_router(
         }
     };
     axum::Router::new()
-        .route("/std/sys/packages", any(handler.clone()))
-        .route("/std/sys/packages/{*name}", any(handler.clone()))
         .route("/std/sys/pkg", any(handler.clone()))
         .route("/std/sys/pkg/list", any(handler.clone()))
         .route("/std/sys/pkg/install", any(handler))
@@ -237,14 +239,9 @@ async fn pkg_management_request(
         }
     }
     let path = request.uri().path();
+    let installing = path == "/std/sys/pkg/install";
+    let listing = path.ends_with("/list");
     let method = request.method().clone();
-    let collection = path == "/std/sys/packages";
-    let item = path.strip_prefix("/std/sys/packages/");
-    let installing = path == "/std/sys/pkg/install" || (collection && method == Method::POST);
-    let listing = path == "/std/sys/pkg/list" || (collection && !installing);
-    if (collection || item.is_some()) && request.uri().query().is_some() {
-        return Err(Error::BadRequest("unexpected package query".into()));
-    }
     let allow = if installing {
         "POST"
     } else if listing {
@@ -265,14 +262,6 @@ async fn pkg_management_request(
     }
     let mut id = None;
     let mut version = None;
-    if let Some(item) = item {
-        if let Some((package, exact)) = item.rsplit_once('/').filter(|(_, v)| release_version(v)) {
-            id = Some(package.to_owned());
-            version = Some(exact.to_owned());
-        } else {
-            id = Some(item.to_owned());
-        }
-    }
     if let Some(query) = request.uri().query() {
         for item in query.split('&') {
             let (key, value) = item

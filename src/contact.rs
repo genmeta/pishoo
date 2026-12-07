@@ -101,9 +101,7 @@ fn database_error(error: sea_orm::DbErr) -> Failure {
 }
 
 fn is_standard(service: &str) -> bool {
-    service.split_once('/').is_some_and(|(author, package)| {
-        crate::package::is_standard_author(author) && package.starts_with("std/")
-    })
+    crate::package::standard_package(service).is_some_and(|name| name.starts_with("std/"))
 }
 
 pub(crate) fn contact_router(
@@ -455,8 +453,8 @@ async fn dispatch(
                 } else {
                     capabilities::expand(&capabilities::catalog(profile)?, selected)?
                 };
-                capabilities::authorize_grants(access, &visitor, &person, &groups).await?;
-                let rules = grants(&groups, &person)?;
+                let rules =
+                    capabilities::authorize_grants(access, &visitor, &person, &groups).await?;
                 access
                     .decide_contact(&person, &record.subject_id, status, &rules)
                     .await
@@ -507,24 +505,6 @@ fn selection<'a>(body: &'a Value, key: &str) -> Result<&'a [Value], Failure> {
         Some(Value::Array(items)) => Ok(items),
         _ => Err(fail(400, "invalid capability selection")),
     }
-}
-
-fn grants(
-    groups: &[Value],
-    person: &str,
-) -> Result<Vec<(access_control::Method, String)>, Failure> {
-    let mut rules = Vec::new();
-    for group in groups {
-        for (method, path) in crate::routes::grants::grant_rule_paths(group, person)
-            .map_err(|e| fail(400, e.to_string()))?
-        {
-            let method = method
-                .parse()
-                .map_err(|_| fail(400, "invalid capability method"))?;
-            rules.push((method, path));
-        }
-    }
-    Ok(rules)
 }
 
 async fn send(
@@ -593,16 +573,13 @@ async fn send(
     let groups = if offered.is_empty() {
         Vec::new()
     } else {
-        capabilities::selected(
-            profile,
-            endpoint,
-            &Value::Array(offered.to_vec()),
-            endpoint.name(),
-        )
-        .await?
+        let profile = profile.clone();
+        let catalog = tokio::task::spawn_blocking(move || capabilities::catalog(&profile))
+            .await
+            .map_err(|error| fail(500, error.to_string()))??;
+        capabilities::expand(&catalog, offered)?
     };
-    capabilities::authorize_grants(access, visitor, target, &groups).await?;
-    let offered_rules = grants(&groups, target)?;
+    let offered_rules = capabilities::authorize_grants(access, visitor, target, &groups).await?;
     let mut offers = groups;
     capabilities::bind_peer(&mut offers, target)?;
     let offers = capabilities::offered(&offers);

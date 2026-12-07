@@ -7,11 +7,8 @@ pub(super) fn available(request: &Request<Body>) -> bool {
     request
         .extensions()
         .get::<Arc<crate::sandbox::Lib>>()
-        .is_some_and(|lib| {
-            lib.id.split_once('/').is_some_and(|(author, name)| {
-                crate::package::is_standard_author(author) && name == "std/comm/message"
-            })
-        })
+        .and_then(|lib| crate::package::standard_package(&lib.id))
+        == Some("std/comm/message")
 }
 
 fn bounds(value: &str) -> Result<(u64, u64), Failure> {
@@ -20,12 +17,7 @@ fn bounds(value: &str) -> Result<(u64, u64), Failure> {
         .strip_prefix("bytes=")
         .and_then(|v| v.split_once('-'))
         .ok_or_else(bad)?;
-    let parse = |v: &str| {
-        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad());
-        }
-        v.parse::<u64>().map_err(|_| bad())
-    };
+    let parse = |value| number(Some(value), "range").map_err(|_| bad());
     Ok((parse(first)?, parse(last)?))
 }
 
@@ -38,15 +30,16 @@ pub(super) async fn read(
         one(request.headers(), "range")?.ok_or_else(|| fail(400, "explicit Range required"))?,
     )?;
     let condition = one(request.headers(), "if-match")?.map(str::to_owned);
-    for unsupported in [
+    if [
         "if-range",
         "if-none-match",
         "if-modified-since",
         "if-unmodified-since",
-    ] {
-        if request.headers().contains_key(unsupported) {
-            return Err(fail(400, "unsupported committed range condition"));
-        }
+    ]
+    .iter()
+    .any(|key| request.headers().contains_key(*key))
+    {
+        return Err(fail(400, "unsupported committed range condition"));
     }
     let files = root.clone();
     let (value, file) = index(root, move |db| {
@@ -64,12 +57,7 @@ pub(super) async fn read(
         // Open under the same index lock as the offset check. A DELETE and a
         // new upload may reuse the filename; the returned fd pins this inode.
         let file = if first <= last && last < value.offset {
-            let mut file = open(
-                &content_dir(&files, &value)?,
-                content_name(&value),
-                false,
-                false,
-            )?;
+            let mut file = open_content(&files, &value)?;
             let size = file.metadata().map_err(io)?.len();
             if size < value.offset || (value.digest.is_some() && size != value.size) {
                 return Err(fail(503, "content does not match committed offset"));
@@ -85,7 +73,6 @@ pub(super) async fn read(
     .await?;
 
     let mut response = if let Some(file) = file {
-        use tokio::io::AsyncReadExt;
         let length = last - first + 1;
         Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
@@ -95,12 +82,7 @@ pub(super) async fn read(
                 header::CONTENT_RANGE,
                 format!("bytes {first}-{last}/{}", value.size),
             )
-            .body(Body::from_stream(
-                tokio_util::io::ReaderStream::with_capacity(
-                    tokio::fs::File::from_std(file).take(length),
-                    16 * 1024,
-                ),
-            ))
+            .body(content_body(file, length))
             .unwrap()
     } else {
         Response::builder()

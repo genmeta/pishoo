@@ -45,9 +45,7 @@ fn failure(error: sea_orm::DbErr) -> Failure {
 }
 
 pub(super) fn is_group_provider(id: &str) -> bool {
-    id.split_once('/').is_some_and(|(author, package)| {
-        crate::package::is_standard_author(author) && package == "std/comm/group"
-    })
+    crate::package::standard_package(id) == Some("std/comm/group")
 }
 
 pub(super) async fn entry(db: &impl ConnectionTrait, name: &str) -> Result<Value, Failure> {

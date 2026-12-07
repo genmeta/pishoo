@@ -287,15 +287,15 @@ fn migrate_registration(conn: &mut rusqlite::Connection) -> Result<()> {
         [],
     )?;
     tx.execute(
-        r#"
-UPDATE pkg_registry.package_operation AS o
-SET path='/'||lib_name||substr(path,5)
-WHERE substr(path,1,5)='/std/' AND EXISTS (
- SELECT 1 FROM pkg_registry.package p
- WHERE p.name=o.lib_name AND p.version=o.version
- AND (p.author IS NULL OR p.author NOT IN ('std.dhttp.net','dev.genmeta.tech.dhttp.net'))
-)
-"#,
+        "UPDATE pkg_registry.package_capability AS c SET operations=(
+           SELECT json_group_array(json_object('method',json_extract(o.value,'$.method'),'path',
+             CASE WHEN substr(json_extract(o.value,'$.path'),1,5)='/std/'
+                  THEN '/'||c.lib_name||substr(json_extract(o.value,'$.path'),5)
+                  ELSE json_extract(o.value,'$.path') END))
+           FROM json_each(c.operations) AS o)
+         WHERE EXISTS(SELECT 1 FROM pkg_registry.package p WHERE p.name=c.lib_name AND p.version=c.version
+                      AND (p.author IS NULL OR p.author NOT IN ('std.dhttp.net','dev.genmeta.tech.dhttp.net')))
+           AND EXISTS(SELECT 1 FROM json_each(c.operations) o WHERE substr(json_extract(o.value,'$.path'),1,5)='/std/')",
         [],
     )?;
     let duplicate: bool = tx.query_row(
@@ -796,65 +796,56 @@ fn save_package_relations(
         rusqlite::params![name, version],
     )?;
     for (capability, title, endpoints) in &groups {
+        let operations: Vec<_> = endpoints
+            .iter()
+            .map(|(method, path)| serde_json::json!({"method":method,"path":path}))
+            .collect();
         conn.execute(
-            "INSERT INTO pkg_registry.package_capability VALUES(?1,?2,?3,?4)",
-            rusqlite::params![name, version, capability, title],
+            "INSERT INTO pkg_registry.package_capability VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![
+                name,
+                version,
+                capability,
+                title,
+                serde_json::Value::Array(operations).to_string()
+            ],
         )?;
-        for (method, path) in endpoints {
-            conn.execute(
-                "INSERT INTO pkg_registry.package_operation VALUES(?1,?2,?3,?4,?5)",
-                rusqlite::params![name, version, capability, method, path],
-            )?;
-        }
     }
     refresh_capabilities(conn, name)
 }
 
 fn refresh_capabilities(conn: &rusqlite::Transaction<'_>, name: &str) -> Result<()> {
     let mut groups = std::collections::BTreeMap::new();
-    for row in conn
-        .prepare(
-            r#"
-SELECT c.capability_id,c.title
+    let mut seen = std::collections::HashSet::new();
+    let mut stmt = conn.prepare(
+        r#"
+SELECT c.capability_id,c.title,c.operations
 FROM pkg_registry.package_capability c
 LEFT JOIN pkg_registry.package_active a ON a.name=c.lib_name
 WHERE c.lib_name=?1
 ORDER BY c.version=a.version DESC,c.version DESC,c.capability_id
 "#,
-        )?
-        .query_map([name], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-    {
-        let (id, title) = row?;
-        groups.entry(id).or_insert((title, Vec::new()));
-    }
-    let mut seen = std::collections::HashSet::new();
-    for row in conn
-        .prepare(
-            r#"
-SELECT o.capability_id,o.method,o.path
-FROM pkg_registry.package_operation o
-LEFT JOIN pkg_registry.package_active a ON a.name=o.lib_name
-WHERE o.lib_name=?1
-ORDER BY o.version=a.version DESC,o.version DESC,o.capability_id,o.method,o.path
-"#,
-        )?
-        .query_map([name], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?
-    {
-        let (id, method, path) = row?;
-        if seen.insert((method.clone(), path.clone())) {
-            groups
-                .get_mut(&id)
+    )?;
+    for row in stmt.query_map([name], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })? {
+        let (id, title, operations) = row?;
+        let entry = groups.entry(id).or_insert((title, Vec::new()));
+        let operations: Vec<serde_json::Value> =
+            serde_json::from_str(&operations).map_err(|_| expanded_error())?;
+        for op in operations {
+            let method = op["method"]
+                .as_str()
                 .ok_or_else(expanded_error)?
-                .1
-                .push((method, path));
+                .to_owned();
+            let path = op["path"].as_str().ok_or_else(expanded_error)?.to_owned();
+            if seen.insert((method.clone(), path.clone())) {
+                entry.1.push((method, path));
+            }
         }
     }
     let groups = groups
@@ -1789,13 +1780,7 @@ pub(super) fn install_packages(
             )
             .optional()?
         {
-            super::communication_migration::transition(
-                &tx,
-                id,
-                &from,
-                version,
-                proof["_acl_revision"].as_str(),
-            )?;
+            super::communication_migration::transition(&tx, id, &from, version)?;
         }
         check_resource_identity(&metadata, id)?;
         check_name(&tx, id)?;
@@ -2060,13 +2045,6 @@ pub(super) fn install_packages(
         package_stage.sync_all()?;
         stages.push(package_stage);
     }
-    for lib in libs.values() {
-        super::access_migrations::validate_dependency(lib, |key| {
-            libs.get(key)
-                .or_else(|| sandbox.versions.get(key))
-                .map(AsRef::as_ref)
-        })?;
-    }
     let entry_names = changed
         .iter()
         .zip(&stages)
@@ -2266,11 +2244,6 @@ pub(super) fn activate_installed_version(
             lib = Some(Arc::new(loaded));
         }
     }
-    if let Some(candidate) = lib.as_deref() {
-        super::access_migrations::validate_dependency(candidate, |key| {
-            sandbox.versions.get(key).map(AsRef::as_ref)
-        })?;
-    }
     if let Some(from) = tx
         .query_row(
             "SELECT version FROM pkg_registry.package_active WHERE name=?",
@@ -2279,7 +2252,7 @@ pub(super) fn activate_installed_version(
         )
         .optional()?
     {
-        super::communication_migration::transition(&tx, id, &from, version, None)?;
+        super::communication_migration::transition(&tx, id, &from, version)?;
     }
     tx.execute(
         r#"
@@ -3114,7 +3087,3 @@ mod test_support;
 pub(crate) use test_support::{
     disk_bytes, install_app, install_lib, install_package, installed_libs, remove_app, remove_lib,
 };
-
-#[cfg(test)]
-#[path = "../../tests/unit/package/files/preview_transition.rs"]
-mod preview_transition;

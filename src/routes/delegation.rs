@@ -83,19 +83,12 @@ pub(crate) async fn cors(
         let handshake = request.extensions().get::<dhttp::HandshakeSummary>();
         let owner = handshake
             .and_then(|h| h.local.as_ref().zip(h.remote.as_ref()))
-            .is_some_and(|(l, r)| {
-                l.name() == r.name()
-                    && dhttp_home::certificate::extract_dhttp_subject_key_identifier(
-                        l.certificates(),
-                    )
-                    .ok()
-                    .zip(
-                        dhttp_home::certificate::extract_dhttp_subject_key_identifier(
-                            r.certificates(),
-                        )
-                        .ok(),
-                    )
-                    .is_some_and(|(a, b)| a.owner_hash() == b.owner_hash())
+            .is_some_and(|(local, remote)| {
+                local.name() == remote.name()
+                    && super::agents::subject(local.certificates())
+                        .ok()
+                        .zip(super::agents::subject(remote.certificates()).ok())
+                        .is_some_and(|(local, remote)| local == remote)
             });
         if !owner {
             return reject(Error::Denied);

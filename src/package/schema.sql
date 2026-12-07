@@ -49,18 +49,9 @@ CREATE TABLE IF NOT EXISTS pkg_registry.package_capability (
     version TEXT NOT NULL,
     capability_id TEXT NOT NULL,
     title TEXT NOT NULL,
+    operations TEXT NOT NULL CHECK (json_valid(operations) AND json_type(operations) = 'array'),
     PRIMARY KEY(lib_name, version, capability_id),
     FOREIGN KEY(lib_name, version) REFERENCES package(name, version) ON UPDATE CASCADE ON DELETE CASCADE
-);
-CREATE TABLE IF NOT EXISTS pkg_registry.package_operation (
-    lib_name TEXT NOT NULL,
-    version TEXT NOT NULL,
-    capability_id TEXT NOT NULL,
-    method TEXT NOT NULL,
-    path TEXT NOT NULL,
-    PRIMARY KEY(lib_name, version, capability_id, method, path),
-    FOREIGN KEY(lib_name, version, capability_id)
-        REFERENCES package_capability(lib_name, version, capability_id) ON UPDATE CASCADE ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS pkg_registry.package_transaction (
     id TEXT PRIMARY KEY NOT NULL
