@@ -2,11 +2,11 @@
 
 use std::{
     collections::HashMap,
+    os::unix::fs::MetadataExt,
     sync::{Arc, RwLock},
     time::Duration,
 };
 
-use dhttp_home::identity::IdentityProfile;
 use http_body_util::BodyExt;
 use tokio_util::task::TaskTracker;
 use wasmtime::{
@@ -16,20 +16,35 @@ use wasmtime::{
 use wasmtime_wasi::{WasiCtx, filesystem::WasiFilesystemCtx};
 use wasmtime_wasi_http::WasiHttpCtx;
 
-use crate::{Error, Result};
+use crate::{Error, Result, identity::IdentityProfile};
 
 mod host;
 mod runtime;
+pub(crate) use runtime::CompiledLib;
 
-use crate::package::{app_file, installed_apps, lib_root, package_name};
+use crate::package::{
+    FileFingerprint, app_file, identity_lock, installed_app_directory, lib_data_path, package_name,
+    read_runtime_wasm, registered_app_inode, registered_wasm_file, registered_wasm_fingerprint,
+    resource_directory, runtime_dependencies,
+};
+
+#[derive(Clone)]
+pub(crate) struct InternalApi(pub(crate) axum::Router);
+
+/// The exact provider whose OpenAPI authorized a guest-side access check.
+#[derive(Clone)]
+pub(crate) struct AuthorizedProvider(pub(crate) Arc<Lib>);
 
 pub(crate) struct Sandbox {
     pub(crate) libs: HashMap<String, Arc<Lib>>,
-    pub(crate) versions: HashMap<(String, String), Arc<Lib>>,
     pub(crate) apps: HashMap<String, (String, Arc<std::fs::File>)>,
     pub(crate) runtime: Arc<WasmRuntime>,
     pub(crate) tasks: TaskTracker,
-    pub(crate) dev_libs: HashMap<String, (std::fs::Metadata, Arc<Lib>)>,
+}
+
+struct RuntimePackages {
+    libs: HashMap<String, Arc<Lib>>,
+    apps: HashMap<String, (String, Arc<std::fs::File>)>,
 }
 
 pub struct WasmRuntime {
@@ -42,18 +57,23 @@ pub(crate) struct Lib {
     pub(crate) id: String,
     pub(crate) author_owner_hash: Option<String>,
     pub(crate) dependencies: HashMap<String, (String, String)>,
-    commands: Arc<HashMap<String, Component>>,
     pub(crate) stream_retired: tokio_util::sync::CancellationToken,
     pub(crate) openapi: oas3::OpenApiV3Spec,
+    pub(crate) fingerprint: Option<FileFingerprint>,
     component: Component,
     runtime: Arc<WasmRuntime>,
     filesystem: WasiFilesystemCtx,
-    volume_access: std::fs::File,
+    database: Arc<host::db::Pool>,
+    files: Option<Arc<host::files::Storage>>,
 }
 
 struct StoreData {
-    caller_service: Option<(String, String, String)>,
-    commands: Arc<HashMap<String, Component>>,
+    identity: host::bindings::pishoo::host::identity::Context,
+    namespace: String,
+    database: Option<Arc<host::db::Pool>>,
+    transactions: Arc<tokio::sync::Semaphore>,
+    files: Option<Arc<host::files::Storage>>,
+    file_handles: Arc<tokio::sync::Semaphore>,
     table: ResourceTable,
     wasi: WasiCtx,
     http: WasiHttpCtx,
@@ -61,7 +81,6 @@ struct StoreData {
     outgoing: Outgoing,
     local: dhttp::LocalAuthority,
     remote: Option<dhttp::RemoteAuthority>,
-    sqlite_locks: host::sqlite::SqliteLocks,
 }
 
 pub(crate) struct Invocation {
@@ -73,11 +92,15 @@ pub(crate) struct Invocation {
 }
 
 pub(crate) enum Outgoing {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "explicit deny-by-default outgoing policy")
+    )]
     Denied,
     Granted {
+        profile: Option<IdentityProfile>,
         source: Option<Arc<Lib>>,
         endpoint: dhttp::Endpoint,
-        access: Arc<access_control::AccessService>,
         api: axum::Router,
     },
 }
@@ -86,30 +109,21 @@ impl Sandbox {
     pub(crate) fn new(runtime: Arc<WasmRuntime>) -> Self {
         Self {
             libs: HashMap::new(),
-            versions: HashMap::new(),
             apps: HashMap::new(),
             runtime,
             tasks: TaskTracker::new(),
-            dev_libs: HashMap::new(),
         }
     }
 
     /// Close WASM task tracking and discard the published Lib set.
     /// Server separately clears the HTTP router.
     pub(crate) fn close(&mut self) {
-        for lib in self
-            .versions
-            .values()
-            .chain(self.libs.values())
-            .chain(self.dev_libs.values().map(|(_, lib)| lib))
-        {
+        for lib in self.libs.values() {
             lib.stream_retired.cancel();
         }
         self.tasks.close();
         self.libs.clear();
-        self.versions.clear();
         self.apps.clear();
-        self.dev_libs.clear();
     }
 
     /// A timeout leaves unfinished executions owning their Store.
@@ -120,224 +134,387 @@ impl Sandbox {
     }
 
     pub(crate) fn load_libs(&mut self, profile: &IdentityProfile) -> Result<()> {
-        let parent = std::fs::File::from(
-            rustix::fs::open(
-                profile.path(),
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::DIRECTORY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(std::io::Error::from)?,
-        );
-        rustix::fs::flock(&parent, rustix::fs::FlockOperation::LockShared)
-            .map_err(std::io::Error::from)?;
-        let registrations = crate::package::runtime_libs(profile)?;
-        let mut candidates = HashMap::new();
-        let mut versions: HashMap<(String, String), Arc<Lib>> = HashMap::new();
-        let root = if registrations.is_empty() {
-            None
-        } else {
-            Some(lib_root(profile)?)
+        let packages = self.prepare_packages(profile, false)?;
+        self.replace_packages(packages);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refresh_packages(&mut self, profile: &IdentityProfile) -> Result<()> {
+        let packages = self.prepare_packages(profile, true)?;
+        self.replace_packages(packages);
+        Ok(())
+    }
+
+    pub(crate) fn refresh_running(
+        sandbox: &RwLock<Self>,
+        profile: &IdentityProfile,
+        refresh: bool,
+    ) -> Result<()> {
+        let snapshot = {
+            let current = sandbox.read().unwrap();
+            Self {
+                libs: current.libs.clone(),
+                apps: current.apps.clone(),
+                runtime: current.runtime.clone(),
+                tasks: current.tasks.clone(),
+            }
         };
-        for entry in registrations {
+        let packages = snapshot.prepare_packages(profile, refresh)?;
+        let mut current = sandbox.write().unwrap();
+        // An install or removal can publish while components compile. Its
+        // result is newer than the snapshot and takes precedence.
+        if !current.tasks.is_closed()
+            && current.libs.len() == snapshot.libs.len()
+            && current.apps.len() == snapshot.apps.len()
+            && current.libs.iter().all(|(id, lib)| {
+                snapshot
+                    .libs
+                    .get(id)
+                    .is_some_and(|old| Arc::ptr_eq(lib, old))
+            })
+            && current.apps.iter().all(|(id, (version, dir))| {
+                snapshot.apps.get(id).is_some_and(|(old_version, old_dir)| {
+                    old_version == version && Arc::ptr_eq(dir, old_dir)
+                })
+            })
+        {
+            current.replace_packages(packages);
+        }
+        Ok(())
+    }
+
+    fn prepare_packages(
+        &self,
+        profile: &IdentityProfile,
+        refresh: bool,
+    ) -> Result<RuntimePackages> {
+        let root = identity_lock(profile, rustix::fs::FlockOperation::LockShared)?;
+        let registrations = crate::package::installed_packages(profile, None)?;
+        let mut libs = HashMap::new();
+        let mut apps = HashMap::new();
+        let mut mounts = std::collections::HashSet::new();
+        for entry in registrations.as_array().unwrap() {
             let id = entry["id"]
                 .as_str()
                 .ok_or_else(|| Error::InvalidConfig("missing installed identity".into()))?;
             let version = entry["version"]
                 .as_str()
                 .ok_or_else(|| Error::InvalidConfig("missing installed version".into()))?;
-            if package_name(id) != entry["name"].as_str().unwrap() {
+            if entry["name"].as_str() != Some(package_name(id)) {
                 return Err(Error::InvalidConfig(
                     "invalid installed package name".into(),
                 ));
             }
-            let bytes = crate::package::registered_wasm(root.as_ref().unwrap(), id, &entry)?;
-            let mut lib = Lib::load(
-                self.runtime.clone(),
-                id.to_owned(),
-                &bytes,
-                &profile.join(".volume").join(
-                    if crate::package::is_standard_author(id.split('/').next().unwrap_or(""))
-                        && !package_name(id).starts_with("std/")
-                    {
-                        format!("std/{}", package_name(id))
-                    } else {
-                        package_name(id).to_owned()
-                    },
-                ),
-            )?;
-            lib.author_owner_hash = entry["author_owner_hash"].as_str().map(str::to_owned);
-            if lib.openapi.info.version != version {
-                return Err(Error::InvalidComponent(format!(
-                    "installed {id} {version} has runtime version {}",
-                    lib.openapi.info.version
-                )));
+            if entry["has_lib"] == true
+                && let Some(lib) = available(
+                    refresh,
+                    self.registered_lib(profile, &root, id, version, entry, refresh),
+                )?
+            {
+                libs.insert(id.to_owned(), lib);
             }
-            for dependency in entry["dependencies"].as_array().unwrap() {
-                let name = dependency["name"].as_str().unwrap();
-                let id = dependency["publisher"]
-                    .as_str()
-                    .map_or_else(|| name.to_owned(), |author| format!("{author}/{name}"));
-                lib.dependencies.insert(
-                    name.to_owned(),
-                    (id, dependency["version"].as_str().unwrap().to_owned()),
-                );
+            if entry["has_app"] == true {
+                let mount = crate::package::app_name(id);
+                if !mounts.insert(mount) {
+                    return Err(Error::InvalidConfig(format!(
+                        "duplicate App mount /app/{mount}"
+                    )));
+                }
+                if let Some(directory) = available(refresh, self.registered_app(&root, id, entry))?
+                {
+                    apps.insert(id.to_owned(), (version.to_owned(), directory));
+                }
             }
-            let lib = Arc::new(lib);
-            if entry["active"] == true {
-                candidates.insert(id.to_owned(), lib.clone());
-            }
-            versions.insert((id.to_owned(), version.to_owned()), lib);
         }
-        let apps = installed_apps(profile, None)?;
-        for lib in self.versions.values().chain(self.libs.values()) {
-            lib.stream_retired.cancel();
+        if refresh
+            && (libs.len() != self.libs.len()
+                || libs.iter().any(|(id, lib)| {
+                    self.libs
+                        .get(id)
+                        .is_none_or(|previous| !Arc::ptr_eq(previous, lib))
+                }))
+        {
+            let mut routes = std::collections::BTreeMap::new();
+            for lib in libs.values() {
+                crate::package::install::register_routes(&mut routes, &lib.id, &lib.openapi)?;
+            }
         }
-        self.versions = versions;
-        self.libs = candidates;
-        self.apps = apps;
-        Ok(())
+        Ok(RuntimePackages { libs, apps })
     }
 
+    fn replace_packages(&mut self, RuntimePackages { libs, apps }: RuntimePackages) {
+        for (id, lib) in &self.libs {
+            if libs.get(id).is_none_or(|next| !Arc::ptr_eq(lib, next)) {
+                lib.stream_retired.cancel();
+            }
+        }
+        self.libs = libs;
+        self.apps = apps;
+    }
+
+    fn registered_lib(
+        &self,
+        profile: &IdentityProfile,
+        root: &std::fs::File,
+        id: &str,
+        version: &str,
+        entry: &serde_json::Value,
+        refresh: bool,
+    ) -> Result<Arc<Lib>> {
+        let root = resource_directory(root, "lib", false)?;
+        let fingerprint = registered_wasm_fingerprint(&root, id, entry)?;
+        let subject = entry["author_owner_hash"].as_str();
+        let dependencies = runtime_dependencies(entry);
+        if refresh
+            && let Some(lib) = self.libs.get(id)
+            && lib.fingerprint == Some(fingerprint)
+            && lib.openapi.info.version == version
+            && lib.author_owner_hash.as_deref() == subject
+            && lib.dependencies == dependencies
+        {
+            return Ok(lib.clone());
+        }
+
+        let file = registered_wasm_file(&root, id, entry)?;
+        let fingerprint = FileFingerprint::from(file.metadata()?);
+        let bytes = read_runtime_wasm(file)?;
+        let mut lib = Lib::load(
+            self.runtime.clone(),
+            id.to_owned(),
+            &bytes,
+            &lib_data_path(profile, id),
+        )?;
+        if lib.openapi.info.version != version {
+            return Err(Error::InvalidComponent(format!(
+                "installed {id} {version} has runtime version {}",
+                lib.openapi.info.version
+            )));
+        }
+        lib.author_owner_hash = subject.map(str::to_owned);
+        lib.dependencies = dependencies;
+        lib.fingerprint = Some(fingerprint);
+        Ok(Arc::new(lib))
+    }
+
+    fn registered_app(
+        &self,
+        root: &std::fs::File,
+        id: &str,
+        entry: &serde_json::Value,
+    ) -> Result<Arc<std::fs::File>> {
+        let root = resource_directory(root, "app", false)?;
+        let inode = registered_app_inode(&root, id, entry)?;
+        if let Some((_, directory)) = self.apps.get(id) {
+            let current = directory.metadata()?;
+            if inode == (current.dev(), current.ino()) {
+                return Ok(directory.clone());
+            }
+        }
+        Ok(Arc::new(installed_app_directory(&root, id, entry)?))
+    }
+
+    pub(crate) async fn dispatch(
+        sandbox: Arc<RwLock<Self>>,
+        endpoint: dhttp::Endpoint,
+        native_api: axum::Router,
+        request: http::Request<axum::body::Body>,
+    ) -> axum::response::Response {
+        Self::dispatch_library(sandbox, endpoint, native_api, request, async |_| {
+            reject_api(Error::RouteNotFound)
+        })
+        .await
+    }
+
+    async fn dispatch_library(
+        sandbox: Arc<RwLock<Self>>,
+        endpoint: dhttp::Endpoint,
+        native_api: axum::Router,
+        request: http::Request<axum::body::Body>,
+        fallback: impl AsyncFnOnce(http::Request<axum::body::Body>) -> axum::response::Response,
+    ) -> axum::response::Response {
+        let (selected, tasks) = {
+            let sandbox = sandbox.read().unwrap();
+            (
+                select_library(&sandbox, &endpoint, &request),
+                sandbox.tasks.clone(),
+            )
+        };
+        if matches!(selected, Err(Error::RouteNotFound))
+            && !crate::routes::reserved(request.uri().path())
+        {
+            return fallback(request).await;
+        }
+        let result: Result<axum::response::Response> = async {
+            let (lib, path) = selected?;
+            let version = lib.openapi.info.version.clone();
+            #[cfg(not(feature = "compat-wire"))]
+            let legacy = false;
+            #[cfg(feature = "compat-wire")]
+            let legacy =
+                crate::compat::provider(request.method(), &path) == Some(package_name(&lib.id));
+            if request.uri().path().starts_with("/std/") && !legacy {
+                let paths = lib.openapi.paths.as_ref().unwrap();
+                let methods = paths
+                    .get(&path)
+                    .or_else(|| {
+                        paths
+                            .iter()
+                            .filter(|(pattern, _)| crate::package::api_path_matches(pattern, &path))
+                            .min_by_key(|(pattern, _)| {
+                                pattern.bytes().filter(|b| *b == b'{').count()
+                            })
+                            .map(|(_, item)| item)
+                    })
+                    .ok_or(Error::RouteNotFound)?
+                    .methods()
+                    .into_iter()
+                    .map(|(method, _)| method.as_str().to_owned())
+                    .collect::<Vec<_>>();
+                if !methods
+                    .iter()
+                    .any(|method| method == request.method().as_str())
+                {
+                    let mut response = crate::error::respond(Error::MethodNotAllowed);
+                    response
+                        .headers_mut()
+                        .insert(http::header::ALLOW, methods.join(", ").parse().unwrap());
+                    return Ok(version_response(response, &version));
+                }
+            }
+            let handshake = request
+                .extensions()
+                .get::<dhttp::HandshakeSummary>()
+                .cloned()
+                .or_else(|| {
+                    request
+                        .extensions()
+                        .get::<dhttp::LocalAuthority>()
+                        .cloned()
+                        .map(|local| dhttp::HandshakeSummary {
+                            local: Some(local),
+                            remote: None,
+                            alpn: None,
+                        })
+                })
+                .ok_or(Error::MissingHandshake)?;
+            let invocation = Invocation::new(
+                lib,
+                endpoint.clone(),
+                &handshake,
+                tasks,
+                Outgoing::Granted {
+                    profile: request.extensions().get::<IdentityProfile>().cloned(),
+                    source: None,
+                    endpoint,
+                    api: native_api,
+                },
+            )?;
+            let mut request = request.map(|body| body.map_err(Into::into).boxed_unsync());
+            let mut parts = request.uri().clone().into_parts();
+            parts.path_and_query = Some(
+                match request.uri().query() {
+                    Some(query) => format!("{path}?{query}"),
+                    None => path,
+                }
+                .parse()
+                .map_err(|_| Error::BadRequest("invalid API path".into()))?,
+            );
+            *request.uri_mut() = http::Uri::from_parts(parts)
+                .map_err(|_| Error::BadRequest("invalid request URI".into()))?;
+            invocation
+                .execute(request)
+                .await
+                .map(|response| version_response(response.map(axum::body::Body::new), &version))
+        }
+        .await;
+        result.unwrap_or_else(reject_api)
+    }
+
+    pub(crate) fn mounted_app(&self, tail: &str) -> Option<(&str, &str, &Arc<std::fs::File>)> {
+        self.apps
+            .iter()
+            .filter_map(|(id, (_, directory))| {
+                crate::package::app_mount(id, tail).map(|mount| (id.as_str(), mount, directory))
+            })
+            .max_by_key(|(_, mount, _)| mount.len())
+    }
+
+    pub(crate) async fn route_request(
+        sandbox: Arc<RwLock<Self>>,
+        endpoint: dhttp::Endpoint,
+        native_api: axum::Router,
+        request: http::Request<axum::body::Body>,
+        fallback: impl AsyncFnOnce(http::Request<axum::body::Body>) -> axum::response::Response,
+    ) -> axum::response::Response {
+        let path = request.uri().path();
+        if let Some(tail) = path.strip_prefix("/app/") {
+            // Select the longest registered name at a path-segment boundary.
+            let app = sandbox
+                .read()
+                .unwrap()
+                .mounted_app(tail)
+                .map(|(_, mount, directory)| (directory.clone(), tail[mount.len()..].to_owned()));
+            if let Some((directory, suffix)) = app {
+                return tokio::task::spawn_blocking(move || {
+                    app_response(&directory, &suffix, &request)
+                })
+                .await
+                .map_err(Error::from)
+                .and_then(|response| response)
+                .unwrap_or_else(|error| {
+                    use axum::response::IntoResponse;
+                    (
+                        [(http::header::CACHE_CONTROL, "no-store")],
+                        reject_api(error),
+                    )
+                        .into_response()
+                });
+            }
+        } else if path
+            .strip_prefix("/std/")
+            .is_some_and(|tail| !tail.is_empty())
+            || !crate::routes::reserved(path)
+        {
+            return Self::dispatch_library(sandbox, endpoint, native_api, request, fallback).await;
+        }
+        fallback(request).await
+    }
+
+    #[cfg(test)]
     pub(crate) fn api_router(
         sandbox: Arc<RwLock<Self>>,
         endpoint: dhttp::Endpoint,
-        access: Arc<access_control::AccessService>,
         native_api: axum::Router,
     ) -> axum::Router {
-        use tower::ServiceExt;
-
-        let frontend_sandbox = sandbox.clone();
-        let api = axum::routing::any(move |request: http::Request<axum::body::Body>| {
-            let (endpoint, sandbox, access, native_api) = (
-                endpoint.clone(),
+        axum::Router::new().fallback(move |request| {
+            Self::route_request(
                 sandbox.clone(),
-                access.clone(),
+                endpoint.clone(),
                 native_api.clone(),
-            );
-            async move {
-                let result: Result<axum::response::Response> = async {
-                    let (lib, path, tasks) = {
-                        let sandbox = sandbox.read().unwrap();
-                        let (lib, path) = select_library(&sandbox, &endpoint, &request)?;
-                        (lib, path, sandbox.tasks.clone())
-                    };
-                    let version = lib.openapi.info.version.clone();
-                    if request.uri().path().starts_with("/std/") {
-                        let methods = lib
-                            .openapi
-                            .paths
-                            .as_ref()
-                            .unwrap()
-                            .iter()
-                            .find(|(pattern, _)| crate::package::api_path_matches(pattern, &path))
-                            .ok_or(Error::RouteNotFound)?
-                            .1
-                            .methods()
-                            .into_iter()
-                            .map(|(method, _)| method.as_str().to_owned())
-                            .collect::<Vec<_>>();
-                        if !methods
-                            .iter()
-                            .any(|method| method == request.method().as_str())
-                        {
-                            use axum::response::IntoResponse;
-                            return Ok(version_response(
-                                (
-                                    http::StatusCode::METHOD_NOT_ALLOWED,
-                                    [(http::header::ALLOW, methods.join(", "))],
-                                )
-                                    .into_response(),
-                                &version,
-                            ));
-                        }
+                request,
+                async |request: http::Request<axum::body::Body>| {
+                    let mut response = reject_api(Error::RouteNotFound);
+                    if request.uri().path().starts_with("/app/") {
+                        response.headers_mut().insert(
+                            http::header::CACHE_CONTROL,
+                            http::HeaderValue::from_static("no-store"),
+                        );
                     }
-                    let handshake = request
-                        .extensions()
-                        .get::<dhttp::HandshakeSummary>()
-                        .ok_or(Error::MissingHandshake)?;
-                    let invocation = Invocation::new(
-                        lib,
-                        endpoint.clone(),
-                        handshake,
-                        tasks,
-                        Outgoing::Granted {
-                            source: None,
-                            endpoint,
-                            access,
-                            api: native_api,
-                        },
-                    )?;
-                    let mut request = request.map(|body| body.map_err(Into::into).boxed_unsync());
-                    let mut parts = request.uri().clone().into_parts();
-                    parts.path_and_query = Some(
-                        match request.uri().query() {
-                            Some(query) => format!("{path}?{query}"),
-                            None => path,
-                        }
-                        .parse()
-                        .map_err(|_| Error::BadRequest("invalid API path".into()))?,
-                    );
-                    *request.uri_mut() = http::Uri::from_parts(parts)
-                        .map_err(|_| Error::BadRequest("invalid request URI".into()))?;
-                    invocation.execute(request).await.map(|response| {
-                        version_response(response.map(axum::body::Body::new), &version)
-                    })
-                }
-                .await;
-                result.unwrap_or_else(reject_api)
-            }
-        });
-        let lib_api = api.clone();
-        let frontend = axum::routing::any(move |request: http::Request<axum::body::Body>| {
-            let sandbox = frontend_sandbox.clone();
-            let api = lib_api.clone();
-            async move {
-                if !request.uri().path().starts_with("/app/") {
-                    return api.oneshot(request).await.expect("route is infallible");
-                }
-                let result =
-                    tokio::task::spawn_blocking(move || -> Result<axum::response::Response> {
-                        let tail = request
-                            .uri()
-                            .path()
-                            .strip_prefix("/app/")
-                            .ok_or(Error::RouteNotFound)?;
-                        // Select the complete registered name at a path-segment boundary.
-                        let sandbox = sandbox.read().unwrap();
-                        let (name, directory) = sandbox
-                            .apps
-                            .iter()
-                            .filter_map(|(id, (_, directory))| {
-                                crate::package::app_mount(id, tail).map(|name| (name, directory))
-                            })
-                            .max_by_key(|(name, _)| name.len())
-                            .ok_or(Error::RouteNotFound)?;
-                        app_response(directory, tail.strip_prefix(name).unwrap(), &request)
-                    })
-                    .await;
-                result
-                    .map_err(Error::from)
-                    .and_then(|response| response)
-                    .unwrap_or_else(|error| {
-                        use axum::response::IntoResponse;
-                        (
-                            [(http::header::CACHE_CONTROL, "no-store")],
-                            reject_api(error),
-                        )
-                            .into_response()
-                    })
-            }
-        });
-        axum::Router::new()
-            .route(
-                "/std",
-                axum::routing::any(|| async { reject_api(Error::RouteNotFound) }),
+                    response
+                },
             )
-            .route("/std/{*path}", api)
-            .fallback(frontend)
+        })
+    }
+}
+
+fn available<T>(refresh: bool, result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(resource) => Ok(Some(resource)),
+        Err(Error::Io(error)) if refresh && error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -361,36 +538,33 @@ pub(crate) fn requested_version(request: &http::Request<axum::body::Body>) -> Re
 
 pub(crate) fn select_library(
     sandbox: &Sandbox,
-    endpoint: &dhttp::Endpoint,
+    _endpoint: &dhttp::Endpoint,
     request: &http::Request<axum::body::Body>,
 ) -> Result<(Arc<Lib>, String)> {
     let path = request.uri().path();
     let standard = path.starts_with("/std/");
     let standard_path = path.strip_prefix("/std").unwrap_or(path);
+    let legacy_provider: Option<&str> = None;
+    #[cfg(feature = "compat-wire")]
+    let legacy_provider =
+        crate::compat::provider(request.method(), standard_path).or(legacy_provider);
     let tail = path.trim_start_matches('/');
     let source = request.extensions().get::<Arc<Lib>>();
-    let requested = requested_version(request)?;
     let candidates = sandbox
-        .versions
+        .libs
         .iter()
-        .map(|((id, _), lib)| (id.as_str(), lib))
-        .chain(sandbox.libs.iter().map(|(id, lib)| (id.as_str(), lib)))
-        .chain(
-            sandbox
-                .dev_libs
-                .iter()
-                .map(|(id, (_, lib))| (id.as_str(), lib)),
-        )
+        .map(|(id, lib)| (id.as_str(), lib))
         .chain(source.into_iter().map(|lib| (lib.id.as_str(), lib)));
     let mut providers = std::collections::BTreeSet::new();
     for (id, lib) in candidates {
         let matches = if standard {
             crate::package::is_standard_author(id.split('/').next().unwrap_or(""))
-                && lib.openapi.paths.as_ref().is_some_and(|paths| {
-                    paths
-                        .keys()
-                        .any(|pattern| crate::package::api_path_matches(pattern, standard_path))
-                })
+                && (legacy_provider == Some(package_name(id))
+                    || lib.openapi.paths.as_ref().is_some_and(|paths| {
+                        paths
+                            .keys()
+                            .any(|pattern| crate::package::api_path_matches(pattern, standard_path))
+                    }))
         } else {
             !crate::package::is_standard_author(id.split('/').next().unwrap_or(""))
                 && tail
@@ -401,6 +575,11 @@ pub(crate) fn select_library(
             providers.insert(id.to_owned());
         }
     }
+    let requested = if standard || !providers.is_empty() {
+        requested_version(request)?
+    } else {
+        None
+    };
     let id = if standard {
         if providers.len() > 1 {
             return Err(Error::PackagePolicy {
@@ -415,7 +594,6 @@ pub(crate) fn select_library(
             .max_by_key(|id| package_name(id).len())
     }
     .ok_or(Error::RouteNotFound)?;
-    let preview = sandbox.dev_libs.get(&id).map(|(_, lib)| lib);
     let dependency = source.and_then(|lib| lib.dependencies.get(package_name(&id)));
     let self_call = source.filter(|lib| lib.id == id);
     let bound_version = self_call
@@ -439,20 +617,11 @@ pub(crate) fn select_library(
     let version = bound_version.or(requested);
     let lib = if let Some(lib) = self_call {
         lib
-    } else if let Some(lib) =
-        preview.filter(|lib| version.is_none_or(|v| lib.openapi.info.version == v))
-    {
-        lib
     } else if let Some(version) = version {
         sandbox
-            .versions
-            .get(&(id.clone(), version.to_owned()))
-            .or_else(|| {
-                sandbox
-                    .libs
-                    .get(&id)
-                    .filter(|lib| lib.openapi.info.version == version)
-            })
+            .libs
+            .get(&id)
+            .filter(|lib| lib.openapi.info.version == version)
             .ok_or(Error::PackagePolicy {
                 code: "package_version_unavailable",
                 status: http::StatusCode::NOT_ACCEPTABLE,
@@ -463,16 +632,25 @@ pub(crate) fn select_library(
             status: http::StatusCode::SERVICE_UNAVAILABLE,
         })?
     };
-    if preview.is_some_and(|preview| Arc::ptr_eq(preview, lib)) {
-        crate::package::require_owner(endpoint, request)?;
+    if request
+        .extensions()
+        .get::<AuthorizedProvider>()
+        .is_some_and(|checked| !Arc::ptr_eq(&checked.0, lib))
+    {
+        return Err(Error::PackagePolicy {
+            code: "package_changed_during_authorization",
+            status: http::StatusCode::CONFLICT,
+        });
     }
     let lib = Arc::clone(lib);
     let path = if standard {
-        if !lib.openapi.paths.as_ref().is_some_and(|paths| {
-            paths
-                .keys()
-                .any(|pattern| crate::package::api_path_matches(pattern, standard_path))
-        }) {
+        if legacy_provider.is_none()
+            && !lib.openapi.paths.as_ref().is_some_and(|paths| {
+                paths
+                    .keys()
+                    .any(|pattern| crate::package::api_path_matches(pattern, standard_path))
+            })
+        {
             return Err(Error::RouteNotFound);
         }
         standard_path.to_owned()
@@ -522,16 +700,17 @@ pub(crate) fn app_response(
     request: &http::Request<axum::body::Body>,
 ) -> Result<axum::response::Response> {
     use axum::response::IntoResponse;
-    use http::{Method, StatusCode, header};
+    use http::{Method, header};
     if !matches!(request.method(), &Method::GET | &Method::HEAD) {
-        return Ok((
-            StatusCode::METHOD_NOT_ALLOWED,
-            [
-                (header::ALLOW, "GET, HEAD"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-        )
-            .into_response());
+        let mut response = crate::error::respond(Error::MethodNotAllowed);
+        response
+            .headers_mut()
+            .insert(header::ALLOW, http::HeaderValue::from_static("GET, HEAD"));
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+        return Ok(response);
     }
     if suffix.is_empty() {
         let location = match request.uri().query() {
@@ -582,7 +761,36 @@ pub(crate) fn app_response(
             app_file(directory, &file)?
         }
     };
-    let mut response = crate::static_files::response(opened, &file, request)?;
+    let companion = file
+        .rsplit_once('.')
+        .filter(|(_, extension)| matches!(*extension, "js" | "mjs" | "css"))
+        .and_then(|_| app_file(directory, &format!("{file}.gz")).ok());
+    let varies = companion.is_some();
+    let headers = request.headers();
+    let gzip = companion.filter(|_| {
+        (request.method() == Method::HEAD
+            || (!headers.contains_key(header::RANGE) && !headers.contains_key(header::IF_RANGE)))
+            && accepts_gzip(headers)
+    });
+    let compressed = gzip.is_some();
+    let mut response = crate::static_files::response(gzip.unwrap_or(opened), &file, request)?;
+    if varies {
+        response.headers_mut().append(
+            header::VARY,
+            http::HeaderValue::from_static("Accept-Encoding"),
+        );
+    }
+    if compressed
+        && matches!(
+            response.status(),
+            http::StatusCode::OK | http::StatusCode::NOT_MODIFIED
+        )
+    {
+        response.headers_mut().insert(
+            header::CONTENT_ENCODING,
+            http::HeaderValue::from_static("gzip"),
+        );
+    }
     for (name, value) in [
         ("referrer-policy", "no-referrer"),
         ("cross-origin-resource-policy", "same-origin"),
@@ -595,23 +803,49 @@ pub(crate) fn app_response(
     Ok(response)
 }
 
+fn accepts_gzip(headers: &http::HeaderMap) -> bool {
+    let mut gzip = None;
+    let mut wildcard = None;
+    for entry in headers
+        .get_all(http::header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+    {
+        let (coding, weight) = entry.split_once(';').unwrap_or((entry, "q=1"));
+        let preference = match coding.trim() {
+            "*" => &mut wildcard,
+            coding if coding.eq_ignore_ascii_case("gzip") => &mut gzip,
+            _ => continue,
+        };
+        let accepted = weight.trim().split_once('=').is_some_and(|(key, value)| {
+            key.eq_ignore_ascii_case("q")
+                && match value.as_bytes() {
+                    [b'1'] => true,
+                    [b'1', b'.', fraction @ ..] => {
+                        fraction.len() <= 3 && fraction.iter().all(|digit| *digit == b'0')
+                    }
+                    [b'0', b'.', fraction @ ..] => {
+                        fraction.len() <= 3
+                            && fraction.iter().all(u8::is_ascii_digit)
+                            && fraction.iter().any(|digit| *digit != b'0')
+                    }
+                    _ => false,
+                }
+        });
+        *preference = Some(preference.unwrap_or(true) && accepted);
+    }
+    gzip.or(wildcard).unwrap_or(false)
+}
+
 fn reject_api(error: Error) -> axum::response::Response {
-    if let Error::PackagePolicy { code, status } = &error {
-        return axum::response::IntoResponse::into_response((
-            *status,
-            axum::Json(serde_json::json!({"error":{"code":code}})),
-        ));
-    }
-    let status = error.status();
-    if status.is_server_error() {
-        tracing::error!(%error, "request failed");
-    }
-    axum::response::IntoResponse::into_response((
-        status,
-        status.canonical_reason().unwrap_or("request failed"),
-    ))
+    crate::error::respond(error)
 }
 
 #[cfg(test)]
 #[path = "../tests/unit/sandbox/tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/development.rs"]
+mod development_tests;

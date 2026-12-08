@@ -1,16 +1,16 @@
 use std::path::Path;
 
 use access_control::{SubjectId, Visitor};
-use dhttp_home::identity::IdentityProfile;
 use rusqlite::Connection;
 
 use super::*;
+use crate::identity::IdentityProfile;
 
 fn profile(root: &Path) -> IdentityProfile {
     let profile = IdentityProfile::try_from(root.join("alice")).unwrap();
-    std::fs::create_dir_all(profile.join(".volume/sys/setting")).unwrap();
+    std::fs::create_dir_all(profile.join(".volume/sys")).unwrap();
     load_server_config(&profile).unwrap();
-    let db = Connection::open(profile.join(".volume/sys/setting/database")).unwrap();
+    let db = Connection::open(profile.join(IDENTITY_DATABASE)).unwrap();
     db.execute("INSERT INTO setting VALUES('listen','internal')", [])
         .unwrap();
     profile
@@ -20,7 +20,7 @@ fn profile(root: &Path) -> IdentityProfile {
 fn config_api_reads_do_not_initialize_deleted_or_empty_databases() {
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
-    std::fs::remove_file(profile.join(".volume/sys/setting/database")).unwrap();
+    std::fs::remove_file(profile.join(IDENTITY_DATABASE)).unwrap();
     assert!(
         config_database(
             &profile,
@@ -30,8 +30,8 @@ fn config_api_reads_do_not_initialize_deleted_or_empty_databases() {
         )
         .is_err()
     );
-    assert!(!profile.join(".volume/sys/setting/database").exists());
-    std::fs::write(profile.join(".volume/sys/setting/database"), []).unwrap();
+    assert!(!profile.join(IDENTITY_DATABASE).exists());
+    std::fs::write(profile.join(IDENTITY_DATABASE), []).unwrap();
     assert!(
         config_database(
             &profile,
@@ -41,21 +41,14 @@ fn config_api_reads_do_not_initialize_deleted_or_empty_databases() {
         )
         .is_err()
     );
-    assert_eq!(
-        profile
-            .join(".volume/sys/setting/database")
-            .metadata()
-            .unwrap()
-            .len(),
-        0
-    );
+    assert_eq!(profile.join(IDENTITY_DATABASE).metadata().unwrap().len(), 0);
 }
 #[test]
 fn persistent_config_connection_reads_external_commits_and_ends_each_transaction() {
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
     let mut reader = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let writer = Connection::open(profile.join(".volume/sys/setting/database")).unwrap();
+    let writer = Connection::open(profile.join(IDENTITY_DATABASE)).unwrap();
     assert_eq!(read_server_config(&mut reader).unwrap().listen, "internal");
     assert!(reader.is_autocommit());
     writer
@@ -78,7 +71,7 @@ fn persistent_config_connection_reads_external_commits_and_ends_each_transaction
         writer
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        1
     );
 }
 
@@ -87,7 +80,7 @@ fn config_requires_one_row_and_local_http_upstreams() {
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
     assert_eq!(load_server_config(&profile).unwrap().listen, "internal");
-    let db = Connection::open(profile.join(".volume/sys/setting/database")).unwrap();
+    let db = Connection::open(profile.join(IDENTITY_DATABASE)).unwrap();
     db.execute(
         "INSERT INTO proxy_location VALUES('/plain/','http://127.0.0.1:8080')",
         [],
@@ -188,7 +181,7 @@ fn config_requires_one_row_and_local_http_upstreams() {
 fn only_std_namespace_is_reserved_for_proxy_locations() {
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
-    let db = Connection::open(profile.join(".volume/sys/setting/database")).unwrap();
+    let db = Connection::open(profile.join(IDENTITY_DATABASE)).unwrap();
     for location in [
         "/file",
         "/file/",
@@ -254,7 +247,7 @@ fn only_std_namespace_is_reserved_for_proxy_locations() {
 fn ordinary_api_proxy_locations_are_independent_of_loaded_libs() {
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
-    let db = Connection::open(profile.join(".volume/sys/setting/database")).unwrap();
+    let db = Connection::open(profile.join(IDENTITY_DATABASE)).unwrap();
     for location in [
         "/api",
         "/api/",
@@ -279,12 +272,12 @@ fn mount_resource_preserves_listening_and_requires_exact_deletion() {
     let uri = http::Uri::from_static("/std/sys/mount");
     let listen = http::Uri::from_static("/std/sys/listen");
     for location in ["/plain", "/replace"] {
-        config_database(&profile, &Method::PATCH, &uri,
+        config_database(&profile, &Method::PUT, &uri,
             Some(json!({"location":location,"proxy_pass":if location == "/plain" {"127.0.0.1:8080"} else {"http://127.0.0.1:8080/"}}))).unwrap();
     }
     let saved = config_database(&profile, &Method::GET, &uri, None).unwrap();
-    assert_eq!(saved[0]["proxy_pass"], "http://127.0.0.1:8080");
-    assert_eq!(saved[1]["proxy_pass"], "http://127.0.0.1:8080/");
+    assert_eq!(saved["items"][0]["proxy_pass"], "http://127.0.0.1:8080");
+    assert_eq!(saved["items"][1]["proxy_pass"], "http://127.0.0.1:8080/");
     assert_eq!(
         config_database(
             &profile,
@@ -329,8 +322,7 @@ fn mount_resource_preserves_listening_and_requires_exact_deletion() {
         json!({"listen":"off"})
     );
     assert_eq!(
-        config_database(&profile, &Method::GET, &uri, None)
-            .unwrap()
+        config_database(&profile, &Method::GET, &uri, None).unwrap()["items"]
             .as_array()
             .unwrap()
             .len(),
@@ -338,7 +330,7 @@ fn mount_resource_preserves_listening_and_requires_exact_deletion() {
     );
     config_database(
         &profile,
-        &Method::PATCH,
+        &Method::PUT,
         &uri,
         Some(json!({"location":"/new","proxy_pass":"127.0.0.1:8082"})),
     )
@@ -354,7 +346,7 @@ fn listen_and_mount_reject_each_others_fields_without_mutation() {
     let mount = http::Uri::from_static("/std/sys/mount");
     let before = config_database(
         &profile,
-        &Method::PATCH,
+        &Method::PUT,
         &mount,
         Some(json!({"location":"/old","proxy_pass":"127.0.0.1:8080"})),
     )
@@ -387,7 +379,7 @@ fn listen_and_mount_reject_each_others_fields_without_mutation() {
         json!({"location":"/a","proxy_pass":"https://127.0.0.1:8080"}),
     ] {
         assert!(matches!(
-            config_database(&profile, &Method::PATCH, &mount, Some(payload)),
+            config_database(&profile, &Method::PUT, &mount, Some(payload)),
             Err(Error::BadRequest(_))
         ));
     }
@@ -421,17 +413,17 @@ fn failed_proxy_update_rolls_back_the_previous_rule() {
     let uri = http::Uri::from_static("/std/sys/mount");
     let before = config_database(
         &profile,
-        &Method::PATCH,
+        &Method::PUT,
         &uri,
         Some(json!({"location":"/old","proxy_pass":"127.0.0.1:8080"})),
     )
     .unwrap();
-    let conn = Connection::open(profile.join(".volume/sys/setting/database")).unwrap();
+    let conn = Connection::open(profile.join(IDENTITY_DATABASE)).unwrap();
     conn.execute_batch("CREATE TRIGGER reject_proxy BEFORE INSERT ON proxy_location WHEN NEW.location='/old' BEGIN SELECT RAISE(ABORT,'test failure'); END;").unwrap();
     assert!(matches!(
         config_database(
             &profile,
-            &Method::PATCH,
+            &Method::PUT,
             &uri,
             Some(json!({"location":"/old","proxy_pass":"127.0.0.1:8081"}))
         ),
@@ -453,7 +445,7 @@ fn concurrent_proxy_updates_preserve_both_rules() {
             scope.spawn(move || {
                 config_database(
                     profile,
-                    &Method::PATCH,
+                    &Method::PUT,
                     &http::Uri::from_static("/std/sys/mount"),
                     Some(json!({"location":location,"proxy_pass":"127.0.0.1:8080"})),
                 )
@@ -465,13 +457,13 @@ fn concurrent_proxy_updates_preserve_both_rules() {
         config_database(
             &profile,
             &Method::GET,
-            &http::Uri::from_static("/std/sys/mount"),
+            &http::Uri::from_static("/std/sys/mount/list"),
             None
         )
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .len(),
+        .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
         2
     );
 }
@@ -489,7 +481,7 @@ fn api_endpoint(name: &str) -> dhttp::Endpoint {
         ));
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = params.self_signed(&key).unwrap();
-    dhttp::Endpoint::new(
+    dhttp::Endpoint::from(
         qbase::endpoint::Endpoint::new(
             name,
             vec![cert.der().clone()],
@@ -509,7 +501,7 @@ fn api_request(method: Method, path: &str, body: Body) -> Request<Body> {
         .unwrap();
     request.extensions_mut().insert(Visitor::new(
         "alice.dhttp.net",
-        SubjectId::new("a".repeat(64).as_bytes()).unwrap(),
+        SubjectId::parse(&"a".repeat(64)).unwrap(),
     ));
     request
 }
@@ -519,17 +511,23 @@ async fn mount_http_updates_and_deletes_without_changing_listening() {
     use tower::ServiceExt;
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
-    let app = config_router(profile.clone(), api_endpoint("alice.dhttp.net"));
+    let reconcile = Arc::new(Notify::new());
+    let app = config_router(
+        profile.clone(),
+        api_endpoint("alice.dhttp.net"),
+        reconcile.clone(),
+    );
     let response = app
         .clone()
         .oneshot(api_request(
-            Method::PATCH,
+            Method::PUT,
             "/std/sys/mount",
             Body::from(json!({"location":"/service","proxy_pass":"127.0.0.1:8080"}).to_string()),
         ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert!(futures::poll!(std::pin::pin!(reconcile.notified())).is_ready());
     let saved: Value = serde_json::from_slice(
         &axum::body::to_bytes(response.into_body(), 1024)
             .await
@@ -538,7 +536,7 @@ async fn mount_http_updates_and_deletes_without_changing_listening() {
     .unwrap();
     assert_eq!(
         saved,
-        json!([{"location":"/service","proxy_pass":"http://127.0.0.1:8080"}])
+        json!({"items":[{"location":"/service","proxy_pass":"http://127.0.0.1:8080"}]})
     );
     for (uri, status) in [
         (
@@ -558,6 +556,10 @@ async fn mount_http_updates_and_deletes_without_changing_listening() {
                 .status(),
             status
         );
+        assert_eq!(
+            futures::poll!(std::pin::pin!(reconcile.notified())).is_ready(),
+            status.is_success(),
+        );
     }
     assert_eq!(load_server_config(&profile).unwrap().listen, "internal");
     assert!(
@@ -573,7 +575,11 @@ async fn config_routes_enforce_protocol_requirements() {
     use tower::ServiceExt;
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
-    let app = config_router(profile.clone(), api_endpoint("alice.dhttp.net"));
+    let app = config_router(
+        profile.clone(),
+        api_endpoint("alice.dhttp.net"),
+        Arc::new(Notify::new()),
+    );
     let response = app
         .clone()
         .oneshot(api_request(Method::GET, "/std/sys/listen", Body::empty()))
@@ -615,8 +621,8 @@ async fn config_routes_enforce_protocol_requirements() {
         );
     }
     for (method, path, allow) in [
-        (Method::PUT, "/std/sys/listen", "GET, PATCH, DELETE"),
-        (Method::POST, "/std/sys/listen", "GET, PATCH, DELETE"),
+        (Method::PUT, "/std/sys/listen", "GET,HEAD,PATCH"),
+        (Method::POST, "/std/sys/listen", "GET,HEAD,PATCH"),
     ] {
         let response = app
             .clone()
@@ -624,7 +630,13 @@ async fn config_routes_enforce_protocol_requirements() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(response.headers()[header::ALLOW], allow);
+        assert_eq!(
+            response.headers()[header::ALLOW]
+                .to_str()
+                .unwrap()
+                .replace(' ', ""),
+            allow
+        );
     }
     for (body, expected) in [
         (Body::from("{"), StatusCode::BAD_REQUEST),
@@ -675,16 +687,16 @@ async fn config_routes_do_not_trust_forged_visitors_after_daccess_authorization(
     let profile = profile(root.path());
     let endpoint = api_endpoint("alice.dhttp.net");
     let access = Arc::new(
-        access_control::AccessService::load_from_db(
+        crate::test_support::access(
             "sqlite::memory:",
-            endpoint.name(),
-            &SubjectId::new("a".repeat(64).as_bytes()).unwrap(),
+            endpoint.name().unwrap(),
+            &SubjectId::parse(&"a".repeat(64)).unwrap(),
         )
         .await
         .unwrap(),
     );
     access
-        .set_policy(
+        .set_rule(
             access_control::Method::Unspecified,
             "/std/pishoo",
             access_control::Effect::Allow,
@@ -692,14 +704,13 @@ async fn config_routes_do_not_trust_forged_visitors_after_daccess_authorization(
         )
         .await
         .unwrap();
-    let app = config_router(profile, endpoint.clone()).layer(axum::middleware::from_fn_with_state(
-        access,
-        crate::routes::authorize,
-    ));
+    let app = config_router(profile, endpoint.clone(), Arc::new(Notify::new())).layer(
+        axum::middleware::from_fn_with_state(access, crate::routes::authorize),
+    );
     let mut request = api_request(Method::GET, "/std/sys/listen", Body::empty());
     request.extensions_mut().insert(dhttp::HandshakeSummary {
         alpn: None,
-        local: Some(endpoint.local_authority().unwrap().clone()),
+        local: Some(endpoint.local_authority().unwrap().unwrap().clone()),
         remote: None,
     });
     assert_eq!(
@@ -712,7 +723,11 @@ async fn config_routes_do_not_trust_forged_visitors_after_daccess_authorization(
 async fn listen_routes_reject_invalid_queries_bodies_and_removed_forward_route() {
     use tower::ServiceExt;
     let root = tempfile::tempdir().unwrap();
-    let app = config_router(profile(root.path()), api_endpoint("alice.dhttp.net"));
+    let app = config_router(
+        profile(root.path()),
+        api_endpoint("alice.dhttp.net"),
+        Arc::new(Notify::new()),
+    );
     for (method, uri, body, status) in [
         (Method::GET, "/std/sys/listen", "x", StatusCode::BAD_REQUEST),
         (
@@ -723,21 +738,9 @@ async fn listen_routes_reject_invalid_queries_bodies_and_removed_forward_route()
         ),
         (
             Method::DELETE,
-            "/std/sys/listen?location=%2Fgone",
-            "",
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            Method::DELETE,
             "/std/sys/mount?location=%2Fgone&proxy_pass=127.0.0.1%3A8080",
             "",
             StatusCode::NO_CONTENT,
-        ),
-        (
-            Method::DELETE,
-            "/std/sys/listen",
-            "x",
-            StatusCode::BAD_REQUEST,
         ),
         (
             Method::PATCH,
@@ -774,7 +777,7 @@ fn listen_accepts_named_modes_and_preserves_mount_rules() {
     let mount = http::Uri::from_static("/std/sys/mount");
     let before = config_database(
         &profile,
-        &Method::PATCH,
+        &Method::PUT,
         &mount,
         Some(json!({"location":"/keep","proxy_pass":"127.0.0.1:8080"})),
     )
@@ -797,14 +800,14 @@ fn unknown_versions_are_rejected_without_mutation_or_split_registries() {
     for version in [99] {
         let root = tempfile::tempdir().unwrap();
         let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-        std::fs::create_dir_all(profile.join(".volume/sys/setting")).unwrap();
-        let path = profile.join(".volume/sys/setting/database");
+        std::fs::create_dir_all(profile.join(".volume/sys")).unwrap();
+        let path = profile.join(IDENTITY_DATABASE);
         let db = Connection::open(&path).unwrap();
         db.execute_batch(&format!("CREATE TABLE setting(key TEXT PRIMARY KEY,value TEXT); INSERT INTO setting VALUES('listen','all'); PRAGMA user_version={version};")).unwrap();
         drop(db);
         let before = std::fs::read(&path).unwrap();
         let error = load_server_config(&profile).unwrap_err().to_string();
-        assert!(error.contains("unsupported configuration"), "{error}");
+        assert!(error.contains("unsupported identity database"), "{error}");
         assert!(
             config_database(
                 &profile,
@@ -822,7 +825,7 @@ fn unknown_versions_are_rejected_without_mutation_or_split_registries() {
 }
 
 #[test]
-fn local_configuration_initializes_v3_and_preserves_data_on_repeat() {
+fn local_configuration_initializes_v1_and_preserves_data_on_repeat() {
     let root = tempfile::tempdir().unwrap();
     let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
     assert!(crate::configure(&profile, None, false).is_err());
@@ -831,7 +834,7 @@ fn local_configuration_initializes_v3_and_preserves_data_on_repeat() {
         crate::configure(&profile, Some("all"), false).unwrap(),
         json!({"listen":"all"})
     );
-    let db = Connection::open(profile.join(".volume/sys/setting/database")).unwrap();
+    let db = Connection::open(profile.join(IDENTITY_DATABASE)).unwrap();
     db.execute_batch("INSERT INTO setting VALUES('theme','dark'); INSERT INTO proxy_location VALUES('/api','http://127.0.0.1:8080');").unwrap();
     assert_eq!(
         crate::configure(&profile, None, true).unwrap(),
@@ -857,15 +860,16 @@ fn local_configuration_initializes_v3_and_preserves_data_on_repeat() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        1
     );
+    drop(db);
     let mut names = std::fs::read_dir(profile.join(".volume/sys"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names, ["access", "contact", "pkg", "setting"]);
-    let pkg = Connection::open(profile.join(".volume/sys/pkg/database")).unwrap();
+    assert_eq!(names, ["database"]);
+    let pkg = Connection::open(profile.join(IDENTITY_DATABASE)).unwrap();
     assert_eq!(
         pkg.query_row("SELECT count(*) FROM package", [], |r| r.get::<_, i64>(0))
             .unwrap(),
@@ -879,7 +883,7 @@ fn current_configuration_ignores_legacy_residue_without_mutating_it() {
     let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
     crate::configure(&profile, Some("internal"), false).unwrap();
     std::fs::create_dir_all(profile.join("db")).unwrap();
-    let legacy = profile.config_db_path();
+    let legacy = profile.join("db/config.db");
     std::fs::write(&legacy, b"untouched legacy configuration").unwrap();
     assert_eq!(load_server_config(&profile).unwrap().listen, "internal");
     assert_eq!(
@@ -896,86 +900,4 @@ fn current_configuration_ignores_legacy_residue_without_mutating_it() {
     );
     assert!(!profile.join(".volume/sys/app").exists());
     assert!(!profile.join(".volume/sys/lib").exists());
-}
-
-#[test]
-fn legacy_path_and_empty_current_initialize_without_importing_old_data() {
-    for empty_new in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-        std::fs::create_dir_all(profile.join("db")).unwrap();
-        let legacy = profile.config_db_path();
-        std::fs::write(&legacy, b"legacy data").unwrap();
-        let current = profile.join(".volume/sys/setting/database");
-        if empty_new {
-            std::fs::create_dir_all(current.parent().unwrap()).unwrap();
-            std::fs::write(&current, b"").unwrap();
-        }
-        for mode in [None, Some("all")] {
-            assert!(crate::configure(&profile, mode, true).is_ok());
-        }
-        assert_eq!(std::fs::read(&legacy).unwrap(), b"legacy data");
-        assert!(current.is_file());
-        assert_eq!(
-            crate::configure(&profile, None, false).unwrap(),
-            json!({"listen":"all"})
-        );
-        assert!(profile.join(".volume/sys/pkg/database").exists());
-    }
-}
-
-#[test]
-fn old_setting_versions_are_archived_and_replaced_by_fresh_defaults() {
-    for version in [1, 2] {
-        let root = tempfile::tempdir().unwrap();
-        let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-        crate::configure(&profile, Some("all"), false).unwrap();
-        let path = profile.join(".volume/sys/setting/database");
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(&format!("INSERT INTO proxy_location VALUES('/old','http://127.0.0.1:8080'); PRAGMA user_version={version};")).unwrap();
-        drop(db);
-        let before = std::fs::read(&path).unwrap();
-        let registry = std::fs::read(profile.join(".volume/sys/pkg/database")).unwrap();
-        assert_eq!(
-            crate::configure(&profile, None, true).unwrap(),
-            json!({"listen":"off"})
-        );
-        let archives = std::fs::read_dir(profile.join(".volume/sys"))
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".setting-v")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(archives.len(), 1);
-        assert_eq!(
-            std::fs::read(archives[0].path().join("setting/database")).unwrap(),
-            before
-        );
-        assert_eq!(
-            std::fs::read(profile.join(".volume/sys/pkg/database")).unwrap(),
-            registry
-        );
-        let db = Connection::open(&path).unwrap();
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                .unwrap(),
-            3
-        );
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM proxy_location", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            crate::configure(&profile, Some("internal"), false).unwrap(),
-            json!({"listen":"internal"})
-        );
-        assert!(!profile.join(".volume/sys/app").exists());
-        assert!(!profile.join(".volume/sys/lib").exists());
-    }
 }

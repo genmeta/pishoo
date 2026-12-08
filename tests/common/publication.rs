@@ -76,24 +76,9 @@ pub(crate) fn release_proof_at(bytes: &[u8], now: i64) -> Value {
     let package = crate::package::format::read_package_at(bytes, now).unwrap();
     let doc = crate::package::package_metadata(&package).unwrap();
     let facts =
-        crate::package::signing::facts(&package, doc["publisher"].as_str().unwrap(), now).unwrap();
-    let envelope: Value = serde_json::from_slice(&package["signature.json"]).unwrap();
-    let mut proof = doc.clone();
-    proof["author"] = doc["publisher"].clone();
-    proof.as_object_mut().unwrap().remove("publisher");
-    proof["dependencies"] = doc["dependencies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|dep| {
-            let mut item = json!({"name":dep["name"],"version":dep["version"]});
-            if let Some(author) = dep.get("publisher") {
-                item["author"] = author.clone();
-            }
-            item
-        })
-        .collect::<Vec<_>>()
-        .into();
+        crate::package::signing::facts(&package, doc["author"].as_str().unwrap(), now).unwrap();
+    let envelope = crate::package::format::waz_signature(&package).unwrap();
+    let mut proof = doc;
     proof["package_sha256"] = format!("{:x}", Sha256::digest(bytes)).into();
     proof["size"] = bytes.len().into();
     proof["author_owner_hash"] = facts["author_owner_hash"].clone();

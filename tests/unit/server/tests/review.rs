@@ -14,7 +14,7 @@ async fn identity(root: &std::path::Path) -> IdentityProfile {
     let profile = IdentityProfile::try_from(root.join("alice")).unwrap();
     std::fs::create_dir_all(profile.path()).unwrap();
     initialize_directories(&profile).unwrap();
-    load_access(&profile, &access_control::SubjectId::new(b"owner").unwrap())
+    load_access(&profile, &access_control::SubjectId::parse(&"a".repeat(64)).unwrap())
         .await
         .unwrap();
     load_server_config(&profile).unwrap();

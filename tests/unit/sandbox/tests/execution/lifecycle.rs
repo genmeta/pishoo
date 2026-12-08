@@ -145,6 +145,55 @@ async fn retiring_version_cancels_all_its_http_calls_and_preserves_other_version
 }
 
 #[tokio::test]
+async fn registered_wasm_replacement_cancels_a_running_stream_at_refresh() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = crate::identity::IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let db =
+        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    db.execute(
+        "INSERT INTO package(name,author,version,has_lib,has_app,installed_at,updated_at)
+         VALUES ('stream','alice.dhttp.net','1.0.0',1,0,1,1)",
+        [],
+    )
+    .unwrap();
+    std::fs::create_dir(profile.join("lib")).unwrap();
+    let wasm = profile.join("lib/stream.wasm.1.0.0");
+    let mut bytes = component(PROBE);
+    std::fs::write(&wasm, &bytes).unwrap();
+    std::fs::write(profile.join("lib/unregistered.wasm.1.0.0"), &bytes).unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    sandbox.refresh_packages(&profile).unwrap();
+    assert_eq!(sandbox.libs.len(), 1);
+    let original = sandbox.libs["alice.dhttp.net/stream"].clone();
+    let tasks = sandbox.tasks.clone();
+    let response = invoke(original.clone(), &tasks)
+        .await
+        .execute(request("/sse?count=1000", empty()))
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    sandbox.refresh_packages(&profile).unwrap();
+    assert!(Arc::ptr_eq(
+        &original,
+        &sandbox.libs["alice.dhttp.net/stream"]
+    ));
+    assert_eq!(tasks.len(), 1);
+
+    // A valid custom section changes the artifact while retaining its version.
+    bytes.extend_from_slice(b"\0\x02\x01x");
+    std::fs::write(&wasm, &bytes).unwrap();
+    sandbox.refresh_packages(&profile).unwrap();
+    assert!(original.stream_retired.is_cancelled());
+    assert!(!Arc::ptr_eq(
+        &original,
+        &sandbox.libs["alice.dhttp.net/stream"]
+    ));
+    reaped(&tasks).await;
+    drop(response);
+}
+
+#[tokio::test]
 async fn response_eof_reaps_guest_even_when_body_is_retained() {
     let directory = tempfile::tempdir().unwrap();
     let tasks = TaskTracker::new();

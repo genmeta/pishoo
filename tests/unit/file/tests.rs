@@ -130,6 +130,30 @@ async fn resume_digest_idempotence_and_immutable_completion() {
         put(&api, &id, data.len() as u64, b"more").await.status(),
         409
     );
+    let resource = format!("{FILE}/{id}");
+    let head = call(&api, "HEAD", &resource, &[], Body::empty()).await;
+    assert_eq!(head.status(), 200);
+    let tagged = head.headers()[header::ETAG].clone();
+    assert!(
+        head.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+    let partial = call(
+        &api,
+        "GET",
+        &resource,
+        &[("range", "bytes=1-2".into())],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(partial.status(), 206);
+    assert_eq!(partial.headers()[header::ETAG], tagged);
+    let bytes = partial.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], &data[1..=2]);
     let response = call(&api, "GET", &format!("{FILE}?id={id}"), &[], Body::empty()).await;
     assert_eq!(response.status(), 200);
     assert_eq!(
@@ -600,30 +624,18 @@ async fn delete_wins_against_patch_waiting_for_network() {
     assert_eq!(task.await.unwrap().unwrap().status(), 404);
 }
 #[tokio::test]
-async fn method_override_is_normalized_before_method_routing_and_authorization() {
-    let inner = Router::new()
-        .route("/only-patch", axum::routing::patch(|| async { "ok" }))
-        .layer(axum::middleware::from_fn(
-            |request: Request<Body>, next: axum::middleware::Next| async move {
-                assert_eq!(request.method(), Method::PATCH);
-                assert!(!request.headers().contains_key("x-http-method-override"));
-                next.run(request).await
-            },
-        ));
+async fn method_override_does_not_change_method_routing() {
+    let inner = Router::new().route("/only-patch", axum::routing::patch(|| async { "ok" }));
     let api = Router::new()
         .fallback_service(inner)
-        .layer(axum::middleware::from_fn(crate::routes::normalize_method));
+        .layer(axum::middleware::from_fn(crate::routes::normalize_uri));
     let request = Request::post("/only-patch")
         .header("x-http-method-override", "PATCH")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(api.clone().oneshot(request).await.unwrap().status(), 200);
-    let request = Request::post("/only-patch")
-        .header("x-http-method-override", "PATCH")
-        .header("x-http-method-override", "DELETE")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(api.oneshot(request).await.unwrap().status(), 400);
+    assert_eq!(api.clone().oneshot(request).await.unwrap().status(), 405);
+    let request = Request::patch("/only-patch").body(Body::empty()).unwrap();
+    assert_eq!(api.oneshot(request).await.unwrap().status(), 200);
 }
 
 #[tokio::test]
@@ -887,16 +899,7 @@ async fn filename_cannot_select_a_path_or_follow_existing_symlinks() {
         503
     );
 }
-#[test]
-fn collision_suffixes_keep_unicode_and_extensions_within_filesystem_limits() {
-    let name = format!("{}.txt", "猫".repeat(83));
-    assert!(valid_filename(&name));
-    let next = collision_name(&name, 2);
-    assert!(valid_filename(&next));
-    assert!(next.ends_with(" (2).txt"));
-    assert_eq!(collision_name(".env", 2), ".env (2)");
-    assert_eq!(collision_name("报告.pdf", 3), "报告 (3).pdf");
-}
+
 #[tokio::test]
 async fn previously_installed_id_layout_can_resume_without_moving_bytes() {
     let (dir, api) = setup();

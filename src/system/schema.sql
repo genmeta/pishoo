@@ -1,6 +1,6 @@
 CREATE TABLE administrator (
-    name TEXT PRIMARY KEY,
-    subject_id BLOB NOT NULL CHECK (length(subject_id) > 0)
+    name TEXT PRIMARY KEY NOT NULL,
+    subject_id TEXT NOT NULL CHECK (length(subject_id) = 64 AND subject_id NOT GLOB '*[^0-9a-f]*')
 );
 
 CREATE TABLE device (
@@ -8,12 +8,12 @@ CREATE TABLE device (
     first_administrator TEXT NOT NULL
 );
 
--- The pending/deleting rows make filesystem publication recoverable after a crash.
+-- Historic phases remain valid for recovery of existing device catalogs.
 CREATE TABLE managed_user (
-    name TEXT PRIMARY KEY,
-    subject_id BLOB NOT NULL,
+    name TEXT PRIMARY KEY NOT NULL,
+    subject_id TEXT NOT NULL CHECK (length(subject_id) = 64 AND subject_id NOT GLOB '*[^0-9a-f]*'),
     profile_path TEXT NOT NULL UNIQUE,
     phase TEXT NOT NULL CHECK (phase IN ('pending', 'active', 'deleting', 'removed'))
 );
 
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;

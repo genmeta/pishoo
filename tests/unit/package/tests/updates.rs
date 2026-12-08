@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use serde_json::{Value, json};
 
 use super::*;
-fn install_packages(
+pub(crate) fn install_packages(
     profile: &IdentityProfile,
     packages: &[(String, Vec<u8>)],
     sandbox: &mut Sandbox,
@@ -13,7 +13,7 @@ fn install_packages(
         .cloned()
         .map(super::packages::with_proof)
         .collect::<Vec<_>>();
-    crate::package::files::install_packages(profile, &verified, sandbox)
+    crate::package::install::install_packages(profile, &verified, sandbox)
 }
 
 fn release(
@@ -89,7 +89,7 @@ fn facts(profile: &IdentityProfile) -> Value {
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     rows.iter()
-        .map(|name| crate::package::registration_snapshot(&db, name, false).unwrap())
+        .map(|name| crate::package::registry::package_document(&db, name).unwrap())
         .collect::<Vec<_>>()
         .into()
 }
@@ -107,26 +107,15 @@ fn dependency_update_switches_direct_and_shared_transitive_dependencies_together
     install_packages(&profile, &next_releases, &mut sandbox).unwrap();
     for name in ["profile", "message"] {
         assert!(profile.join(format!("lib/{name}.wasm.2.0.0")).is_file());
-        assert!(profile.join(format!("lib/{name}.wasm.1.0.0")).is_file());
+        assert!(!profile.join(format!("lib/{name}.wasm.1.0.0")).exists());
         assert!(!profile.join(format!("lib/{name}.wasm")).exists());
     }
     let catalog = installed_packages(&profile, None).unwrap();
     for package in catalog.as_array().unwrap() {
-        let expected = if package["name"] == "workspace" {
-            "2.0.0"
-        } else {
-            "1.0.0"
-        };
-        assert_eq!(package["version"], expected);
+        assert_eq!(package["version"], "2.0.0");
         for dependency in package["dependencies"].as_array().unwrap() {
-            assert_eq!(dependency["version"], expected);
+            assert_eq!(dependency["version"], "2.0.0");
         }
-        let versions = if package["name"] == "workspace" {
-            json!(["2.0.0"])
-        } else {
-            json!(["1.0.0", "2.0.0"])
-        };
-        assert_eq!(package["installed_versions"], versions);
     }
     assert_eq!(sandbox.libs.len(), 2);
     assert_eq!(sandbox.apps.len(), 2);
@@ -141,10 +130,7 @@ fn dependency_update_switches_direct_and_shared_transitive_dependencies_together
         "2.0.0"
     );
     assert_eq!(
-        sandbox.versions[&("alice.dhttp.net/profile".to_owned(), "2.0.0".to_owned())]
-            .openapi
-            .info
-            .version,
+        sandbox.libs["alice.dhttp.net/profile"].openapi.info.version,
         "2.0.0"
     );
     assert_eq!(
@@ -163,66 +149,15 @@ fn dependency_update_switches_direct_and_shared_transitive_dependencies_together
     sandbox.load_libs(&profile).unwrap();
     assert_eq!(facts(&profile), before_restart);
     assert_eq!(
-        sandbox.versions[&("alice.dhttp.net/message".to_owned(), "2.0.0".to_owned())]
-            .openapi
-            .info
-            .version,
+        sandbox.libs["alice.dhttp.net/message"].openapi.info.version,
         "2.0.0"
     );
 
-    let reused = sandbox.libs["alice.dhttp.net/profile"].clone();
-    let metadata = installed_packages(&profile, Some("alice.dhttp.net/profile")).unwrap();
-    let mut next = next_releases.clone();
-    next[3] = release(
-        "workspace",
-        "3.0.0",
-        true,
-        &[
-            ("introduction", "2.0.0"),
-            ("profile", "2.0.0"),
-            ("message", "2.0.0"),
-        ],
-    );
-    install_packages(&profile, &next, &mut sandbox).unwrap();
-    assert!(Arc::ptr_eq(
-        &reused,
-        &sandbox.libs["alice.dhttp.net/profile"]
+    assert!(previous.stream_retired.is_cancelled());
+    assert!(matches!(
+        remove_package(&profile, "alice.dhttp.net/profile"),
+        Err(Error::PackageInUse(dependents)) if dependents.iter().any(|(name, _)| name == "alice.dhttp.net/workspace")
     ));
-    assert_eq!(
-        installed_packages(&profile, Some("alice.dhttp.net/profile")).unwrap(),
-        metadata
-    );
-    assert_eq!(
-        std::fs::read(profile.join("app/workspace.3.0.0/index.html")).unwrap(),
-        b"3.0.0"
-    );
-}
-
-#[test]
-fn dependency_update_preserves_external_pins_with_parallel_versions() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
-    let mut sandbox = installed(&profile);
-    let (id, bytes) = release("other", "1.0.0", true, &[("profile", "1.0.0")]);
-    install_package(&profile, &id, &bytes, &sandbox.runtime).unwrap();
-    sandbox.load_libs(&profile).unwrap();
-    let previous = sandbox.libs["alice.dhttp.net/profile"].clone();
-    install_packages(&profile, &releases("2.0.0"), &mut sandbox).unwrap();
-    let other = crate::package::installed_version(&profile, &id, "1.0.0").unwrap();
-    assert_eq!(other["dependencies"][0]["version"], "1.0.0");
-    assert!(Arc::ptr_eq(
-        &previous,
-        &sandbox.libs["alice.dhttp.net/profile"]
-    ));
-    assert!(
-        sandbox
-            .versions
-            .contains_key(&("alice.dhttp.net/profile".to_owned(), "2.0.0".to_owned()))
-    );
-    assert_eq!(
-        std::fs::read(profile.join("app/workspace.2.0.0/index.html")).unwrap(),
-        b"2.0.0"
-    );
 }
 
 #[test]
@@ -236,7 +171,7 @@ fn dependency_update_rolls_back_all_files_registration_capabilities_and_runtime_
     let wasm = std::fs::read(profile.join("lib/profile.wasm.1.0.0")).unwrap();
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute_batch("CREATE TABLE pkg_registry.fail_commit(name TEXT,version TEXT,FOREIGN KEY(name,version) REFERENCES package(name,version) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER pkg_registry.reject_update AFTER INSERT ON package WHEN NEW.name='workspace' AND NEW.version='2.0.0' BEGIN INSERT INTO fail_commit VALUES('missing','0.0.0'); END;").unwrap();
+    db.execute_batch("CREATE TABLE fail_commit(name TEXT,version TEXT,FOREIGN KEY(name) REFERENCES package(name) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER reject_update AFTER UPDATE ON package WHEN NEW.name='workspace' AND NEW.version='2.0.0' BEGIN INSERT INTO fail_commit VALUES('missing','0.0.0'); END;").unwrap();
     let mut next = releases("2.0.0");
     next.insert(0, release("extra", "2.0.0", true, &[]));
     assert!(install_packages(&profile, &next, &mut sandbox).is_err());
@@ -288,163 +223,6 @@ fn dependency_install_can_fill_missing_packages_and_rejects_inconsistent_graphs(
     assert_eq!(sandbox.apps.len(), 2);
 }
 
-#[test]
-fn legacy_wasm_is_loaded_then_replaced_by_versioned_installation_and_removed() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
-    crate::setup::load_server_config(&profile).unwrap();
-    let runtime = Arc::new(WasmRuntime::new().unwrap());
-    let (id, bytes) = release("message", "1.0.0", false, &[]);
-    install_package(&profile, &id, &bytes, &runtime).unwrap();
-    std::fs::rename(
-        profile.join("lib/message.wasm.1.0.0"),
-        profile.join("lib/message.wasm"),
-    )
-    .unwrap();
-    let mut sandbox = Sandbox::new(runtime);
-    sandbox.load_libs(&profile).unwrap();
-    install_packages(
-        &profile,
-        &[release("message", "2.0.0", false, &[])],
-        &mut sandbox,
-    )
-    .unwrap();
-    assert!(!profile.join("lib/message.wasm").exists());
-    assert!(profile.join("lib/message.wasm.2.0.0").is_file());
-    sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.libs[&id].openapi.info.version, "2.0.0");
-    remove_package(&profile, &id).unwrap();
-    assert!(!profile.join("lib/message.wasm.2.0.0").exists());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn one_installation_pins_two_shared_versions_and_reactivates_cached_releases() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
-    crate::setup::load_server_config(&profile).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    let packages = vec![
-        release("shared", "1.0.0", false, &[]),
-        release("shared", "2.0.0", false, &[]),
-        release("a", "1.0.0", false, &[("shared", "1.0.0")]),
-        release("b", "1.0.0", false, &[("shared", "2.0.0")]),
-        release("root", "1.0.0", false, &[("a", "1.0.0"), ("b", "1.0.0")]),
-    ];
-    install_packages(&profile, &packages, &mut sandbox).unwrap();
-    assert_eq!(sandbox.versions.len(), 5);
-    let a = &sandbox.versions[&("alice.dhttp.net/a".to_owned(), "1.0.0".to_owned())];
-    let b = &sandbox.versions[&("alice.dhttp.net/b".to_owned(), "1.0.0".to_owned())];
-    let old = sandbox.versions[&("alice.dhttp.net/shared".to_owned(), "1.0.0".to_owned())].clone();
-    let new = sandbox.versions[&("alice.dhttp.net/shared".to_owned(), "2.0.0".to_owned())].clone();
-    assert_eq!(
-        a.dependencies["shared"],
-        (old.id.clone(), old.openapi.info.version.clone())
-    );
-    assert_eq!(
-        b.dependencies["shared"],
-        (new.id.clone(), new.openapi.info.version.clone())
-    );
-    assert_eq!(
-        sandbox.libs["alice.dhttp.net/shared"].openapi.info.version,
-        "1.0.0"
-    );
-    std::fs::write(
-        profile.join(".volume/shared/database"),
-        b"shared business data",
-    )
-    .unwrap();
-    sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.versions.len(), 5);
-    assert_eq!(
-        sandbox.libs["alice.dhttp.net/a"].dependencies["shared"].1,
-        "1.0.0"
-    );
-    assert_eq!(
-        sandbox.libs["alice.dhttp.net/b"].dependencies["shared"].1,
-        "2.0.0"
-    );
-    let old = sandbox.versions[&("alice.dhttp.net/shared".to_owned(), "1.0.0".to_owned())].clone();
-    let new = sandbox.versions[&("alice.dhttp.net/shared".to_owned(), "2.0.0".to_owned())].clone();
-    let sandbox = Arc::new(std::sync::RwLock::new(sandbox));
-    let endpoint = crate::test_support::identity::endpoint("alice");
-    let selected =
-        crate::package::install_store_package(&profile, &endpoint, "", "shared", "2.0.0", &sandbox)
-            .await
-            .unwrap();
-    assert_eq!(selected["version"], "2.0.0");
-    assert_eq!(
-        sandbox.read().unwrap().libs["alice.dhttp.net/shared"]
-            .openapi
-            .info
-            .version,
-        "2.0.0"
-    );
-    assert_eq!(
-        sandbox.read().unwrap().libs["alice.dhttp.net/a"].dependencies["shared"].1,
-        "1.0.0"
-    );
-    assert_eq!(
-        std::fs::read(profile.join(".volume/shared/database")).unwrap(),
-        b"shared business data"
-    );
-    assert!(!profile.join(".volume/shared.1.0.0").exists());
-    assert!(!profile.join(".volume/shared.2.0.0").exists());
-    assert!(matches!(
-        crate::package::remove_package_version(&profile, "alice.dhttp.net/shared", Some("1.0.0")),
-        Err(crate::Error::PackageInUse(_))
-    ));
-    assert!(matches!(
-        crate::package::remove_package_version(&profile, "alice.dhttp.net/shared", Some("2.0.0")),
-        Err(crate::Error::PackagePolicy {
-            code: "package_active",
-            ..
-        })
-    ));
-    assert!(!old.stream_retired.is_cancelled());
-    assert!(!new.stream_retired.is_cancelled());
-}
-
-#[test]
-fn a_source_version_keeps_its_dependency_edges_when_another_version_is_added() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
-    crate::setup::load_server_config(&profile).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    install_packages(
-        &profile,
-        &[
-            release("shared", "1.0.0", false, &[]),
-            release("a", "1.0.0", false, &[("shared", "1.0.0")]),
-        ],
-        &mut sandbox,
-    )
-    .unwrap();
-    install_packages(
-        &profile,
-        &[
-            release("shared", "2.0.0", false, &[]),
-            release("a", "2.0.0", false, &[("shared", "2.0.0")]),
-        ],
-        &mut sandbox,
-    )
-    .unwrap();
-    let metadata =
-        crate::package::installed_version(&profile, "alice.dhttp.net/a", "2.0.0").unwrap();
-    assert_eq!(metadata["dependencies"][0]["version"], "2.0.0");
-    assert!(!profile.join("lib/a.wasm.1.0.0").exists());
-    assert!(
-        !sandbox
-            .versions
-            .contains_key(&("alice.dhttp.net/a".to_owned(), "1.0.0".to_owned()))
-    );
-    assert!(matches!(
-        crate::package::remove_package_version(&profile, "alice.dhttp.net/shared", Some("2.0.0")),
-        Err(crate::Error::PackageInUse(_))
-    ));
-    assert!(profile.join("lib/shared.wasm.1.0.0").is_file());
-    assert!(profile.join("lib/shared.wasm.2.0.0").is_file());
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn mutual_dependencies_install_reload_route_and_reuse_without_reference_cycles() {
     let root = tempfile::tempdir().unwrap();
@@ -490,67 +268,96 @@ async fn mutual_dependencies_install_reload_route_and_reuse_without_reference_cy
     assert!(weak.upgrade().is_none());
 }
 
-#[test]
-fn upgrade_reclaims_unreferenced_cycles_and_original_archives_after_preview() {
+#[tokio::test]
+async fn batch_removal_of_a_cycle_checks_external_dependents_and_rolls_back_resources() {
+    use axum::body::Body;
+    use http::{Method, StatusCode};
+    use tower::ServiceExt as _;
+
     let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("dev.alex.chen")).unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
     crate::setup::load_server_config(&profile).unwrap();
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    install_packages(
-        &profile,
-        &[
-            release("message", "1.0.0", false, &[("group", "1.0.0")]),
-            release("group", "1.0.0", false, &[("message", "1.0.0")]),
-        ],
-        &mut sandbox,
-    )
-    .unwrap();
-    let old = sandbox.libs["alice.dhttp.net/message"].clone();
-    let cache = profile.join(".volume/sys/pkg");
-    let old_archive = cache.join("message-1.0.0.waz");
-    let legacy_dir = cache.join("releases");
-    std::fs::create_dir(&legacy_dir).unwrap();
-    let orphan = legacy_dir.join(format!("{}.waz", "0".repeat(64)));
-    std::fs::write(&orphan, b"unreferenced archive").unwrap();
+    let packages = [
+        release("message", "1.0.0", false, &[("chat/group", "1.0.0")]),
+        release("chat/group", "1.0.0", false, &[("message", "1.0.0")]),
+        release(
+            "workspace",
+            "1.0.0",
+            true,
+            &[("message", "1.0.0"), ("chat/group", "1.0.0")],
+        ),
+    ];
+    install_packages(&profile, &packages, &mut sandbox).unwrap();
+    let message = sandbox.libs[&packages[0].0].clone();
+    let group = sandbox.libs[&packages[1].0].clone();
+    let sandbox = Arc::new(std::sync::RwLock::new(sandbox));
+    let endpoint = crate::test_support::identity::endpoint("alice");
+    let router = crate::package::pkg_management_router(profile.clone(), endpoint, sandbox.clone());
+    let delete = |suffix: &str, body: Body| {
+        let mut request = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/std/sys/package{suffix}"))
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        let owner = access_control::Visitor::new(
+            "alice.dhttp.net",
+            access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
+        );
+        request.extensions_mut().insert(owner);
+        router.clone().oneshot(request)
+    };
+    let batch = || {
+        delete(
+            "",
+            Body::from(json!({"packages":[packages[0].0, packages[1].0]}).to_string()),
+        )
+    };
+
+    let conflict = batch().await.unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let conflict: Value =
+        serde_json::from_slice(&conflict.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(conflict["error"], "package_in_use");
+    assert!(
+        conflict["message"]
+            .as_str()
+            .unwrap()
+            .contains("alice.dhttp.net/workspace")
+    );
+    assert_eq!(
+        delete("/workspace", Body::empty()).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        delete("/message", Body::empty()).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+
+    let wasm = profile.join("lib/message.wasm.1.0.0");
+    let group_parent = profile.join("lib/chat");
+    let saved = profile.join("lib/chat-saved");
+    std::fs::rename(&group_parent, &saved).unwrap();
+    std::fs::write(&group_parent, b"invalid directory").unwrap();
+    let bytes = std::fs::read(&wasm).unwrap();
+    let before = facts(&profile);
+    assert_eq!(batch().await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(&wasm).unwrap(), bytes);
+    assert_eq!(facts(&profile), before);
+    assert!(!message.stream_retired.is_cancelled());
+    assert!(!group.stream_retired.is_cancelled());
+    std::fs::remove_file(&group_parent).unwrap();
+    std::fs::rename(&saved, &group_parent).unwrap();
+
     let data = profile.join(".volume/message/database");
-    std::fs::write(&data, b"existing data").unwrap();
-
-    let preview = profile.join("lib/holder.preview");
-    std::fs::create_dir(&preview).unwrap();
-    std::fs::write(
-        preview.join("manifest.json"),
-        br#"{"package":{"name":"holder","version":"1.0.0"},"dependencies":[{"name":"group","version":"1.0.0"}]}"#,
-    )
-    .unwrap();
-    let next = [
-        release("message", "2.0.0", false, &[("group", "2.0.0")]),
-        release("group", "2.0.0", false, &[("message", "2.0.0")]),
-    ]
-    .map(|release| {
-        let (id, bytes, mut proof) = super::packages::with_proof(release);
-        proof["_requested"] = true.into();
-        (id, bytes, proof)
-    });
-    crate::package::files::install_packages(&profile, &next, &mut sandbox).unwrap();
-    assert_eq!(sandbox.versions.len(), 4);
-    assert!(old_archive.exists());
-    assert!(!old.stream_retired.is_cancelled());
-    assert!(!legacy_dir.exists());
-
-    std::fs::remove_dir_all(preview).unwrap();
-    crate::package::files::activate_installed_version(&profile, &old.id, "2.0.0", &mut sandbox)
-        .unwrap()
-        .unwrap();
-    assert_eq!(sandbox.versions.len(), 2);
-    assert!(old.stream_retired.is_cancelled());
-    assert!(!old_archive.exists());
-    assert!(cache.join("database").is_file());
-    assert!(cache.join("message-2.0.0.waz").is_file());
-    assert!(cache.join("group-2.0.0.waz").is_file());
-    assert!(!cache.join("group-1.0.0.waz").exists());
-    assert!(!profile.join("lib/message.wasm.1.0.0").exists());
-    assert!(!profile.join("lib/group.wasm.1.0.0").exists());
-    assert_eq!(std::fs::read(data).unwrap(), b"existing data");
-    sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.versions.len(), 2);
+    std::fs::write(&data, b"messages").unwrap();
+    assert_eq!(batch().await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(facts(&profile), json!([]));
+    assert!(!wasm.exists());
+    assert!(!group_parent.join("group.wasm.1.0.0").exists());
+    assert!(sandbox.read().unwrap().libs.is_empty());
+    assert!(message.stream_retired.is_cancelled());
+    assert!(group.stream_retired.is_cancelled());
+    assert_eq!(std::fs::read(data).unwrap(), b"messages");
 }

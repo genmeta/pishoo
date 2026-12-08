@@ -9,9 +9,8 @@ before a file is selected or a conditional response is generated.
 
 | Response | Cache-Control |
 | --- | --- |
-| Installed App GET, including 206 and 304 | `private, no-cache` |
+| Registered App GET, including 206 and 304 | `private, no-cache` |
 | App HEAD, which exposes the current verified viewer | `no-store` |
-| Local development App | `no-store` |
 | Static redirects and errors; authorization failures | `no-store` |
 
 `private, no-cache` allows a browser to store bytes, but requires validation before
@@ -23,6 +22,20 @@ These policies apply to host-served static files. WASM responses, including
 Profile avatars, retain the cache semantics supplied by their producer; proxies
 continue forwarding conditional and cache headers. Avatar caching and immediate
 display across Workspace refreshes require separate Profile/Workspace changes.
+
+## Precompressed App resources
+
+An App can ship `file.js.gz`, `file.mjs.gz` or `file.css.gz` beside the original
+file. Pishoo serves the companion at the original URL when the client accepts
+gzip. A successful response carries `Content-Encoding: gzip` and uses the
+original media type. When a companion exists, responses for both representations
+carry `Vary: Accept-Encoding`. Validators and lengths describe the selected
+representation. A matching gzip conditional request keeps `Content-Encoding:
+gzip` on its 304 response.
+
+GET requests with `Range` or `If-Range` use the original file to retain its byte
+offsets. HEAD selects the same representation as a GET without either header.
+Workspace generates these companions during its Vite build.
 
 ## Validators and conditions
 

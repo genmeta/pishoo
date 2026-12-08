@@ -4,67 +4,49 @@ use super::*;
 async fn administrator_group_visibility_follows_verified_device_membership() {
     let root = tempfile::tempdir().unwrap();
     let mut server = server(root.path()).await;
-    let local = server.endpoint.local_authority().unwrap();
-    let ski = dhttp_home::certificate::extract_dhttp_subject_key_identifier(local.certificates())
+    let local = server.endpoint.local_authority().unwrap().unwrap();
+    let ski = dhttp_identity::identity::extract_dhttp_subject_key_identifier(local.certificates())
         .unwrap();
     server.access = Arc::new(
-        access_control::AccessService::load_from_db(
+        crate::test_support::access(
             "sqlite::memory:",
             local.name(),
-            &access_control::SubjectId::new(ski.owner_hash().as_str().as_bytes()).unwrap(),
+            &access_control::SubjectId::parse(ski.owner_hash().as_str()).unwrap(),
         )
         .await
         .unwrap(),
     );
-    let home = DhttpHome::new(root.path().into());
+    let home = IdentityHome::new(root.path().into());
     let database = crate::system::open(&home).unwrap();
     let (commands, _receiver) = tokio::sync::mpsc::channel(8);
-    server.system_router = crate::system::router(home, database.clone(), commands).merge(
-        crate::system::permissions_router(
-            server.profile.clone(),
-            server.access.clone(),
-            database.clone(),
-        ),
+    server.router = fixture_router(
+        &server,
+        crate::system::router(home, database.clone(), commands, Arc::new(Notify::new())),
     );
     server
         .access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(http::Method::GET),
-            "/std/acl/permissions",
+            "/std/acl/permission/list",
             access_control::Effect::Allow,
             access_control::Grantee::All,
         )
         .await
         .unwrap();
-    let mut config =
-        crate::setup::open_config(&server.profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .unwrap();
-    let tx = config.transaction().unwrap();
-    crate::routes::permissions(
-        &tx,
-        "echo",
-        &[(
-            "read".into(),
-            "Read echo".into(),
-            vec![("GET".into(), "/echo/value".into())],
-        )],
-    )
-    .unwrap();
-    tx.commit().unwrap();
     let forged = access_control::Visitor::new(
         local.name(),
-        access_control::SubjectId::new(ski.owner_hash().as_str().as_bytes()).unwrap(),
+        access_control::SubjectId::parse(ski.owner_hash().as_str()).unwrap(),
     );
     let catalog = |details: bool, anonymous: bool| {
-        let app = current_router(&server);
+        let app = server.router.clone();
         let local = local.clone();
         let forged = forged.clone();
         async move {
             let mut request = Request::builder()
                 .uri(if details {
-                    "/std/acl/permissions?details=1"
+                    "/std/acl/permission/list?details=1"
                 } else {
-                    "/std/acl/permissions"
+                    "/std/acl/permission/list"
                 })
                 .body(AxumBody::empty())
                 .unwrap();
@@ -91,7 +73,7 @@ async fn administrator_group_visibility_follows_verified_device_membership() {
         }
     };
     let baseline = catalog(true, false).await;
-    assert_eq!(baseline.as_object().unwrap().len(), 1);
+    assert!(baseline.as_object().unwrap().is_empty());
     crate::system::register_host(&database, &server.profile, &server.endpoint)
         .await
         .unwrap();
@@ -106,18 +88,20 @@ async fn administrator_group_visibility_follows_verified_device_membership() {
         serde_json::json!(["POST"])
     );
     assert!(group["endpoints"].get("/sys").is_none());
-    assert_eq!(group["endpoints"].as_object().unwrap().len(), 6);
+    assert_eq!(group["endpoints"].as_object().unwrap().len(), 8);
     for (key, value) in baseline.as_object().unwrap() {
         assert_eq!(&visible[key], value);
     }
-    assert_eq!(catalog(false, false).await[id], group["endpoints"]);
+    let plain = catalog(false, false).await;
+    assert_eq!(plain[id]["title"], group["title"]);
+    assert_eq!(plain[id]["endpoints"], group["endpoints"]);
     assert_eq!(catalog(true, true).await, baseline);
     database
         .lock()
         .await
         .execute(
             "UPDATE administrator SET subject_id=?1 WHERE name=?2",
-            rusqlite::params![b"different owner".as_slice(), server.name()],
+            rusqlite::params!["b".repeat(64), server.name()],
         )
         .unwrap();
     assert_eq!(catalog(true, false).await, baseline);
@@ -126,7 +110,7 @@ async fn administrator_group_visibility_follows_verified_device_membership() {
         .await
         .execute(
             "UPDATE administrator SET subject_id=?1 WHERE name=?2",
-            rusqlite::params![ski.owner_hash().as_str().as_bytes(), server.name()],
+            rusqlite::params![ski.owner_hash().as_str(), server.name()],
         )
         .unwrap();
     assert!(catalog(true, false).await.get(id).is_some());

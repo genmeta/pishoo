@@ -1,15 +1,19 @@
-use super::*;
-use crate::{
-    package::{lib_metadata, read_package},
-    sandbox::WasmRuntime,
-};
+use std::{fs::File, sync::Arc};
 
-pub(crate) fn disk_bytes(
-    profile: &IdentityProfile,
-    root: &std::fs::File,
-    id: &str,
-) -> Result<Vec<u8>> {
-    disk_version_bytes(profile, root, id, None)
+use super::*;
+
+pub(crate) fn lib_root(profile: &IdentityProfile) -> Result<File> {
+    let root = identity_lock(profile, rustix::fs::FlockOperation::LockShared)?;
+    resource_directory(&root, "lib", false)
+}
+
+pub(crate) fn disk_bytes(profile: &IdentityProfile, root: &File, id: &str) -> Result<Vec<u8>> {
+    let package = test_installed(profile, id)?;
+    read_runtime_wasm(registered_wasm_file(
+        root,
+        package["id"].as_str().unwrap(),
+        &package,
+    )?)
 }
 
 pub(crate) fn installed_libs(
@@ -17,118 +21,50 @@ pub(crate) fn installed_libs(
     id: Option<&str>,
 ) -> Result<serde_json::Value> {
     if let Some(id) = id {
-        valid_id(id)?;
+        return test_installed(profile, id);
     }
-    let mut database = installation_database(profile, false)?;
-    let conn = database.transaction()?;
-    let mut values = Vec::new();
-    for (registered, _) in registered_packages(&conn, "lib", id)? {
-        values.push(registered_metadata(&conn, "lib", &registered)?);
-    }
-    if id.is_some() {
-        Ok(values.pop().unwrap())
-    } else {
-        Ok(values.into())
-    }
+    let packages = installed_packages(profile, None)?;
+    Ok(packages
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["has_lib"] == true)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into())
 }
 
-// Isolated acceptance installs signed fixtures directly; production uses the
-// complete dependency transaction in package::files::install_packages.
 pub(crate) fn install_package(
     profile: &IdentityProfile,
     id: &str,
     bytes: &[u8],
-    runtime: &WasmRuntime,
+    _runtime: &crate::WasmRuntime,
 ) -> Result<serde_json::Value> {
-    use rustix::fs::{Mode, mkdirat};
-    valid_id(id)?;
-    if package_name(id) == "std" {
-        return Err(Error::BadRequest("std is reserved".into()));
-    }
-    let parent = lock_package_writer(profile)?;
+    crate::setup::initialize_config(profile)?;
+    let mut sandbox = Sandbox::new(Arc::new(crate::WasmRuntime::new()?));
+    sandbox.load_libs(profile)?;
+
     let package = read_package(bytes)?;
-    let mut metadata = package_metadata(&package)?;
-    let facts = crate::package::signing::facts(
-        &package,
-        metadata["publisher"].as_str().unwrap(),
-        chrono::Utc::now().timestamp(),
-    )?;
-    metadata["author_owner_hash"] = facts["author_owner_hash"].clone();
-    metadata["package_sha256"] =
-        format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes)).into();
-    metadata["signer_leaf_fingerprint_sha256"] = facts["leaf_fingerprint_sha256"].clone();
-    check_resource_identity(&metadata, id)?;
-    if let Some(backend) = super::super::format::waz_backend(&package) {
-        runtime.compile(backend)?;
-    }
-    let mut database = installation_database(profile, true)?;
-    check_name(&database, id)?;
-    let name = temporary_name()?;
-    mkdirat(&parent, &name, Mode::from_raw_mode(0o700)).map_err(layout_error)?;
-    let cleanup_dir = cap_std::fs::Dir::from_std_file(parent.try_clone()?);
-    let cleanup = scopeguard::guard((), |_| {
-        let _ = cleanup_dir.remove_dir_all(&name);
-    });
-    let stage = child_dir(&parent, std::ffi::OsStr::new(&name))?;
-    inherit_owner(&stage, &parent)?;
-    for kind in ["lib", "app"] {
-        if metadata[format!("has_{kind}")] != true {
-            continue;
-        }
-        mkdirat(&stage, format!("new-{kind}"), Mode::from_raw_mode(0o700)).map_err(layout_error)?;
-        let dir = child_dir(&stage, std::ffi::OsStr::new(&format!("new-{kind}")))?;
-        inherit_owner(&dir, &parent)?;
-        write_expanded(&dir, &package, id, kind)?;
-    }
-    let tx = database.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let previous = registered_versions(&tx)?;
-    for kind in ["lib", "app"] {
-        if metadata[format!("has_{kind}")] == true {
-            check_routes(
-                profile,
-                &tx,
-                id,
-                kind,
-                &package,
-                &std::collections::HashSet::new(),
-            )?;
-        }
-    }
-    // Fixtures deliberately replace same-version bytes to exercise runtime reloads.
-    // Production installations enforce digest immutability before registration.
-    tx.execute(
-        "UPDATE pkg_registry.package SET package_sha256=NULL WHERE name=?1 AND version=?2",
-        rusqlite::params![package_name(id), metadata["version"].as_str()],
-    )?;
-    save_package_identity(&tx, id, &metadata)?;
-    save_package_relations(&tx, id, &metadata, &package)?;
-    tx.execute(
-        r#"
-INSERT INTO pkg_registry.package_active(name,version) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE
-SET version=excluded.version
-"#,
-        rusqlite::params![package_name(id), metadata["version"].as_str()],
-    )?;
-    tx.execute(
-        r#"
-INSERT INTO pkg_registry.package_root(name,version) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE
-SET version=excluded.version
-"#,
-        rusqlite::params![package_name(id), metadata["version"].as_str()],
-    )?;
-    refresh_capabilities(&tx, package_name(id))?;
-    verify_archive_digest(bytes, &metadata)?;
-    write_component(&stage, "new-archive", bytes)?;
-    scopeguard::ScopeGuard::into_inner(cleanup);
-    commit_package_files(profile, id, &previous, &parent, &stage, &name, tx)?;
-    Ok(lib_metadata(&package, Some(id)))
+    let id = if id == package_name(id) {
+        format!(
+            "{}/{}",
+            package_metadata(&package)?["author"].as_str().unwrap(),
+            id
+        )
+    } else {
+        id.to_owned()
+    };
+    let mut fixture = tests::packages::with_proof((id.clone(), bytes.to_vec()));
+    fixture.2["_requested"] = true.into();
+    install::install_packages(profile, &[fixture], &mut sandbox)?;
+    Ok(lib_metadata(&package, Some(&id)))
 }
 
 pub(crate) fn install_lib(
     profile: &IdentityProfile,
     id: &str,
     bytes: &[u8],
-    runtime: &WasmRuntime,
+    runtime: &crate::WasmRuntime,
 ) -> Result<serde_json::Value> {
     install_package(profile, id, bytes, runtime)
 }
@@ -138,44 +74,27 @@ pub(crate) fn install_app(
     id: &str,
     bytes: &[u8],
 ) -> Result<serde_json::Value> {
-    install_package(profile, id, bytes, &WasmRuntime::new()?)
+    install_package(profile, id, bytes, &crate::WasmRuntime::new()?)
 }
 
 pub(crate) fn remove_lib(profile: &IdentityProfile, id: &str) -> Result<()> {
-    remove_package(profile, id)
+    let package = match test_installed(profile, id) {
+        Ok(package) => package,
+        Err(Error::RouteNotFound) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    remove_package(profile, package["id"].as_str().unwrap())
 }
 
 pub(crate) fn remove_app(profile: &IdentityProfile, id: &str) -> Result<()> {
     remove_package(profile, id)
 }
 
-// Single-package fixtures use the same publication and recovery operation.
-fn commit_package_files(
-    profile: &IdentityProfile,
-    id: &str,
-    previous: &[(String, String)],
-    parent: &std::fs::File,
-    stage: &std::fs::File,
-    name: &str,
-    tx: rusqlite::Transaction<'_>,
-) -> Result<()> {
-    let version = registered_metadata(&tx, "pkg", id)
-        .ok()
-        .and_then(|metadata| metadata["version"].as_str().map(str::to_owned))
-        .or_else(|| {
-            previous
-                .iter()
-                .find(|(other, _)| other == id)
-                .map(|(_, version)| version.clone())
-        })
-        .ok_or_else(expanded_error)?;
-    commit_packages_files(
-        profile,
-        &[(id, &version, "", stage)],
-        previous,
-        parent,
-        stage,
-        name,
-        tx,
-    )
+fn test_installed(profile: &IdentityProfile, id: &str) -> Result<serde_json::Value> {
+    if id == package_name(id) {
+        let db = crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        registry::package_document(&db, id)
+    } else {
+        installed_packages(profile, Some(id))
+    }
 }

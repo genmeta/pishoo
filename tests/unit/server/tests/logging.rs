@@ -5,12 +5,10 @@ use super::*;
 #[tokio::test]
 async fn access_logs_append_per_identity_and_record_all_response_statuses() {
     let root = tempfile::tempdir().unwrap();
-    let app = Arc::new(RwLock::new(
-        Router::new()
-            .route("/ok", any(|| async { http::StatusCode::OK }))
-            .route("/denied", any(|| async { http::StatusCode::FORBIDDEN }))
-            .route("/failed", any(|| async { http::StatusCode::BAD_GATEWAY })),
-    ));
+    let app = Router::new()
+        .route("/ok", any(|| async { (http::StatusCode::OK, "hello") }))
+        .route("/denied", any(|| async { http::StatusCode::FORBIDDEN }))
+        .route("/failed", any(|| async { http::StatusCode::BAD_GATEWAY }));
     for identity in ["alice", "bob"] {
         let profile = IdentityProfile::try_from(root.path().join(identity)).unwrap();
         std::fs::create_dir_all(profile.join("log")).unwrap();
@@ -30,6 +28,11 @@ async fn access_logs_append_per_identity_and_record_all_response_statuses() {
                     let request = Request::builder()
                         .uri(path)
                         .version(http::Version::HTTP_3)
+                        .header(
+                            http::header::REFERER,
+                            "https://sky.lee.dhttp.net/app/workspace/?secret=1",
+                        )
+                        .header(http::header::USER_AGENT, "pishoo-test/1.0")
                         .body(
                             http_body_util::Empty::<bytes::Bytes>::new()
                                 .map_err(|never| match never {})
@@ -49,14 +52,18 @@ async fn access_logs_append_per_identity_and_record_all_response_statuses() {
         let contents = std::fs::read_to_string(&path).unwrap();
         assert_eq!(contents.lines().count(), 24);
         assert!(!contents.contains("ignored=query"));
+        assert!(!contents.contains("secret=1"));
         for line in contents.lines() {
-            assert!(line.contains(&format!(" request server={identity} peer=anonymous ")));
-            assert!(line.contains("version=HTTP/3.0 method=GET path="));
+            assert!(line.starts_with("- - ["), "unexpected line: {line}");
             assert!(
-                line.ends_with("status=200")
-                    || line.ends_with("status=403")
-                    || line.ends_with("status=404")
-                    || line.ends_with("status=502")
+                line.contains("\"GET /ok HTTP/3.0\" 200 5 ")
+                    || line.contains("\"GET /denied HTTP/3.0\" 403 0 ")
+                    || line.contains("\"GET /missing HTTP/3.0\" 404 0 ")
+                    || line.contains("\"GET /failed HTTP/3.0\" 502 0 "),
+                "unexpected request line: {line}"
+            );
+            assert!(
+                line.contains("\"https://sky.lee.dhttp.net/app/workspace/\" \"pishoo-test/1.0\" ")
             );
         }
         #[cfg(unix)]
@@ -67,6 +74,59 @@ async fn access_logs_append_per_identity_and_record_all_response_statuses() {
                 0o600
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn access_log_marks_streaming_bodies_and_rotates_on_size() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("sky.lee")).unwrap();
+    std::fs::create_dir_all(profile.join("log")).unwrap();
+    let log = std::sync::Mutex::new(
+        crate::log::RotatingFile::open(&profile.join("log"), "access.log", 200, 2, None).unwrap(),
+    );
+    let app = Router::new().route(
+        "/stream",
+        any(|| async {
+            let stream = futures::stream::iter([Ok::<_, std::io::Error>(
+                bytes::Bytes::from_static(b"chunk"),
+            )]);
+            AxumBody::from_stream(stream)
+        }),
+    );
+
+    for _ in 0..5 {
+        let request = Request::builder()
+            .uri("/stream?cursor=99")
+            .version(http::Version::HTTP_3)
+            .header(http::header::USER_AGENT, "genmeta/0.9")
+            .body(
+                http_body_util::Empty::<bytes::Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
+            .unwrap();
+        assert_eq!(
+            serve_request(app.clone(), request, "sky.lee.dhttp.net", &log)
+                .await
+                .status(),
+            http::StatusCode::OK
+        );
+    }
+
+    let dir = profile.join("log");
+    assert!(dir.join("access.log").is_file());
+    assert!(dir.join("access.log.1").is_file());
+    assert!(dir.join("access.log.2").is_file());
+    assert!(!dir.join("access.log.3").exists());
+    let contents = std::fs::read_to_string(dir.join("access.log")).unwrap();
+    for line in contents.lines() {
+        assert!(line.starts_with("- - ["), "line: {line}");
+        assert!(
+            line.contains("\"GET /stream HTTP/3.0\" 200 - \"-\" \"genmeta/0.9\" "),
+            "line: {line}"
+        );
+        assert!(!line.contains("cursor=99"));
     }
 }
 
@@ -91,6 +151,7 @@ async fn server_errors_and_access_log_write_failures_are_tracing_errors() {
     let error_path = root.path().join("error.log");
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
+        .event_format(crate::log::NginxErrorFormat)
         .with_max_level(tracing::Level::ERROR)
         .with_writer(std::sync::Mutex::new(
             std::fs::File::create(&error_path).unwrap(),
@@ -99,9 +160,7 @@ async fn server_errors_and_access_log_write_failures_are_tracing_errors() {
     let access_path = root.path().join("access.log");
     std::fs::write(&access_path, "existing\n").unwrap();
     let log = std::sync::Mutex::new(std::fs::File::open(&access_path).unwrap());
-    let app = Arc::new(RwLock::new(
-        Router::new().fallback(|| async { http::StatusCode::INTERNAL_SERVER_ERROR }),
-    ));
+    let app = Router::new().fallback(|| async { http::StatusCode::INTERNAL_SERVER_ERROR });
     let request = Request::builder()
         .uri("/failed")
         .body(
@@ -116,8 +175,11 @@ async fn server_errors_and_access_log_write_failures_are_tracing_errors() {
     assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(std::fs::read_to_string(access_path).unwrap(), "existing\n");
     let errors = std::fs::read_to_string(error_path).unwrap();
+    assert!(errors.contains(" [error] "));
     assert!(errors.contains("request failed"));
-    assert!(errors.contains("status=500"));
+    assert!(errors.contains("peer: -"));
+    assert!(errors.contains("request: \"GET /failed HTTP/1.1\""));
+    assert!(errors.contains("status: 500"));
     assert!(errors.contains("cannot write access.log"));
-    assert_eq!(errors.matches("identity=\"alice\"").count(), 2);
+    assert_eq!(errors.matches("server: alice").count(), 2);
 }

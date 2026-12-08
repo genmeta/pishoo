@@ -28,7 +28,7 @@ pub(super) fn read_package_at(bytes: &[u8], at: i64) -> Result<PackageFiles> {
     let files = waz_read(bytes).map_err(|error| invalid(&error.to_string()))?;
     let metadata = validate_contents(&files)?;
     let chain = super::signing::certificates(&files)?;
-    super::signing::verify_chain(&chain, metadata["publisher"].as_str().unwrap(), at)?;
+    super::signing::verify_chain(&chain, metadata["author"].as_str().unwrap(), at)?;
     verify_signature(&files, &metadata)?;
     Ok(files)
 }
@@ -42,14 +42,14 @@ fn validate_contents(files: &PackageFiles) -> Result<Value> {
     }
     if metadata["name"] == "app"
         && metadata["has_lib"] == true
-        && !crate::package::is_standard_author(metadata["publisher"].as_str().unwrap_or(""))
+        && !crate::package::is_standard_author(metadata["author"].as_str().unwrap_or(""))
     {
         return Err(invalid(
             "ordinary Lib name conflicts with the frontend app namespace",
         ));
     }
     if metadata["has_lib"] == true
-        && !crate::package::is_standard_author(metadata["publisher"].as_str().unwrap_or(""))
+        && !crate::package::is_standard_author(metadata["author"].as_str().unwrap_or(""))
         && metadata["name"]
             .as_str()
             .is_some_and(|name| name == "sys" || name.starts_with("sys/"))
@@ -77,7 +77,7 @@ fn validate_contents(files: &PackageFiles) -> Result<Value> {
     if waz_backend(files).is_some() {
         let raw = package_openapi(files)?;
         let api = super::validate_openapi(raw)?;
-        if crate::package::is_standard_author(metadata["publisher"].as_str().unwrap_or(""))
+        if crate::package::is_standard_author(metadata["author"].as_str().unwrap_or(""))
             && api
                 .paths
                 .as_ref()
@@ -176,8 +176,8 @@ fn verify_signature(files: &PackageFiles, document: &Value) -> Result<()> {
     if !remaining.is_empty() {
         return Err(invalid("trailing signer certificate data"));
     }
-    let publisher = document["publisher"].as_str().unwrap();
-    dhttp_home::certificate::extract_dhttp_subject_key_identifier(&certificates)
+    let publisher = document["author"].as_str().unwrap();
+    dhttp_identity::identity::extract_dhttp_subject_key_identifier(&certificates)
         .map_err(|_| invalid("invalid signer owner_hash"))?;
     if certificate.subject_alternative_name().map_err(|_| invalid("invalid signer names"))?
         .is_none_or(|names| !names.value.general_names.iter().any(|name|
@@ -194,8 +194,12 @@ fn verify_signature(files: &PackageFiles, document: &Value) -> Result<()> {
     for i in (0..payload.len()).step_by(2) {
         input.push(u8::from_str_radix(&payload[i..i + 2], 16).unwrap());
     }
-    if !dhttp_home::certificate::verify_signature(certificate.public_key().raw, &input, &signature)
-        .map_err(|_| invalid("unsupported publisher signing key"))?
+    if !dhttp_identity::identity::verify_signature(
+        certificate.public_key().raw.into(),
+        &input,
+        &signature,
+    )
+    .map_err(|_| invalid("unsupported publisher signing key"))?
     {
         return Err(super::signing::policy(
             "package_signature_invalid",
@@ -231,7 +235,7 @@ pub(crate) fn package_metadata(files: &PackageFiles) -> Result<Value> {
     let name = text(package, "name")?;
     let id = format!("{publisher}/{name}");
     super::valid_id(&id).map_err(|_| invalid("invalid full package identity"))?;
-    if dhttp_home::normalize_name(publisher).as_deref() != Some(publisher) {
+    if crate::identity::normalize_name(publisher).as_deref() != Some(publisher) {
         return Err(invalid("author must be normalized"));
     }
     let version = text(package, "version")?;
@@ -258,8 +262,9 @@ pub(crate) fn package_metadata(files: &PackageFiles) -> Result<Value> {
             .as_object()
             .is_none_or(|o| o.len() != 2 + usize::from(author.is_some()))
             || super::valid_id(&dep_id).is_err()
-            || author
-                .is_some_and(|author| dhttp_home::normalize_name(author).as_deref() != Some(author))
+            || author.is_some_and(|author| {
+                crate::identity::normalize_name(author).as_deref() != Some(author)
+            })
             || !release_version(dep_version)
             || !ids.insert(dep_name)
             || dep_name == name
@@ -268,13 +273,13 @@ pub(crate) fn package_metadata(files: &PackageFiles) -> Result<Value> {
         }
         let mut item = serde_json::json!({"name":dep_name,"version":dep_version});
         if let Some(author) = author {
-            item["publisher"] = author.into();
+            item["author"] = author.into();
         }
         dependencies_out.push(item);
     }
     let has_lib = manifest.get("wasm").is_some() || manifest.get("backend").is_some();
     let has_app = manifest.get("web").is_some() || manifest.get("frontend").is_some();
-    let mut value = serde_json::json!({"id":id,"publisher":publisher,"name":name,"version":version,
+    let mut value = serde_json::json!({"id":id,"author":publisher,"name":name,"version":version,
         "title":text(package,"title")?,"description":text(package,"description")?,"license":text(package,"license")?,
         "changelog":text(package,"release-notes")?,"dependencies":dependencies_out,"has_lib":has_lib,"has_app":has_app});
     if let Some(docs) = manifest.get("docs") {
@@ -911,4 +916,4 @@ mod tests;
 #[path = "../../tests/common/package_format.rs"]
 mod test_support;
 #[cfg(test)]
-pub(crate) use test_support::{runtime_fixture, test_payload_digest, waz_write};
+pub(crate) use test_support::{runtime_fixture, waz_write};

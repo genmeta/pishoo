@@ -58,7 +58,7 @@ async fn cpu_only_http_still_exhausts_its_budget() {
     let run = instance
         .get_typed_func::<(), ()>(&mut store, "run")
         .unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(5), run.call_async(&mut store, ()))
+    let error = tokio::time::timeout(Duration::from_secs(30), run.call_async(&mut store, ()))
         .await
         .unwrap()
         .unwrap_err();

@@ -1,0 +1,371 @@
+use rusqlite::params;
+
+use super::*;
+
+fn profile() -> (tempfile::TempDir, IdentityProfile) {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
+    (root, profile)
+}
+
+#[test]
+fn identity_schema_enables_wal_and_readers_keep_their_snapshot_during_writes() {
+    let (_root, profile) = profile();
+    initialize_config(&profile).unwrap();
+    let mut reader = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let writer = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    for (pragma, expected) in [
+        ("user_version", 1),
+        ("foreign_keys", 1),
+        ("busy_timeout", 3000),
+    ] {
+        assert_eq!(
+            reader
+                .pragma_query_value(None, pragma, |row| row.get::<_, i64>(0))
+                .unwrap(),
+            expected,
+            "{pragma}"
+        );
+    }
+    assert_eq!(
+        reader
+            .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    let tables = reader.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").unwrap()
+        .query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(
+        tables,
+        [
+            "access_review",
+            "access_rule",
+            "code_signing_crl",
+            "contact",
+            "identity_delegation",
+            "package",
+            "package_dependency",
+            "proxy_location",
+            "setting",
+            "signed_http_operation",
+        ]
+    );
+    let read = |conn: &Connection| {
+        conn.query_row("SELECT count(*) FROM setting", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let snapshot = reader.transaction().unwrap();
+    assert_eq!(read(&snapshot), 0);
+    writer
+        .execute("INSERT INTO setting VALUES ('listen','internal')", [])
+        .unwrap();
+    assert_eq!(read(&snapshot), 0);
+    snapshot.commit().unwrap();
+    assert_eq!(read(&reader), 1);
+}
+
+#[test]
+fn experimental_identity_database_is_left_on_disk_and_ignored() {
+    let (_root, profile) = profile();
+    let path = profile.join(".volume/sys/identity.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"experimental data").unwrap();
+    initialize_config(&profile).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"experimental data");
+    let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='file')",
+            [],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+}
+
+fn old_db(profile: &IdentityProfile, name: &str, sql: &str) -> Connection {
+    let path = profile.join(format!(".volume/sys/{name}"));
+    std::fs::create_dir_all(&path).unwrap();
+    let db = Connection::open(path.join("database")).unwrap();
+    db.execute_batch(sql).unwrap();
+    db
+}
+
+#[test]
+fn released_outbound_only_contact_database_is_archived() {
+    let (_root, profile) = profile();
+    old_db(
+        &profile,
+        "setting",
+        "CREATE TABLE setting(key,value); CREATE TABLE proxy_location(location,proxy_pass);",
+    );
+    old_db(
+        &profile,
+        "contact",
+        "CREATE TABLE outbound_contact_request(id); INSERT INTO outbound_contact_request VALUES (1);",
+    );
+    initialize_config(&profile).unwrap();
+    let archived = std::fs::read_dir(profile.join(".volume/sys"))
+        .unwrap()
+        .find_map(|entry| {
+            let path = entry.ok()?.path().join("contact/database");
+            path.is_file().then_some(path)
+        })
+        .unwrap();
+    let archived = Connection::open(archived).unwrap();
+    let preserved: i64 = archived
+        .query_row("SELECT id FROM outbound_contact_request", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(preserved, 1);
+}
+
+#[test]
+fn legacy_identity_imports_active_packages_and_acl_once_then_archives_the_four_databases() {
+    let (_root, profile) = profile();
+    let _settings = old_db(&profile, "setting",
+        "CREATE TABLE setting(key,value); INSERT INTO setting VALUES ('listen','internal');
+         CREATE TABLE proxy_location(location,proxy_pass); INSERT INTO proxy_location VALUES('/local','http://127.0.0.1:80');");
+    let _packages = old_db(&profile, "pkg",
+        "CREATE TABLE package(name,author,version,has_lib,has_app,title,description,license,repository,installed_at,upgraded_at,author_owner_hash,package_sha256,signer_leaf_fingerprint_sha256);
+         CREATE TABLE package_active(name,version);
+         CREATE TABLE package_root(name,version);
+         CREATE TABLE package_dependency(package_name,package_version,dependency_name,version,expected_author);
+         INSERT INTO package VALUES ('notes','alice.dhttp.net','1.0.0',0,1,'Old',NULL,NULL,NULL,1,NULL,NULL,NULL,NULL),
+            ('notes','alice.dhttp.net','2.0.0',0,1,'Notes',NULL,NULL,NULL,1,2,NULL,NULL,NULL),
+            ('reading','alice.dhttp.net','1.0.0',1,0,'Reading',NULL,NULL,NULL,1,NULL,NULL,NULL,NULL);
+         INSERT INTO package_active VALUES ('notes','2.0.0'),('reading','1.0.0');
+         INSERT INTO package_root VALUES ('notes','2.0.0');
+         INSERT INTO package_dependency VALUES ('notes','2.0.0','reading','1.0.0','alice.dhttp.net');");
+    let access = old_db(&profile, "access",
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE contacts(name,subject_id,alias,description,status,requests,offers,expired_after,created_at,updated_at);
+         CREATE TABLE access_rules(id,grantee,method,api,effect,created_at,updated_at);
+         CREATE TABLE access_reviews(id,request_id,visitor,visitor_sid,method,api,stage,reason,expired_after,created_at,updated_at,remember,decided_at,grant_expires_at,consumed_at,invalidated_at);
+         INSERT INTO access_rules VALUES (1,'alice.dhttp.net','POST','/notes','allow',1,2);");
+    let sid = "a".repeat(64);
+    access.execute("INSERT INTO contacts VALUES ('alice.dhttp.net',?1,'Alice','member',2,'{}','{}',999,1,2)", [sid.as_bytes()]).unwrap();
+    for group in ["alice~#general", "alice~#project"] {
+        access
+            .execute(
+                "INSERT INTO contacts VALUES (?1,?2,'Team','',2,'{}','{}',999,1,2)",
+                params![group, sid.as_bytes()],
+            )
+            .unwrap();
+    }
+    for stage in 0..4 {
+        access.execute("INSERT INTO access_reviews VALUES (?1,'request','alice.dhttp.net',?2,'POST','/notes',?3,'matched rule',999,1,2,NULL,NULL,NULL,NULL,NULL)", params![stage+1, sid.as_bytes(), stage]).unwrap();
+    }
+    let contact = old_db(
+        &profile,
+        "contact",
+        "CREATE TABLE outbound_contact_request(id); INSERT INTO outbound_contact_request VALUES (1);
+         CREATE TABLE contact_entries(name,bound_subject,alias,avatar,profile_updated_at,created_at,updated_at);",
+    );
+    contact
+        .execute(
+            "INSERT INTO contact_entries VALUES ('carol.dhttp.net',?1,'Carol',NULL,NULL,1,2)",
+            ["B".repeat(64)],
+        )
+        .unwrap();
+    access
+        .execute(
+            "INSERT INTO contacts VALUES ('dave.dhttp.net',?1,NULL,NULL,2,NULL,NULL,NULL,1,2)",
+            ["C".repeat(64)],
+        )
+        .unwrap();
+
+    initialize_config(&profile).unwrap();
+    let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    for (name, subject) in [("carol.dhttp.net", "b"), ("dave.dhttp.net", "c")] {
+        let actual = db.query_row(
+            "SELECT subject_id,description,requests_json,offers_json FROM contact WHERE name=?1",
+            [name],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
+        ).unwrap();
+        assert_eq!(
+            actual,
+            (subject.repeat(64), String::new(), "{}".into(), "{}".into())
+        );
+    }
+    let fact = db.query_row("SELECT version,is_root,json_extract(meta_json,'$.title') FROM package WHERE name='notes'", [],
+        |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?,row.get::<_,String>(2)?))).unwrap();
+    assert_eq!(fact, ("2.0.0".into(), true, "Notes".into()));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM package", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT dependency_name FROM package_dependency",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "reading"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT alias FROM contact WHERE name='alice.dhttp.net'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "Alice"
+    );
+    let preserved_aliases = db
+        .prepare("SELECT name,alias FROM contact WHERE name LIKE 'alice~#%' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        preserved_aliases,
+        [
+            ("alice~#general".into(), "Team".into()),
+            ("alice~#project".into(), "Team".into())
+        ]
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT group_concat(stage) FROM (SELECT stage FROM access_review ORDER BY id)",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "pending,allowed,denied,expired"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT visitor_sid FROM access_review WHERE id=1",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        sid
+    );
+    db.execute("DELETE FROM contact WHERE name='alice.dhttp.net'", [])
+        .unwrap();
+    // Removing a contact via the HTTP handler revokes ACL first. A raw
+    // migration-fixture mutation cannot bypass the in-memory ACL cache.
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM access_rule", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert!(
+        db.prepare("SELECT * FROM outbound_contact_request")
+            .is_err()
+    );
+
+    let system = profile.join(".volume/sys");
+    let archives = std::fs::read_dir(&system)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".legacy-backup-")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(archives.len(), 1);
+    for name in ["setting", "pkg", "access", "contact"] {
+        assert!(!system.join(name).exists());
+        assert!(archives[0].path().join(name).join("database").is_file());
+    }
+    initialize_config(&profile).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM contact", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+}
+
+#[test]
+fn invalid_legacy_data_does_not_publish_or_move_the_source() {
+    let (_root, profile) = profile();
+    old_db(
+        &profile,
+        "setting",
+        "CREATE TABLE setting(key,value); INSERT INTO setting VALUES ('listen',NULL);",
+    );
+    assert!(initialize_config(&profile).is_err());
+    assert!(profile.join(LEGACY_SETTING).is_file());
+    assert!(!profile.join(IDENTITY_DATABASE).exists());
+}
+
+#[test]
+fn migration_archives_retired_files_and_normalizes_the_active_legacy_filename() {
+    let (_root, profile) = profile();
+    let _setting = old_db(
+        &profile,
+        "setting",
+        "CREATE TABLE setting(key,value); CREATE TABLE proxy_location(location,proxy_pass);",
+    );
+    let _package = old_db(&profile, "pkg",
+        "CREATE TABLE package(name,author,version,has_lib,has_app,title,description,license,repository,installed_at,upgraded_at,author_owner_hash,package_sha256,signer_leaf_fingerprint_sha256);
+         CREATE TABLE package_active(name,version);
+         CREATE TABLE package_root(name,version);
+         CREATE TABLE package_dependency(package_name,package_version,dependency_name,version,expected_author);
+         INSERT INTO package VALUES ('comm/message','std.dhttp.net','1.0.0',1,0,'Old',NULL,NULL,NULL,1,NULL,NULL,NULL,NULL),
+            ('comm/message','std.dhttp.net','2.0.0',1,0,'Message',NULL,NULL,NULL,1,2,NULL,NULL,NULL),
+            ('comm/message','std.dhttp.net','3.0.0',1,0,'Other',NULL,NULL,NULL,1,NULL,NULL,NULL,NULL);
+         INSERT INTO package_active VALUES ('comm/message','2.0.0');
+         INSERT INTO package_root VALUES ('comm/message','2.0.0');");
+    let root = profile.join("lib/std/comm");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("message.wasm.1.0.0"), b"retired").unwrap();
+    std::fs::write(root.join("message_2.0.0.wasm"), b"active").unwrap();
+    std::fs::write(root.join("message.wasm.3.0.0"), b"other").unwrap();
+    let archive = profile.join(".volume/sys/.legacy-backup-identity-v1");
+    let occupied = archive.join("runtime/lib/std/comm/message.wasm.3.0.0");
+    std::fs::create_dir_all(occupied.parent().unwrap()).unwrap();
+    std::fs::write(&occupied, b"occupied").unwrap();
+
+    // Fail after publication and two completed moves, then retry on startup.
+    assert!(initialize_config(&profile).is_err());
+    assert!(profile.join(IDENTITY_DATABASE).is_file());
+    assert!(root.join("message.wasm.2.0.0").is_file());
+    assert!(!root.join("message.wasm.1.0.0").exists());
+    assert!(profile.join(".volume/sys/pkg/database").is_file());
+    std::fs::remove_file(&occupied).unwrap();
+    initialize_config(&profile).unwrap();
+    initialize_config(&profile).unwrap();
+    assert_eq!(std::fs::read(occupied).unwrap(), b"other");
+    assert!(archive.join("pkg/database").is_file());
+    assert_eq!(
+        std::fs::read(root.join("message.wasm.2.0.0")).unwrap(),
+        b"active"
+    );
+    assert!(!root.join("message.wasm.1.0.0").exists());
+    let backup = std::fs::read_dir(profile.join(".volume/sys"))
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".legacy-backup-")
+        })
+        .unwrap();
+    assert_eq!(
+        std::fs::read(
+            backup
+                .path()
+                .join("runtime/lib/std/comm/message.wasm.1.0.0")
+        )
+        .unwrap(),
+        b"retired"
+    );
+}

@@ -1,5 +1,5 @@
 fn install_packages(
-    profile: &dhttp_home::identity::IdentityProfile,
+    profile: &crate::identity::IdentityProfile,
     packages: &[(String, Vec<u8>)],
     sandbox: &mut crate::sandbox::Sandbox,
 ) -> crate::Result<()> {
@@ -23,13 +23,13 @@ async fn app_upgrades_preserve_root_rules_when_asset_names_change() {
     let root = tempfile::tempdir().unwrap();
     let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
     std::fs::create_dir_all(profile.join(".volume/sys/access")).unwrap();
-    let access = access_control::AccessService::load_from_db(
+    let access = crate::test_support::access(
         &format!(
             "sqlite://{}?mode=rwc",
             profile.join(".volume/sys/access/database").display()
         ),
         profile.name(),
-        &access_control::SubjectId::new(b"owner").unwrap(),
+        &access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
     )
     .await
     .unwrap();
@@ -47,7 +47,7 @@ async fn app_upgrades_preserve_root_rules_when_asset_names_change() {
         ("3.0.0", access_control::Effect::Deny, "deny"),
     ] {
         access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Specified(Method::GET),
                 "/app/hello",
                 effect,
@@ -86,13 +86,13 @@ async fn package_upgrades_replace_apis_and_capabilities_without_changing_or_bloc
         let root = tempfile::tempdir().unwrap();
         let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
         std::fs::create_dir_all(profile.join(".volume/sys/access")).unwrap();
-        let access = access_control::AccessService::load_from_db(
+        let access = crate::test_support::access(
             &format!(
                 "sqlite://{}?mode=rwc",
                 profile.join(".volume/sys/access/database").display()
             ),
             profile.name(),
-            &access_control::SubjectId::new(b"owner").unwrap(),
+            &access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
         )
         .await
         .unwrap();
@@ -134,7 +134,7 @@ async fn package_upgrades_replace_apis_and_capabilities_without_changing_or_bloc
         // Both broad allow and explicit deny rules must survive; neither is an
         // installation conflict when an existing provider changes its APIs.
         access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Unspecified,
                 mount,
                 access_control::Effect::Allow,
@@ -143,7 +143,7 @@ async fn package_upgrades_replace_apis_and_capabilities_without_changing_or_bloc
             .await
             .unwrap();
         access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Specified(Method::GET),
                 &format!("{mount}/signature"),
                 access_control::Effect::Deny,
@@ -152,7 +152,7 @@ async fn package_upgrades_replace_apis_and_capabilities_without_changing_or_bloc
             .await
             .unwrap();
         access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Specified(Method::POST),
                 &format!("{mount}/obsolete"),
                 access_control::Effect::Deny,
@@ -228,13 +228,13 @@ async fn fresh_install_and_cross_author_reinstall_preserve_path_rules_and_data()
         let root = tempfile::tempdir().unwrap();
         let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
         std::fs::create_dir_all(profile.join(".volume/sys/access")).unwrap();
-        let access = access_control::AccessService::load_from_db(
+        let access = crate::test_support::access(
             &format!(
                 "sqlite://{}?mode=rwc",
                 profile.join(".volume/sys/access/database").display()
             ),
             profile.name(),
-            &access_control::SubjectId::new(b"owner").unwrap(),
+            &access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
         )
         .await
         .unwrap();
@@ -279,7 +279,7 @@ async fn fresh_install_and_cross_author_reinstall_preserve_path_rules_and_data()
             ),
         ] {
             access
-                .set_policy(method, path, effect, access_control::Grantee::All)
+                .set_rule(method, path, effect, access_control::Grantee::All)
                 .await
                 .unwrap();
         }

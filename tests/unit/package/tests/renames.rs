@@ -44,7 +44,7 @@ fn install(
     sandbox: &mut Sandbox,
     releases: &[(String, Vec<u8>, Value)],
 ) -> crate::Result<()> {
-    crate::package::files::install_packages(profile, releases, sandbox)
+    crate::package::install::install_packages(profile, releases, sandbox)
 }
 #[test]
 fn rename_same_version_replaces_files_and_preserves_business_data() {

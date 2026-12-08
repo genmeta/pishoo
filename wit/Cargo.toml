@@ -1,12 +1,11 @@
 [package]
 name = "pishoo-sdk"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Guest bindings for Pishoo WASM identity interfaces"
+description = "Guest bindings and helpers for Pishoo WASM components"
 license = "Apache-2.0"
-repository = "https://github.com/genmeta/pishoo"
 readme = "README.md"
-include = ["/src/pishoo_sdk.rs", "/pishoo.wit", "/README.md", "/Cargo.lock", "/LICENSE"]
+include = ["/src/", "/tests/", "/pishoo.wit", "/deps/", "/README.md", "/Cargo.lock", "/LICENSE"]
 
 [workspace]
 
@@ -14,4 +13,7 @@ include = ["/src/pishoo_sdk.rs", "/pishoo.wit", "/README.md", "/Cargo.lock", "/L
 path = "src/pishoo_sdk.rs"
 
 [dependencies]
+serde = "1"
+serde_json = "1"
+wasip2 = "=1.0.4"
 wit-bindgen = "=0.51.0"

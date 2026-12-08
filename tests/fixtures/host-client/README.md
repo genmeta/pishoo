@@ -1,9 +1,9 @@
 # Host capability acceptance component
 
 Exports standard WASI HTTP incoming-handler and CLI run. Imports the SDK's
-request-identity@0.2.0 tuple getters and standard WASI outgoing HTTP. The HTTP
-handler reports identity or calls /std/native; CLI run checks caller=None and
-writes the native HTTP result to its private /db.
+`pishoo:host@1.0.0` and standard WASI outgoing HTTP. The HTTP handler
+exercises identity, managed databases and managed files, or calls `/std/native`.
+The CLI checks that it has no caller and writes its result through the host DB.
 
 Rebuild from outside the parent integration Cargo configuration:
 

@@ -1,7 +1,4 @@
-use access_control::{
-    ContactPatch, ContactStatus, Effect, Grantee, Method as AccessMethod, NewContact, SubjectId,
-    Visitor,
-};
+use access_control::{Effect, Grantee, Method as AccessMethod, SubjectId, Visitor};
 use http::{Method, StatusCode};
 use serde_json::json;
 
@@ -33,63 +30,43 @@ fn request(
 }
 
 #[tokio::test]
-async fn identity_management_uses_explicit_path_acl_for_verified_delegates() {
+async fn mount_and_listen_remain_owner_only_under_explicit_path_acl() {
     let root = tempfile::tempdir().unwrap();
     let mut server = server(root.path()).await;
-    let local = server.endpoint.local_authority().unwrap();
-    let subject = SubjectId::new("a".repeat(64).as_bytes()).unwrap();
+    let local = server.endpoint.local_authority().unwrap().unwrap();
+    let subject = SubjectId::parse(&"a".repeat(64)).unwrap();
     server.access = Arc::new(
-        access_control::AccessService::load_from_db("sqlite::memory:", local.name(), &subject)
+        crate::test_support::access("sqlite::memory:", local.name(), &subject)
             .await
             .unwrap(),
     );
     let delegate = crate::test_support::identity::endpoint("delegate.name")
         .local_authority()
+        .unwrap()
         .unwrap();
     let stranger = crate::test_support::identity::endpoint("stranger.name")
         .local_authority()
-        .unwrap();
-    let now = chrono::Utc::now().timestamp();
-    server
-        .access
-        .create_contact(NewContact {
-            name: delegate.name().to_owned(),
-            subject_id: subject.clone(),
-            class: "Human".into(),
-            description: "Explicit management delegate".into(),
-            requested_access: Default::default(),
-            offers: Default::default(),
-            created_at: now,
-            updated_at: now,
-            expired_after: i64::MAX,
-        })
-        .await
+        .unwrap()
         .unwrap();
     server
         .access
-        .patch_contact(
-            delegate.name(),
-            ContactPatch::LocalUpdate {
-                status: Some(ContactStatus::Active),
-                alias: None,
-            },
-        )
+        .set_subject(delegate.name(), subject.clone())
         .await
         .unwrap();
-    let app = current_router(&server);
+    let app = fixture_router(&server, Router::new());
     let operations = [
         (Method::GET, "/std/sys/listen", ""),
         (Method::PATCH, "/std/sys/listen", r#"{"listen":"external"}"#),
-        (Method::GET, "/std/sys/mount", ""),
+        (Method::GET, "/std/sys/mount/list", ""),
         (
-            Method::PATCH,
+            Method::PUT,
             "/std/sys/mount",
             r#"{"location":"/delegated","proxy_pass":"127.0.0.1:8080"}"#,
         ),
-        (Method::GET, "/std/sys/pkg/list", ""),
-        (Method::GET, "/std/sys/pkg?name=echo", ""),
-        (Method::POST, "/std/sys/pkg/install", "{}"),
-        (Method::DELETE, "/std/sys/pkg?name=echo", ""),
+        (Method::GET, "/std/sys/package/list", ""),
+        (Method::GET, "/std/sys/package/echo", ""),
+        (Method::POST, "/std/sys/package", "{}"),
+        (Method::DELETE, "/std/sys/package/echo", ""),
     ];
     for (method, path, body) in &operations {
         assert_eq!(
@@ -104,7 +81,7 @@ async fn identity_management_uses_explicit_path_acl_for_verified_delegates() {
     }
     server
         .access
-        .set_policy(
+        .set_rule(
             AccessMethod::Specified(Method::GET),
             "/std/sys/listen",
             Effect::Allow,
@@ -124,7 +101,7 @@ async fn identity_management_uses_explicit_path_acl_for_verified_delegates() {
             .await
             .unwrap()
             .status(),
-        StatusCode::OK
+        StatusCode::FORBIDDEN
     );
     for (method, path, body) in &operations[1..] {
         assert_eq!(
@@ -139,16 +116,16 @@ async fn identity_management_uses_explicit_path_acl_for_verified_delegates() {
     }
     for (method, path) in [
         (Method::PATCH, "/std/sys/listen"),
-        (Method::GET, "/std/sys/mount"),
-        (Method::PATCH, "/std/sys/mount"),
-        (Method::GET, "/std/sys/pkg/list"),
-        (Method::GET, "/std/sys/pkg"),
-        (Method::POST, "/std/sys/pkg/install"),
-        (Method::DELETE, "/std/sys/pkg"),
+        (Method::GET, "/std/sys/mount/list"),
+        (Method::PUT, "/std/sys/mount"),
+        (Method::GET, "/std/sys/package/list"),
+        (Method::GET, "/std/sys/package/echo"),
+        (Method::POST, "/std/sys/package"),
+        (Method::DELETE, "/std/sys/package/echo"),
     ] {
         server
             .access
-            .set_policy(
+            .set_rule(
                 AccessMethod::Specified(method),
                 path,
                 Effect::Allow,
@@ -158,7 +135,10 @@ async fn identity_management_uses_explicit_path_acl_for_verified_delegates() {
             .unwrap();
     }
     for (method, path, body) in &operations[..7] {
-        let expected = if *method == Method::POST {
+        let expected = if path.starts_with("/std/sys/listen") || path.starts_with("/std/sys/mount")
+        {
+            StatusCode::FORBIDDEN
+        } else if *method == Method::POST {
             StatusCode::BAD_REQUEST
         } else {
             StatusCode::OK
@@ -174,11 +154,10 @@ async fn identity_management_uses_explicit_path_acl_for_verified_delegates() {
         );
     }
     let config = crate::setup::load_server_config(&server.profile).unwrap();
-    assert_eq!(config.listen, "external");
-    assert_eq!(config.proxy_locations.len(), 1);
-    assert_eq!(config.proxy_locations[0].location, "/delegated");
+    assert_ne!(config.listen, "external");
+    assert!(config.proxy_locations.is_empty());
     for remote in [None, Some(&stranger)] {
-        let mut forged = request(&local, remote, Method::GET, "/std/sys/pkg/list", "");
+        let mut forged = request(&local, remote, Method::GET, "/std/sys/package/list", "");
         forged
             .extensions_mut()
             .insert(Visitor::new(local.name(), subject.clone()));
@@ -189,7 +168,7 @@ async fn identity_management_uses_explicit_path_acl_for_verified_delegates() {
     }
     server
         .access
-        .set_policy(
+        .set_rule(
             AccessMethod::Specified(Method::GET),
             "/std/sys/listen",
             Effect::Deny,
@@ -217,7 +196,7 @@ async fn identity_management_uses_explicit_path_acl_for_verified_delegates() {
                 &local,
                 Some(&delegate),
                 Method::DELETE,
-                "/std/sys/pkg?name=echo",
+                "/std/sys/package/echo",
                 ""
             ))
             .await

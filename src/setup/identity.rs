@@ -1,0 +1,184 @@
+use std::{
+    fs::{DirBuilder, File},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::Path,
+    time::Duration,
+};
+
+use rusqlite::{Connection, OpenFlags};
+use rustix::fs::{FlockOperation, Mode, OFlags};
+
+use crate::{Error, Result, identity::IdentityProfile};
+
+mod migration;
+mod runtime;
+
+pub(crate) const IDENTITY_DATABASE: &str = ".volume/sys/database";
+pub(crate) const LEGACY_SETTING: &str = ".volume/sys/setting/database";
+
+pub(super) fn has_host_config(profile: &IdentityProfile) -> Result<bool> {
+    // The old config.db marker enables initialization of a disabled database.
+    // Its contents are left on disk, outside the released settings migration.
+    Ok(profile.join(IDENTITY_DATABASE).try_exists()?
+        || profile.join(LEGACY_SETTING).try_exists()?
+        || profile.join("db/config.db").try_exists()?)
+}
+
+pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
+    let database = profile.join(IDENTITY_DATABASE);
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(profile.path())?;
+    let root = real_directory(profile.path())?;
+    rustix::fs::flock(&root, FlockOperation::LockExclusive).map_err(std::io::Error::from)?;
+    if database.try_exists()? {
+        open_config(profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        return finish_legacy_migration(profile, &root, database.parent().unwrap());
+    }
+
+    for name in [".volume", ".volume/sys"] {
+        let path = profile.join(name);
+        match DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => crate::fs::inherit_owner(&real_directory(&path)?, &root.metadata()?)?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                real_directory(&path)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    let sys = database.parent().unwrap();
+    let legacy = profile.join(LEGACY_SETTING).try_exists()?;
+    if !legacy && !migration::legacy_directories(sys)?.is_empty() {
+        return Err(Error::InvalidConfig(
+            "missing legacy settings database".into(),
+        ));
+    }
+    let staged = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o600))
+        .tempfile_in(sys)?;
+    let mut conn = connect(staged.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    let tx = conn.transaction()?;
+    access_control::init_schema(&tx)?;
+    tx.execute_batch(include_str!("sql/identity.sql"))?;
+    if legacy {
+        migration::import(sys, &tx)?;
+    } else {
+        tx.execute_batch(
+            "INSERT INTO access_rule (grantee,method,api,effect,created_at,updated_at) VALUES
+             ('**','POST','/std/contact','allow',unixepoch(),unixepoch()),
+             ('**','GET','/std/acl/review','allow',unixepoch(),unixepoch()),
+             ('*?','GET','/std/acl/permission/list','allow',unixepoch(),unixepoch()),
+             ('*?','GET','/std/profile','allow',unixepoch(),unixepoch());
+             INSERT INTO access_rule (grantee,method,api,effect,created_at,updated_at)
+             VALUES ('*?','GET','/std/acl/review/list','deny',unixepoch(),unixepoch());",
+        )?;
+        tx.execute(
+            "INSERT INTO access_rule (grantee,method,api,effect,created_at,updated_at)
+             VALUES (?1,'GET','/std/acl/review/list','allow',unixepoch(),unixepoch())",
+            [profile.name()],
+        )?;
+    }
+    tx.commit()?;
+    conn.close().map_err(|(_, error)| error)?;
+    crate::fs::inherit_owner(staged.as_file(), &root.metadata()?)?;
+    staged.as_file().sync_all()?;
+
+    staged
+        .persist_noclobber(&database)
+        .map_err(|error| error.error)?;
+    real_directory(sys)?.sync_all()?;
+
+    finish_legacy_migration(profile, &root, sys)
+}
+
+fn finish_legacy_migration(profile: &IdentityProfile, root: &File, sys: &Path) -> Result<()> {
+    let directories = migration::legacy_directories(sys)?;
+    if directories.is_empty() {
+        return Ok(());
+    }
+    let archive = sys.join(".legacy-backup-identity-v1");
+    match DirBuilder::new().mode(0o700).create(&archive) {
+        Ok(()) => real_directory(sys)?.sync_all()?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let folder = real_directory(&archive)?;
+    crate::fs::inherit_owner(&folder, &root.metadata()?)?;
+    // Keep the legacy package catalog in place until every runtime move is
+    // complete. On restart the planner sees only the remaining source files.
+    let moves = runtime::package_moves(profile.path(), sys, &archive)?
+        .into_iter()
+        .chain(
+            directories
+                .into_iter()
+                .map(|name| (sys.join(name), archive.join(name))),
+        );
+    for (from, to) in moves {
+        crate::package::move_identity_resource(
+            root,
+            from.strip_prefix(profile.path())
+                .expect("migration source is inside its identity"),
+            to.strip_prefix(profile.path())
+                .expect("migration target is inside its identity"),
+        )?;
+    }
+    folder.sync_all()?;
+    real_directory(sys)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn open_config(profile: &IdentityProfile, flags: OpenFlags) -> Result<Connection> {
+    for relative in [".volume", ".volume/sys"] {
+        real_directory(&profile.join(relative))?;
+    }
+    let sys = real_directory(&profile.join(".volume/sys"))?;
+    crate::fs::secure_database_files(&sys)?;
+    let conn = connect(&profile.join(IDENTITY_DATABASE), flags)?;
+    require_version(&conn)?;
+    crate::fs::secure_database_files(&sys)?;
+    Ok(conn)
+}
+
+fn require_version(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version != 1 {
+        return Err(Error::InvalidConfig(format!(
+            "unsupported identity database schema {version}"
+        )));
+    }
+    Ok(())
+}
+
+fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
+    if !path.symlink_metadata()?.file_type().is_file() {
+        return Err(Error::InvalidConfig(format!(
+            "{} must be a regular file",
+            path.display()
+        )));
+    }
+    let parent = path.parent().unwrap().canonicalize()?;
+    let conn = Connection::open_with_flags(
+        parent.join(path.file_name().unwrap()),
+        flags | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(Duration::from_millis(3000))?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(conn)
+}
+
+fn real_directory(path: &Path) -> Result<File> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    Ok(File::from(fd))
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/setup/identity.rs"]
+mod tests;

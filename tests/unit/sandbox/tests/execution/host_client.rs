@@ -1,4 +1,4 @@
-//! Real component coverage for tuple identity, standard HTTP, and CLI run.
+//! Real component coverage for WIT 1.0 identity, standard HTTP, and CLI run.
 use serde_json::{Value, json};
 
 use super::*;
@@ -18,7 +18,7 @@ fn endpoint() -> dhttp::Endpoint {
         ));
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = params.self_signed(&key).unwrap();
-    dhttp::Endpoint::new(
+    dhttp::Endpoint::from(
         qbase::endpoint::Endpoint::new(
             name,
             vec![cert.der().clone()],
@@ -38,10 +38,10 @@ pub(super) fn host_lib(directory: &Path) -> Arc<Lib> {
 
 async fn native(endpoint: &dhttp::Endpoint) -> (Arc<access_control::AccessService>, axum::Router) {
     let access = Arc::new(
-        access_control::AccessService::load_from_db(
+        crate::test_support::access(
             "sqlite::memory:",
-            endpoint.name(),
-            &access_control::SubjectId::new("a".repeat(64).as_bytes()).unwrap(),
+            endpoint.name().unwrap(),
+            &access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
         )
         .await
         .unwrap(),
@@ -59,73 +59,22 @@ async fn native(endpoint: &dhttp::Endpoint) -> (Arc<access_control::AccessServic
 }
 
 #[tokio::test]
-async fn service_can_lookup_a_person_without_a_directory_grant() {
-    use sea_orm::ConnectionTrait;
-    use tower::ServiceExt;
-
-    let root = tempfile::tempdir().unwrap();
-    let endpoint = endpoint();
-    let (access, _) = native(&endpoint).await;
-    access
-        .database()
-        .execute_unprepared(
-            "INSERT INTO contacts(name,subject_id,status,created_at,updated_at,expired_after)
-         VALUES('bob.dhttp.net',X'626F62',2,1,2,3)",
-        )
-        .await
-        .unwrap();
-    let owner = access_control::Visitor::new(
-        endpoint.name(),
-        access_control::SubjectId::new("a".repeat(64).as_bytes()).unwrap(),
-    );
-    let profile =
-        dhttp_home::identity::IdentityProfile::try_from(root.path().join("alice")).unwrap();
-    let service = host_lib(&root.path().join("service"));
-    let router = crate::contact::contact_router(
-        std::sync::Arc::new(std::sync::Mutex::new(
-            crate::contact::database(&profile).unwrap(),
-        )),
-        profile,
-        endpoint,
-        access,
-    );
-    let get = |target: &str| {
-        Request::get(target)
-            .extension(owner.clone())
-            .extension(service.clone())
-            .body(axum::body::Body::empty())
-            .unwrap()
-    };
-
-    let person = router
-        .clone()
-        .oneshot(get("/std/contact?name=bob.dhttp.net"))
-        .await
-        .unwrap();
-    assert_eq!(person.status(), 200);
-    let bytes = person.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&bytes).unwrap(),
-        json!({"name":"bob.dhttp.net","status":"active","subject_id":"bob"})
-    );
-    let group = router
-        .oneshot(get("/std/contact?name=alice~%23team"))
-        .await
-        .unwrap();
-    assert_eq!(group.status(), 403);
-}
-
-#[tokio::test]
-async fn wasi_outgoing_sse_uses_idle_deadlines_and_keeps_finite_response_limits() {
+async fn wasi_outgoing_streams_finite_responses_and_respects_idle_deadlines() {
     use wasmtime_wasi_http::WasiHttpHooks;
     let endpoint = endpoint();
-    let (access, _) = native(&endpoint).await;
+    let (_access, _) = native(&endpoint).await;
     tokio::time::pause();
-    for (accept, content_type, large, expected) in [
-        ("text/event-stream", "text/event-stream", false, true),
-        ("text/event-stream", "text/event-stream", true, true),
-        ("text/event-stream;q=0", "text/event-stream", false, false),
-        ("text/event-stream", "application/json", false, false),
+    for (accept, content_type, large, delay, expected) in [
+        ("text/event-stream", "text/event-stream", false, 35, true),
+        ("application/json", "application/json", true, 18, true),
+        (
+            "text/event-stream;q=0",
+            "text/event-stream",
+            false,
+            35,
+            false,
+        ),
+        ("text/event-stream", "application/json", false, 35, false),
     ] {
         let api=axum::Router::new().route("/std/native",axum::routing::get(move || async move {
             let frames=async_stream::stream! {
@@ -136,16 +85,17 @@ async fn wasi_outgoing_sse_uses_idle_deadlines_and_keeps_finite_response_limits(
                 } else {
                     yield Ok::<_,std::io::Error>(http_body::Frame::data(Bytes::from_static(b":\n\n")));
                 }
-                tokio::time::sleep(Duration::from_secs(18)).await;
+                tokio::time::sleep(Duration::from_secs(delay)).await;
                 yield Ok(http_body::Frame::data(Bytes::from_static(b"data: done\n\n")));
             };
             http::Response::builder().header(http::header::CONTENT_TYPE,content_type)
                 .body(axum::body::Body::new(StreamBody::new(Box::pin(frames)))).unwrap()
         }));
         let mut outgoing = Outgoing::Granted {
+            profile: None,
             source: None,
             endpoint: endpoint.clone(),
-            access: access.clone(),
+
             api,
         };
         let request = Request::get("https://~/std/native")
@@ -201,12 +151,6 @@ async fn local_service_admission_uses_the_bound_provider_authorization_declarati
     .unwrap();
     let mut state = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     state.libs.insert(target.id.clone(), target.clone());
-    state
-        .versions
-        .insert((older.id.clone(), "1".into()), older.clone());
-    state
-        .versions
-        .insert((standard.id.clone(), "3".into()), standard.clone());
     let sandbox = Arc::new(std::sync::RwLock::new(state));
     let router = axum::Router::new()
         .fallback(axum::routing::any(|| async { "provider checks grants" }))
@@ -236,7 +180,7 @@ async fn local_service_admission_uses_the_bound_provider_authorization_declarati
             403,
         ),
         (
-            Some(standard),
+            Some(standard.clone()),
             "dev.example.dhttp.net/std/comm/group",
             "GET",
             "genmeta/photo",
@@ -252,10 +196,20 @@ async fn local_service_admission_uses_the_bound_provider_authorization_declarati
             .unwrap();
         request.extensions_mut().insert(dhttp::HandshakeSummary {
             alpn: None,
-            local: Some(endpoint.local_authority().unwrap()),
+            local: Some(endpoint.local_authority().unwrap().unwrap()),
             remote: None,
         });
         request.extensions_mut().insert(endpoint.clone());
+        if provider
+            .as_ref()
+            .is_some_and(|provider| provider.openapi.info.version == "3")
+        {
+            sandbox
+                .write()
+                .unwrap()
+                .libs
+                .insert(standard.id.clone(), standard.clone());
+        }
         request.extensions_mut().insert(sandbox.clone());
         if let Some(provider) = provider {
             let mut source = host_lib(&root.path().join(format!("source-{expected}")));
@@ -272,7 +226,7 @@ async fn local_service_admission_uses_the_bound_provider_authorization_declarati
 }
 
 #[tokio::test]
-async fn identity_v2_is_a_real_component_import_and_anonymous_has_no_caller() {
+async fn host_identity_is_a_real_component_import_and_anonymous_has_no_caller() {
     let root = tempfile::tempdir().unwrap();
     let lib = host_lib(root.path());
     let endpoint = endpoint();
@@ -282,7 +236,7 @@ async fn identity_v2_is_a_real_component_import_and_anonymous_has_no_caller() {
         endpoint.clone(),
         &dhttp::HandshakeSummary {
             alpn: None,
-            local: Some(endpoint.local_authority().unwrap().clone()),
+            local: Some(endpoint.local_authority().unwrap().unwrap().clone()),
             remote: None,
         },
         tasks.clone(),
@@ -296,7 +250,7 @@ async fn identity_v2_is_a_real_component_import_and_anonymous_has_no_caller() {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(
         serde_json::from_slice::<Value>(&bytes).unwrap(),
-        json!({"local":["alice.dhttp.net","a".repeat(64)],"caller":null})
+        json!({"local":["alice.dhttp.net","a".repeat(64)],"caller":null,"delegated":false})
     );
     reaped(&tasks).await;
 }
@@ -306,21 +260,22 @@ async fn local_http_keeps_anonymous_authorization_and_cli_run_uses_native_owner(
     let root = tempfile::tempdir().unwrap();
     let lib = host_lib(root.path());
     let endpoint = endpoint();
-    let (access, api) = native(&endpoint).await;
+    let (_access, api) = native(&endpoint).await;
     let tasks = TaskTracker::new();
     let invocation = Invocation::new(
         lib.clone(),
         endpoint.clone(),
         &dhttp::HandshakeSummary {
             alpn: None,
-            local: Some(endpoint.local_authority().unwrap().clone()),
+            local: Some(endpoint.local_authority().unwrap().unwrap().clone()),
             remote: None,
         },
         tasks.clone(),
         Outgoing::Granted {
+            profile: None,
             source: None,
             endpoint: endpoint.clone(),
-            access: access.clone(),
+
             api: api.clone(),
         },
     )
@@ -339,16 +294,21 @@ async fn local_http_keeps_anonymous_authorization_and_cli_run_uses_native_owner(
         endpoint.clone(),
         tasks.clone(),
         Outgoing::Granted {
+            profile: None,
             source: None,
             endpoint,
-            access,
+
             api,
         },
     )
     .await
     .unwrap();
     assert_eq!(
-        std::fs::read(root.path().join("run-result")).unwrap(),
+        rusqlite::Connection::open(root.path().join("database"))
+            .unwrap()
+            .query_row("SELECT body FROM cli_result", [], |row| row
+                .get::<_, Vec<u8>>(0))
+            .unwrap(),
         b"native response"
     );
     reaped(&tasks).await;
@@ -368,7 +328,7 @@ async fn cli_run_without_outgoing_grant_fails_and_leaves_no_work() {
         .await
         .is_err()
     );
-    assert!(!root.path().join("run-result").exists());
+    assert!(!root.path().join("database").exists());
     reaped(&tasks).await;
 }
 
@@ -382,6 +342,12 @@ async fn host_client_real_dhttp_transport_uses_endpoint_credentials() {
     impl std::fmt::Display for Peer {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("WASI peer")
+        }
+    }
+
+    impl qdns::Publish for Peer {
+        fn publish(&self, _: &mut dyn Iterator<Item = EndpointAddr>) -> qdns::PublishFuture<'_> {
+            Box::pin(std::future::ready(Ok(())))
         }
     }
     impl Resolve for Peer {
@@ -407,32 +373,30 @@ async fn host_client_real_dhttp_transport_uses_endpoint_credentials() {
             None => std::env::remove_var("DHTTP_HOME"),
         }
     });
-    dhttp::DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     qtls::RootCerts::set([qtls::CertificateDer::from(
         std::fs::read(root.path().join("ca.der")).unwrap(),
     )])
     .unwrap();
-    let peer = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(peer.local_addr().unwrap());
-    qprotocol::Dock::global()
-        .add(peer.clone())
-        .unwrap()
+    let peer = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
         .unwrap();
-    let _socket = scopeguard::guard(peer, |peer| {
-        qprotocol::Dock::global().remove(&peer);
-    });
-    dhttp::resolve::Resolver::add(Arc::new(Peer(address)));
-    let endpoint = dhttp::Endpoint::load("alice").await.unwrap();
-    let receiver = dhttp::Endpoint::load("receiver").await.unwrap();
-    let local = endpoint.local_authority().unwrap();
-    let ski = dhttp_home::certificate::extract_dhttp_subject_key_identifier(local.certificates())
+    let address = EndpointAddr::direct(peer.socket().address());
+
+    qdns::NameService::add(Arc::new(Peer(address)));
+    let endpoint = crate::test_support::identity::load("alice").await.unwrap();
+    let receiver = crate::test_support::identity::load("receiver")
+        .await
+        .unwrap();
+    let local = endpoint.local_authority().unwrap().unwrap();
+    let ski = dhttp_identity::identity::extract_dhttp_subject_key_identifier(local.certificates())
         .unwrap();
     let expected_hash = ski.owner_hash().as_str().to_owned();
-    let access = Arc::new(
-        access_control::AccessService::load_from_db(
+    let _access = Arc::new(
+        crate::test_support::access(
             "sqlite::memory:",
-            endpoint.name(),
-            &access_control::SubjectId::new(expected_hash.as_bytes()).unwrap(),
+            endpoint.name().unwrap(),
+            &access_control::SubjectId::parse(&expected_hash).unwrap(),
         )
         .await
         .unwrap(),
@@ -449,7 +413,7 @@ async fn host_client_real_dhttp_transport_uses_endpoint_credentials() {
                     .remote
                     .as_ref()
                     .unwrap();
-                let ski = dhttp_home::certificate::extract_dhttp_subject_key_identifier(
+                let ski = dhttp_identity::identity::extract_dhttp_subject_key_identifier(
                     remote.certificates(),
                 )
                 .unwrap();
@@ -458,9 +422,8 @@ async fn host_client_real_dhttp_transport_uses_endpoint_credentials() {
                 )))
             }),
         )
-        .await
         .unwrap();
-    let _listener = scopeguard::guard(tokio::spawn(listener), |task| task.abort());
+    let _listener = listener;
     let tasks = TaskTracker::new();
     let lib = host_lib(&root.path().join("component-db"));
     let invocation = Invocation::new(
@@ -473,9 +436,10 @@ async fn host_client_real_dhttp_transport_uses_endpoint_credentials() {
         },
         tasks.clone(),
         Outgoing::Granted {
+            profile: None,
             source: None,
             endpoint: endpoint.clone(),
-            access,
+
             api: axum::Router::new(),
         },
     )
@@ -499,7 +463,7 @@ async fn host_client_real_dhttp_transport_uses_endpoint_credentials() {
 async fn granted_http_streams_before_upload_eof_and_checks_local_certificate_sequence() {
     use wasmtime_wasi_http::{RequestOptions, WasiHttpHooks};
     let endpoint = endpoint();
-    let (access, _) = native(&endpoint).await;
+    let (_access, _) = native(&endpoint).await;
     let api = axum::Router::new().route(
         "/echo",
         axum::routing::post(|request: axum::extract::Request| async move {
@@ -507,9 +471,10 @@ async fn granted_http_streams_before_upload_eof_and_checks_local_certificate_seq
         }),
     );
     let mut outgoing = Outgoing::Granted {
+        profile: None,
         source: None,
         endpoint,
-        access,
+
         api,
     };
     let config = || {
@@ -567,7 +532,7 @@ async fn granted_http_streams_before_upload_eof_and_checks_local_certificate_seq
 async fn cli_run_deadline_cancels_and_reaps_the_store_task() {
     let root = tempfile::tempdir().unwrap();
     let endpoint = endpoint();
-    let (access, _) = native(&endpoint).await;
+    let (_access, _) = native(&endpoint).await;
     let api = axum::Router::new().route(
         "/std/native",
         axum::routing::get(|| async { std::future::pending::<&'static str>().await }),
@@ -579,9 +544,10 @@ async fn cli_run_deadline_cancels_and_reaps_the_store_task() {
         endpoint.clone(),
         tasks.clone(),
         Outgoing::Granted {
+            profile: None,
             source: None,
             endpoint,
-            access,
+
             api,
         },
     )
@@ -592,10 +558,10 @@ async fn cli_run_deadline_cancels_and_reaps_the_store_task() {
 }
 
 #[tokio::test]
-async fn outgoing_default_options_preserve_review_wait_and_body_idle_timeout() {
-    use wasmtime_wasi_http::{Error as HttpError, WasiHttpHooks};
+async fn outgoing_respects_review_first_byte_timeout_and_separate_body_idle_timeout() {
+    use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiHttpHooks};
     let endpoint = endpoint();
-    let (access, _) = native(&endpoint).await;
+    let (_access, _) = native(&endpoint).await;
     // SQLite initializes on worker threads; freeze time only after its pool is ready.
     tokio::time::pause();
     let api = axum::Router::new().route(
@@ -608,9 +574,10 @@ async fn outgoing_default_options_preserve_review_wait_and_body_idle_timeout() {
         }),
     );
     let mut outgoing = Outgoing::Granted {
+        profile: None,
         source: None,
         endpoint,
-        access,
+
         api,
     };
     let request = Request::get("https://~/wait")
@@ -621,19 +588,28 @@ async fn outgoing_default_options_preserve_review_wait_and_body_idle_timeout() {
                 .boxed_unsync(),
         )
         .unwrap();
+    let options = RequestOptions {
+        connect_timeout: None,
+        first_byte_timeout: Some(Duration::from_secs(40)),
+        between_bytes_timeout: None,
+    };
+    let started = tokio::time::Instant::now();
     let (mut response, completion) =
-        Box::into_pin(outgoing.send_request(request, None, Box::new(async { Ok(()) })))
+        Box::into_pin(outgoing.send_request(request, Some(options), Box::new(async { Ok(()) })))
             .await
             .unwrap();
+    assert_eq!(started.elapsed().as_secs(), 16);
+    let started = tokio::time::Instant::now();
     assert!(matches!(
         response.body_mut().frame().await,
         Some(Err(HttpError::HttpResponseTimeout))
     ));
+    assert_eq!(started.elapsed().as_secs(), 30);
     Box::into_pin(completion).await.unwrap();
 }
 
 #[tokio::test]
-async fn source_header_is_rebuilt_from_same_identity_direct_lib_extension() {
+async fn caller_service_is_derived_from_the_same_identity_direct_lib_extension() {
     let root = tempfile::tempdir().unwrap();
     let lib = host_lib(root.path());
     let endpoint = endpoint();
@@ -646,7 +622,7 @@ async fn source_header_is_rebuilt_from_same_identity_direct_lib_extension() {
             endpoint.clone(),
             &dhttp::HandshakeSummary {
                 alpn: None,
-                local: Some(endpoint.local_authority().unwrap().clone()),
+                local: Some(endpoint.local_authority().unwrap().unwrap().clone()),
                 remote: None,
             },
             tasks.clone(),
@@ -668,7 +644,7 @@ async fn source_header_is_rebuilt_from_same_identity_direct_lib_extension() {
         assert_eq!(
             value["source"],
             if trusted {
-                json!(source.id)
+                json!("std/comm/group")
             } else {
                 Value::Null
             }
@@ -683,7 +659,7 @@ async fn wasi_outgoing_discards_upstream_source_headers_and_sets_direct_lib() {
     let root = tempfile::tempdir().unwrap();
     let source = host_lib(root.path());
     let endpoint = endpoint();
-    let (access, _) = native(&endpoint).await;
+    let (_access, _) = native(&endpoint).await;
     let expected = source.id.clone();
     let api = axum::Router::new().route(
         "/echo",
@@ -697,9 +673,10 @@ async fn wasi_outgoing_discards_upstream_source_headers_and_sets_direct_lib() {
         }),
     );
     let mut outgoing = Outgoing::Granted {
+        profile: None,
         source: Some(source),
         endpoint,
-        access,
+
         api,
     };
     let request = Request::post("https://~/echo")
@@ -721,7 +698,7 @@ async fn wasi_outgoing_discards_upstream_source_headers_and_sets_direct_lib() {
 }
 
 #[tokio::test]
-async fn local_group_directory_authorization_preserves_original_anonymous_visitor() {
+async fn removed_group_directory_put_cannot_bypass_anonymous_authorization() {
     use tower::ServiceExt;
     let root = tempfile::tempdir().unwrap();
     let mut group = host_lib(root.path());
@@ -754,7 +731,7 @@ async fn local_group_directory_authorization_preserves_original_anonymous_visito
             )
             .extension(dhttp::HandshakeSummary {
                 alpn: None,
-                local: Some(endpoint.local_authority().unwrap().clone()),
+                local: Some(endpoint.local_authority().unwrap().unwrap().clone()),
                 remote: None,
             })
             .body(axum::body::Body::empty())
@@ -763,13 +740,83 @@ async fn local_group_directory_authorization_preserves_original_anonymous_visito
             request.extensions_mut().insert(group.clone());
         }
         let response = api.clone().oneshot(request).await.unwrap();
-        assert_eq!(
-            response.status(),
-            if trusted {
-                http::StatusCode::OK
-            } else {
-                http::StatusCode::FORBIDDEN
-            }
-        );
+        assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn message_file_acl_probe_requires_the_actual_local_service_and_never_runs_the_operation() {
+    use tower::ServiceExt;
+    let root = tempfile::tempdir().unwrap();
+    let endpoint = endpoint();
+    let (access, _) = native(&endpoint).await;
+    let mut source = host_lib(root.path());
+    Arc::get_mut(&mut source).unwrap().id = "dev.genmeta.tech.dhttp.net/std/comm/message".into();
+    let path = "/std/comm/message/zero.ai/file/001";
+    let app = axum::Router::new()
+        .fallback(axum::routing::any(|| async {
+            http::StatusCode::IM_A_TEAPOT
+        }))
+        .layer(axum::middleware::from_fn_with_state(
+            access.clone(),
+            crate::routes::authorize,
+        ));
+    let request = || {
+        Request::head(path)
+            .extension(endpoint.local_authority().unwrap().unwrap())
+            .header("pishoo-check-access", "1")
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    assert_eq!(app.clone().oneshot(request()).await.unwrap().status(), 403);
+    for (effect, expected) in [
+        (access_control::Effect::Allow, 204),
+        (access_control::Effect::Deny, 403),
+    ] {
+        access
+            .set_rule(
+                access_control::Method::Specified(http::Method::HEAD),
+                path,
+                effect,
+                access_control::Grantee::One(endpoint.name().unwrap().into()),
+            )
+            .await
+            .unwrap();
+        let mut check = request();
+        check.extensions_mut().insert(source.clone());
+        assert_eq!(app.clone().oneshot(check).await.unwrap().status(), expected);
+    }
+}
+
+#[tokio::test]
+async fn wasi_outgoing_rejects_signing_and_distinguishes_subject_mismatch() {
+    use wasmtime_wasi_http::{Error, WasiHttpHooks};
+
+    let mut outgoing = Outgoing::Granted {
+        profile: None,
+        source: None,
+        endpoint: endpoint(),
+        api: axum::Router::new(),
+    };
+    for (field, value, certificate) in [
+        ("pishoo-sign-request", "1", false),
+        ("pishoo-expect-subject", "malformed", false),
+        ("pishoo-expect-subject", &"b".repeat(64), true),
+    ] {
+        let request = Request::get("https://~/std/native")
+            .header(field, value)
+            .body(
+                Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
+            .unwrap();
+        let result =
+            Box::into_pin(outgoing.send_request(request, None, Box::new(async { Ok(()) }))).await;
+        if certificate {
+            assert!(matches!(result, Err(Error::TlsCertificateError)));
+        } else {
+            assert!(matches!(result, Err(Error::HttpRequestDenied)));
+        }
     }
 }

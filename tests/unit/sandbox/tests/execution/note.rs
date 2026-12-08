@@ -306,8 +306,7 @@ async fn note_independent_invocations_atomically_compete_for_one_revision() {
 #[ignore = "set PISHOO_NOTE_WASM to an externally built Note component"]
 async fn note_sandbox_mounts_only_its_named_database_directory() {
     let home = tempfile::tempdir().unwrap();
-    let profile =
-        dhttp_home::identity::IdentityProfile::try_from(home.path().join("alice")).unwrap();
+    let profile = crate::identity::IdentityProfile::try_from(home.path().join("alice")).unwrap();
     let bytes =
         std::fs::read(std::env::var_os("PISHOO_NOTE_WASM").expect("set PISHOO_NOTE_WASM")).unwrap();
     std::fs::create_dir_all(profile.join("lib")).unwrap();

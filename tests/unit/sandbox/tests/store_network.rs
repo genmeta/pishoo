@@ -4,14 +4,13 @@ use std::collections::BTreeMap;
 use dhttp::resolve::{EndpointAddr, Family, Resolve, ResolveFuture, Source};
 use futures::{FutureExt, StreamExt};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 use super::*;
 use crate::{
     package::{
-        STORE_NAME, STORE_OWNER, package_metadata,
-        tests::{package_fixture, publisher},
+        STORE_NAME, STORE_OWNER,
+        tests::{package_fixture, packages::release_proof, publisher},
     },
     test_support::credentials,
 };
@@ -21,6 +20,12 @@ struct Peer(EndpointAddr);
 impl std::fmt::Display for Peer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("temporary package store")
+    }
+}
+
+impl qdns::Publish for Peer {
+    fn publish(&self, _: &mut dyn Iterator<Item = EndpointAddr>) -> qdns::PublishFuture<'_> {
+        Box::pin(std::future::ready(Ok(())))
     }
 }
 impl Resolve for Peer {
@@ -43,42 +48,24 @@ async fn store_app_updates_exact_dependencies_through_the_management_api() {
         &[("alice", "alice.dhttp.net"), ("store", "store.dhttp.net")],
         Some((STORE_NAME, STORE_OWNER)),
     );
-    dhttp::DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     qtls::RootCerts::set([qtls::CertificateDer::from(
         std::fs::read(root.path().join("ca.der")).unwrap(),
     )])
     .unwrap();
-    let socket = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(socket.local_addr().unwrap());
-    qprotocol::Dock::global()
-        .add(socket.clone())
+    let socket = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let address = EndpointAddr::direct(socket.socket().address());
+    qdns::NameService::add(Arc::new(Peer(address)));
+    let client = crate::identity::IdentityProfile::try_from(root.path().join("alice"))
         .unwrap()
-        .unwrap();
-    qprotocol::AddressBook::global()
-        .insert_inner(&socket, address)
-        .unwrap();
-    let _socket = scopeguard::guard(socket, |socket| {
-        qprotocol::Dock::global().remove(&socket);
-    });
-    // QUIC does not pair an endpoint with itself. Keep a distinct loopback
-    // binding for the client, with both sockets owned by this isolated test.
-    let outgoing = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let outgoing_address = EndpointAddr::direct(outgoing.local_addr().unwrap());
-    qprotocol::Dock::global()
-        .add(outgoing.clone())
-        .unwrap()
-        .unwrap();
-    qprotocol::AddressBook::global()
-        .insert_inner(&outgoing, outgoing_address)
-        .unwrap();
-    let _outgoing = scopeguard::guard(outgoing, |socket| {
-        qprotocol::Dock::global().remove(&socket);
-    });
-    dhttp::resolve::Resolver::add(Arc::new(Peer(address)));
-    let client = dhttp::Endpoint::load_from(root.path().join("alice"))
+        .load_endpoint()
         .await
         .unwrap();
-    let store = dhttp::Endpoint::load_from(root.path().join("store"))
+    let store = crate::identity::IdentityProfile::try_from(root.path().join("store"))
+        .unwrap()
+        .load_endpoint()
         .await
         .unwrap();
     let signer = publisher("alice.dhttp.net", 'a');
@@ -117,8 +104,7 @@ async fn store_app_updates_exact_dependencies_through_the_management_api() {
                 public,
                 &signer,
             );
-            let package = read_package(&bytes).unwrap();
-            let mut proof = package_metadata(&package).unwrap();
+            let mut proof = release_proof(&bytes);
             let prefix = format!(
                 "/store/v1/packages/{}/versions/{version}",
                 proof["id"].as_str().unwrap()
@@ -126,33 +112,6 @@ async fn store_app_updates_exact_dependencies_through_the_management_api() {
             let download = format!("{prefix}/package.waz");
             proof["download_path"] = download.clone().into();
             proof["status"] = "published".into();
-            proof["author"] = proof["publisher"].clone();
-            proof["author_owner_hash"] = "a".repeat(64).into();
-            proof["dependencies"] = dependencies
-                .iter()
-                .map(|d| {
-                    serde_json::json!({
-                        "author":d["publisher"],"name":d["name"],"version":d["version"],
-                    })
-                })
-                .collect::<Vec<_>>()
-                .into();
-            for key in [
-                "publisher",
-                "kind",
-                "has_lib",
-                "has_app",
-                "entry",
-                "host",
-                "openapi",
-            ] {
-                proof.as_object_mut().unwrap().remove(key);
-            }
-            proof["size"] = bytes.len().into();
-            proof["package_sha256"] = format!("{:x}", Sha256::digest(&bytes)).into();
-            let signature = (&package["signature.json"], ()).0;
-            let envelope: Value = serde_json::from_slice(signature).unwrap();
-            proof["signer_certificates"] = envelope["certificates"].clone();
             files.insert(prefix, serde_json::to_vec(&proof).unwrap());
             files.insert(download, bytes);
         }
@@ -195,24 +154,23 @@ async fn store_app_updates_exact_dependencies_through_the_management_api() {
                 async move { app.oneshot(req.map(axum::body::Body::new)).await }
             }),
         )
-        .await
         .unwrap();
-    let _listener = scopeguard::guard(tokio::spawn(listener), |task| task.abort());
+    let _listener = listener;
     let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
     crate::setup::load_server_config(&profile).unwrap();
     let runtime = Arc::new(WasmRuntime::new().unwrap());
     let sandbox = Arc::new(RwLock::new(Sandbox::new(runtime)));
     let management =
         crate::package::pkg_management_router(profile.clone(), client.clone(), sandbox.clone());
-    let authority = client.local_authority().unwrap();
+    let authority = client.local_authority().unwrap().unwrap();
     let ski =
-        dhttp_home::certificate::extract_dhttp_subject_key_identifier(authority.certificates())
+        dhttp_identity::identity::extract_dhttp_subject_key_identifier(authority.certificates())
             .unwrap();
-    let owner = access_control::SubjectId::new(ski.owner_hash().as_str().as_bytes()).unwrap();
+    let owner = access_control::SubjectId::parse(ski.owner_hash().as_str()).unwrap();
     let request = |name: &str, version: &str| {
         let mut request = http::Request::builder()
             .method(http::Method::POST)
-            .uri("/std/sys/pkg/install")
+            .uri("/std/sys/package")
             .header("content-type", "application/json")
             .body(axum::body::Body::from(
                 serde_json::json!({"author":"alice.dhttp.net","name":name,"version":version})
@@ -221,7 +179,10 @@ async fn store_app_updates_exact_dependencies_through_the_management_api() {
             .unwrap();
         request
             .extensions_mut()
-            .insert(access_control::Visitor::new(client.name(), owner.clone()));
+            .insert(access_control::Visitor::new(
+                client.name().unwrap(),
+                owner.clone(),
+            ));
         request
     };
     for version in ["1.0.0", "2.0.0"] {
@@ -304,10 +265,8 @@ async fn store_app_updates_exact_dependencies_through_the_management_api() {
         "{}",
         String::from_utf8_lossy(&body)
     );
-    assert!(
-        String::from_utf8_lossy(&body)
-            .contains("alice.dhttp.net/other requires alice.dhttp.net/profile@2.0.0")
-    );
+    let conflict: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(conflict["error"]["code"], "dependency_version_conflict");
     assert_eq!(
         crate::package::installed_packages(&profile, None).unwrap(),
         before

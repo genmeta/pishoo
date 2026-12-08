@@ -1,4 +1,4 @@
-//! Real local Lib calls preserve foreground identity and authenticate CLI HTTP.
+//! Real local Lib calls preserve foreground identity.
 use std::path::Path;
 
 use http_body_util::BodyExt;
@@ -41,21 +41,17 @@ async fn dependent_libs_use_standard_local_http_with_real_caller_identity() {
             None => std::env::remove_var("DHTTP_HOME"),
         }
     });
-    dhttp::DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     qtls::RootCerts::set([qtls::CertificateDer::from(
         std::fs::read(root.path().join("ca.der")).unwrap(),
     )])
     .unwrap();
-    let socket = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(socket.local_addr().unwrap());
-    qprotocol::Dock::global()
-        .add(socket.clone())
-        .unwrap()
+    let socket = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
         .unwrap();
-    let _socket = scopeguard::guard(socket, |socket| {
-        qprotocol::Dock::global().remove(&socket);
-    });
-    dhttp::resolve::Resolver::add(Arc::new(PeerResolver(address)));
+    let address = EndpointAddr::direct(socket.socket().address());
+
+    qdns::NameService::add(Arc::new(PeerResolver(address)));
     let project = Path::new(env!("CARGO_MANIFEST_DIR"));
     let profile_repo = std::path::PathBuf::from(
         std::env::var_os("PISHOO_PROFILE_REPO")
@@ -110,10 +106,10 @@ async fn dependent_libs_use_standard_local_http_with_real_caller_identity() {
         .unwrap();
     crate::package::install_lib(&profile, &profile_id, &profile_package, &runtime).unwrap();
     crate::package::install_lib(&profile, &probe_id, &probe, &runtime).unwrap();
-    let mut server = Server::load(profile.clone(), runtime).await.unwrap();
+    let mut server = load_server(profile.clone(), runtime).await.unwrap();
     server
         .access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(Method::GET),
             "/http-probe/call",
             access_control::Effect::Allow,
@@ -123,7 +119,7 @@ async fn dependent_libs_use_standard_local_http_with_real_caller_identity() {
         .unwrap();
     server
         .access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(Method::GET),
             "/profile/profile/context",
             access_control::Effect::Allow,
@@ -137,15 +133,13 @@ async fn dependent_libs_use_standard_local_http_with_real_caller_identity() {
         .listen(
             dhttp::Scope::Loopback.into(),
             tower::service_fn(move |request: http::Request<Body>| {
-                let router = router.read().unwrap().clone();
+                let router = router.clone();
                 async move { router.oneshot(request.map(AxumBody::new)).await }
             }),
         )
-        .await
         .unwrap();
-    let listener = scopeguard::guard(tokio::spawn(listener), |task| task.abort());
     let alice = server.endpoint.clone();
-    let bob = dhttp::Endpoint::load("bob").await.unwrap();
+    let bob = crate::test_support::identity::load("bob").await.unwrap();
     let (status, owner) = call(&alice, "/http-probe/call").await;
     assert_eq!(status, 200);
     assert_eq!(owner["status"], 200);
@@ -160,30 +154,6 @@ async fn dependent_libs_use_standard_local_http_with_real_caller_identity() {
     );
     assert_eq!(visitor["response"]["viewer_name"], "bob.dhttp.net");
     assert_eq!(visitor["response"]["is_owner"], false);
-    crate::sandbox::Sandbox::run(
-        server.sandbox.clone(),
-        alice,
-        server.access.clone(),
-        native_router(&server).layer(axum::middleware::from_fn_with_state(
-            server.access.clone(),
-            authorize,
-        )),
-    )
-    .await;
-    let cli: Value = serde_json::from_slice(
-        &std::fs::read(
-            profile
-                .join("db")
-                .join(probe_id.rsplit('/').next().unwrap())
-                .join("response.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(cli["caller"].is_null());
-    assert_eq!(cli["status"], 200);
-    assert_eq!(cli["response"]["is_owner"], true);
-    assert_eq!(cli["response"]["identity_name"], "alice.dhttp.net");
     server.close().await.unwrap();
     drop(listener);
 }

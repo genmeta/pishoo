@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn runtime_errors_and_warnings_append_to_the_global_error_log() {
     let root = tempfile::tempdir().unwrap();
-    let home = dhttp_home::DhttpHome::for_user_home_dir(root.path());
+    let home = pishoo::identity::IdentityHome::for_user_home_dir(root.path());
     for index in 0..2 {
         tracing::subscriber::with_default(logging(&home).unwrap(), || {
             tracing::error!(identity = "alice", index, "test runtime error");
@@ -14,7 +14,9 @@ fn runtime_errors_and_warnings_append_to_the_global_error_log() {
     let contents = std::fs::read_to_string(&path).unwrap();
     assert_eq!(contents.matches("test runtime error").count(), 2);
     assert_eq!(contents.matches("test runtime warning").count(), 2);
-    assert!(contents.contains("identity=\"alice\""));
+    assert!(contents.contains(&format!(" [error] {}#", std::process::id())));
+    assert!(contents.contains(&format!(" [warn] {}#", std::process::id())));
+    assert!(contents.contains("identity: alice"));
     assert!(!contents.contains('\u{1b}'));
     #[cfg(unix)]
     {
@@ -37,7 +39,7 @@ fn runtime_errors_and_warnings_append_to_the_global_error_log() {
 #[test]
 fn global_error_log_open_failure_is_returned_with_its_path() {
     let root = tempfile::tempdir().unwrap();
-    let home = dhttp_home::DhttpHome::for_user_home_dir(root.path());
+    let home = pishoo::identity::IdentityHome::for_user_home_dir(root.path());
     let path = home.join("log/error.log");
     std::fs::create_dir_all(&path).unwrap();
     let error = match logging(&home) {

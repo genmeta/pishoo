@@ -1,31 +1,20 @@
 use super::*;
 
 #[tokio::test]
-async fn upload_streams_through_a_bounded_writer_and_sends_eof() {
+async fn upload_preserves_data_and_eof() {
     use bytes::Bytes;
     use http_body::Frame;
-    use http_body_util::StreamBody;
-    use tokio::io::AsyncReadExt;
 
     let payload = Bytes::from(vec![42; 128 * 1024]);
     let frames = futures::stream::iter([
         Ok::<_, dhttp::BoxError>(Frame::data(payload.slice(..1024))),
         Ok(Frame::data(payload.slice(1024..))),
     ]);
-    let (mut writer, mut reader) = tokio::io::duplex(1024);
-    let (upload, received) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(
-            upload_body(AxumBody::new(StreamBody::new(frames)), &mut writer),
-            async {
-                let mut received = Vec::new();
-                reader.read_to_end(&mut received).await.unwrap();
-                received
-            }
-        )
-    })
-    .await
-    .unwrap();
-    upload.unwrap();
+    let received = StreamBody::new(request_frames(AxumBody::new(StreamBody::new(frames))))
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     assert_eq!(received, payload);
 }
 
@@ -33,7 +22,6 @@ async fn upload_streams_through_a_bounded_writer_and_sends_eof() {
 async fn upload_rejects_trailers_and_body_errors() {
     use bytes::Bytes;
     use http_body::Frame;
-    use http_body_util::StreamBody;
 
     let mut trailers = http::HeaderMap::new();
     trailers.insert("x-tag", http::HeaderValue::from_static("value"));
@@ -41,22 +29,18 @@ async fn upload_rejects_trailers_and_body_errors() {
         Ok::<_, dhttp::BoxError>(Frame::data(Bytes::from_static(b"before trailers"))),
         Ok(Frame::trailers(trailers)),
     ]);
-    let result = upload_body(
-        AxumBody::new(StreamBody::new(frames)),
-        &mut tokio::io::sink(),
-    )
-    .await;
-    assert!(matches!(result, Err(Error::BadRequest(message)) if message.contains("trailers")));
+    let result = StreamBody::new(request_frames(AxumBody::new(StreamBody::new(frames))))
+        .collect()
+        .await;
+    assert!(matches!(result, Err(error) if error.kind() == std::io::ErrorKind::InvalidData));
 
     let frames = futures::stream::iter([Err::<Frame<Bytes>, dhttp::BoxError>(Box::new(
         std::io::Error::other("source failed"),
     ))]);
-    let result = upload_body(
-        AxumBody::new(StreamBody::new(frames)),
-        &mut tokio::io::sink(),
-    )
-    .await;
-    assert!(matches!(result, Err(Error::Io(_))));
+    let result = StreamBody::new(request_frames(AxumBody::new(StreamBody::new(frames))))
+        .collect()
+        .await;
+    assert!(matches!(result, Err(error) if error.to_string() == "source failed"));
 }
 
 #[test]
@@ -97,6 +81,75 @@ fn outbound_prefix_rejects_invalid_targets() {
             "{incoming}"
         );
     }
+}
+
+#[test]
+fn unsigned_forward_pins_only_a_known_contact() {
+    let expected = "a".repeat(64);
+    let (_dir, profile) = profile_with_bound_contact(&expected);
+    for (target, pin) in [
+        ("bob.dhttp.net:7", Some(expected.as_str())),
+        ("other.dhttp.net", None),
+    ] {
+        let incoming = format!("https://alice.dhttp.net/std/forward/{target}/contact");
+        let (uri, _) = outbound_uri(&incoming.parse().unwrap()).unwrap();
+        let (mut parts, ()) = Request::builder().uri(uri).body(()).unwrap().into_parts();
+        parts
+            .extensions
+            .insert(OwnerHash::try_from("b".repeat(64).as_str()).unwrap());
+        set_target_subject(&mut parts, Some(&profile), None).unwrap();
+        assert_eq!(
+            parts.extensions.get::<OwnerHash>().map(OwnerHash::as_str),
+            pin
+        );
+    }
+}
+
+#[tokio::test]
+async fn duplicate_representation_headers_are_denied_before_forwarding() {
+    let subject = "a".repeat(64);
+    let (_dir, profile) = profile_with_bound_contact(&subject);
+    let endpoint = crate::test_support::identity::endpoint("alice.dhttp.net");
+    // If handling reaches the signed-body reader it returns 400 instead.
+    let body = futures::stream::iter([Err::<bytes::Bytes, _>(std::io::Error::other(
+        "unexpected body read",
+    ))]);
+    let mut request = Request::builder()
+        .uri("/std/forward/bob.dhttp.net/std/contact")
+        .header(signatures::AS, "bob.dhttp.net")
+        .header(signatures::AS, "mallory.dhttp.net")
+        .body(AxumBody::from_stream(body))
+        .unwrap();
+    assert_eq!(request.headers().get_all(signatures::AS).iter().count(), 2);
+    request
+        .extensions_mut()
+        .insert(endpoint.local_authority().unwrap().unwrap());
+    request.extensions_mut().insert(profile);
+    request
+        .extensions_mut()
+        .insert(access_control::Visitor::new(
+            "alice.dhttp.net",
+            access_control::SubjectId::parse(&subject).unwrap(),
+        ));
+    assert_eq!(
+        forward_dhttp(endpoint, request).await.status(),
+        http::StatusCode::FORBIDDEN
+    );
+}
+
+fn profile_with_bound_contact(subject: &str) -> (tempfile::TempDir, IdentityProfile) {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let db =
+        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    db.execute(
+        "INSERT INTO contact (name,subject_id,status,created_at,updated_at)
+         VALUES ('bob.dhttp.net',?1,'active',1,1)",
+        [subject],
+    )
+    .unwrap();
+    (root, profile)
 }
 
 #[tokio::test]

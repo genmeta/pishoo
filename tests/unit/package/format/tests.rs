@@ -2,8 +2,15 @@ use serde_json::json;
 
 use super::*;
 
-fn signed(mut files: PackageFiles) -> Vec<u8> {
+#[path = "candidate.rs"]
+mod candidate;
+
+fn signed(files: PackageFiles) -> Vec<u8> {
     let signer = crate::package::tests::publisher("alice.dhttp.net", 'a');
+    signed_by(files, &signer)
+}
+
+fn signed_by(mut files: PackageFiles, signer: &dhttp::LocalAuthority) -> Vec<u8> {
     let digest = waz_payload(&files).unwrap();
     let modern = files.contains_key("manifest.toml");
     let mut input = if modern {
@@ -156,7 +163,7 @@ fn exact_dependencies_omit_authors_and_reject_malformed_or_ambiguous_names() {
         let metadata = package_metadata(&parsed).unwrap();
         assert_eq!(metadata["dependencies"][0]["name"], "profile");
         assert_eq!(
-            metadata["dependencies"][0].get("publisher").is_some(),
+            metadata["dependencies"][0].get("author").is_some(),
             dependencies[0].get("author").is_some()
         );
         manifest["dependencies"][0]["version"] = "2.0.0".into();

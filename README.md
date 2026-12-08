@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.9.2-1f6feb?style=flat-square" alt="Version 0.9.2">
+  <img src="https://img.shields.io/badge/version-0.9.3--preview.1-1f6feb?style=flat-square" alt="Version 0.9.3-preview.1">
   <img src="https://img.shields.io/badge/Rust-2024-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4c956c?style=flat-square" alt="Apache-2.0 license"></a>
 </p>
@@ -28,15 +28,15 @@ Pishoo takes its name from Pixiu (貔貅), an auspicious creature in ancient Chi
 Pishoo 0.9 uses per-identity SQLite configuration, name-based access control,
 and WASM components. See the [Pishoo documentation](https://docs.dhttp.net/en/docs/core-components/pishoo) for configuration and usage.
 
-The stable **0.9.2** release adds Linux packaging and OCSP startup fixes to
-0.9.2-preview.3. See the [release notes](CHANGELOG.md#092---2026-11-30).
+The local **0.9.3-preview.1** candidate implements signed forwarding, identity appointments and upgradeable communication permissions. Published Pishoo 0.9.2 is its upgrade baseline. [Candidate release notes](CHANGELOG.md#093-preview1---unreleased)
 
 ### Local development build
 
-Dependencies are resolved from Cargo.lock, including the crates.io release of daccess 0.2.0; no sibling checkouts are required. Use Rust 1.97.1, Bun 1.4.2 and Node.js 23.11.0 (the tested tool versions) on PATH, plus a native C/C++ build toolchain, then run:
+Place the matching local `pishoo` and `daccess` source trees in the same parent directory. This candidate's Cargo manifest resolves `../daccess`, whose crate version is 0.2.0. Its working tree supplies `AccessService::auth_scoped` and the resource-based ACL and review routes. The published 0.2.0 crate predates these interfaces. All acceptance builds, including the Linux and compatibility-removal builds, used paired source trees.
+
+A standalone distributable Cargo dependency requires publishing these daccess changes under a new version and updating the host manifest and lockfile, or pinning an accessible revision containing these changes. For the local candidate, use Rust 1.97.1 with a native C/C++ toolchain and run the following from the directory containing the two candidate source trees.
 
 ```sh
-git clone --branch v0.9.2 https://github.com/genmeta/pishoo.git
 cd pishoo
 cargo build --locked -p pishoo --bin pishoo
 cargo test --locked --workspace -- --test-threads=1
@@ -71,18 +71,10 @@ sudo apt update
 sudo apt install pishoo gmutils
 ```
 
-The Linux package runs `pishoo.service` as root. It loads the DHTTP global home
-(default `/etc/dhttp`) and `.dhttp` under each account's actual home from the
-system account database. This supports `/root`, `/home`, `/var/home` and custom
-home locations across distributions. Account discovery uses `getent passwd`
-(NSS), with `/etc/passwd` as the fallback on systems without `getent`.
-
-Each identity keeps its configuration, credentials and data in its original
-directory. New accounts and identities are discovered while the service runs.
-Duplicate normalized identity names are rejected with both paths in the diagnostic.
-Upgrades remove the previous unmodified package-generated single-user override;
-administrator unit files and customized overrides are preserved. Pishoo no longer
-uses `DHTTP_HOME`. No `dhttp` group membership is required.
+The Linux package runs `pishoo.service` as root. By default the service uses
+`~/.dhttp` for the account running it. To host an existing identity home, set
+`DHTTP_HOME` in a systemd service override. For example, use `/etc/dhttp` to
+continue hosting identities already stored there.
 
 #### macOS
 
@@ -143,15 +135,17 @@ and capability changes preserve existing ACL rules and private data. See the
 
 ### Configuration
 
-Database SQL stays with its owning module: related runtime statements use named constants in `sql.rs`; schemas, migrations, and cohesive standalone scripts stay in `sql/`. See the [SQL layout and naming rules](docs/sql.md). Test-only historical schemas remain in `tests/fixtures/`.
+Database SQL stays with its owning module: related runtime statements use named constants in `sql.rs`; schemas and migrations stay under `sql/` (enforced by `tests/repo_layout.rs`). Test-only historical schemas remain in `tests/fixtures/`.
 
-Linux root runs load the DHTTP global home and system accounts' actual `~/.dhttp` directories. Other runs use the current user's home. Listening is stored in `<identity>/.volume/sys/setting/database` as the `setting` key `listen`; an absent key keeps the identity stopped across discovery and restarts. `genmeta listen --id NAME internal` opts in, `all` selects both internal and external scopes, and `genmeta listen --id NAME off` deletes the key after confirmation. Proxy rows use `proxy_location`. Legacy `db/config.db` is preserved but ignored. Current-path setting v1/v2 directories, including SQLite sidecars, are archived before fresh v3 initialization; old listener and proxy settings are not migrated. Valid v3 settings are retained. Endpoint and shared Network lifetimes are unchanged. See [Review implementation](REVIEW-IMPLEMENTATION-2026-10-21.md).
+Listening is stored in `<identity>/.volume/sys/database` as the `setting` key `listen`; an absent key keeps the identity stopped across discovery and restarts. `genmeta listen --id NAME internal` opts in, `all` selects both internal and external scopes, and `genmeta listen --id NAME off` deletes the key after confirmation. Proxy rows use `proxy_location`. Legacy `db/config.db` is preserved but ignored. Valid v3 settings are retained.
 
 Local proxies support HTTP/3 WebSocket extended CONNECT (`:protocol=websocket`, version 13), translating the upstream HTTP/1.1 upgrade into an H3 200 and streaming opaque frames in both directions. Handshake attempts have bounded timeouts; established sessions have no 30-second lifetime limit. All system HTTP routes are reserved under `/std`, including Lib execution for authenticated publisher `std.dhttp.net` at its declared path prefixed with `/std`. Other Libs use `/<name>` plus their declared path; a nonstandard journal declaring `/std/xxxx` is exposed only at `/journal/std/xxxx`. Missing system paths return 404 and unsupported Lib methods return 405 without reaching proxies. Ordinary `/api/*` and `/file/*` belong to configured proxies independently of loaded Libs. Home Assistant and OpenCode can use their native upstream paths.
 
-Database configuration is available over H3 through `GET/PATCH/DELETE /std/sys/listen` and `GET/PATCH/DELETE /std/sys/mount`. These resources and `/std/sys/pkg` operations use daccess's verified caller identity and method/path ACLs; explicitly authorized delegates can manage them without an additional identity-owner restriction. The listen resource returns only `{"listen":"internal"}` and accepts internal/external/all/off. The mount resource returns an array of location/proxy_pass rules; PATCH updates one rule and DELETE requires both query values to match. CLI uses `genmeta mount [--id NAME] [PATH URL]` and `genmeta unmount [--id NAME] PATH URL [--yes]`. Writes are transactional; the running process applies proxy and listen changes automatically.
+Listen and mount management require the verified identity owner. HTTP writes
+commit the desired settings and trigger reconciliation. Use `genmeta mount`
+and `genmeta unmount` to manage proxy destinations from the CLI.
 
-ACL management selects resources through query parameters: `/std/acl/access?api=PATH`, `/std/acl/allow?name=NAME`, `/std/acl/review?id=ID` for expired review deletion, and `/std/acl/status?id=ID`. Review lists use `/std/acl/review/list`; decisions still use `PATCH /std/acl/review` with a JSON body. Local contact submissions require the verified owner; authenticated outbound peer bindings use daccess internally, without contact HTTP PUT. The contact queue stores selected operation snapshots and persists the review ID, verified peer, method and operation path in schema v5, so a historical POST message selection is never reinterpreted as PUT. Pending jobs poll `/std/acl/status?id=ID` rather than replaying business calls. Denial or expiry ends that task without changing the contact relationship.
+ACL management selects resources through query parameters: `/std/acl/access?api=PATH`, `/std/acl/allow?name=NAME`, `/std/acl/review?id=ID` for expired review deletion, and `/std/acl/status?id=ID`. Review lists use `/std/acl/review/list`; decisions still use `PATCH /std/acl/review` with a JSON body. Local contact submissions require the verified workspace owner. A caller authorized to use forwarding can submit through the host’s self-forward route, which authenticates the inner request as that owner. Incoming peer applications remain bound to their authenticated applicant; authenticated outbound peer bindings use daccess internally, without contact HTTP PUT. The contact queue stores selected operation snapshots and persists the review ID, verified peer, method and operation path in schema v5, so a historical POST message selection is never reinterpreted as PUT. Pending jobs poll `/std/acl/status?id=ID` rather than replaying business calls. Denial or expiry ends that task without changing the contact relationship.
 
 `GET /std/acl/permissions` exposes installed Lib declarations. Owner-only PUT and DELETE with `?name=NAME` replace or remove declarations, preserving ACL rules. Package installation, updates, reinstallation, removal and HTTP writes call the same internal `permissions` operation. It receives the caller's SQLite transaction, replaces or deletes declarations, and leaves locking and commit/rollback to that caller; package files and registration retain the existing recovery mechanism. Profile 0.3.0 uses independent profile-field and avatar endpoints; Message 0.2.1 uses PUT for sending, receiving and retrying. Existing POST grants and approvals remain separate and do not authorize PUT.
 
@@ -159,19 +153,41 @@ Startup creates `.volume/sys/{setting,pkg,access,contact}/`, `lib/std/`, `app/`,
 
 Pishoo writes ACL defaults once when it initializes an identity authorization database. Authenticated identities may POST/GET `/std/contact` and GET `/std/acl/status`. Visitors may GET `/std/acl/permissions` and the `nickname`, `avatar`, `introduction`, and `permission` resources under `/std/profile`. GET requests for `/std/contact/list` and `/std/profile/permission/list` require permission from the owner. There is no defaults configuration file or provider exemption during installation. Access is managed in Workspace or with `genmeta access`; restarts and package installation never reapply defaults. ACL rules belong to the identity and are evaluated by path and method independently of package authors. Installation never rejects a package merely because matching rules exist. Uninstallation retains both ACL rules and business data without a backup; after explicit removal, a different signed author can be installed under the same name and the existing path rules continue to apply. Same-name cross-author replacement remains blocked while the old package is installed.
 
+Friend applications use `POST /std/contact/{peer}`. The host derives the applicant and recipient from the authenticated connection. The receiving workspace decides an application with `PATCH /std/contact/requests/{application_id}`, and its applicant can read the receipt at the same URL. Both endpoints accept the original Contact wire format on the collection route. The authenticated permission catalog advertises named Contact resources with the response header `Pishoo-Contact-Resources: 1`.
+
+Communication rules use the canonical short name of the peer or the complete group name in one URL segment, such as `POST /std/comm/message/zero.ai` or `PUT /std/comm/group/usopp.li~%23dev/member/zero.ai`. Full identity names disambiguate reserved literal routes such as `/std/comm/message/history.dhttp.net`. The host normalizes communication paths before dispatch and authorization. File reads and metadata checks have independent GET and HEAD permissions. Within an executing Lib, the host serves those operations on private native files at `/std/file/{id}` with the same range and ETag semantics as the original file reader. An invitation or a friendship grant never confers the ability to speak for the workspace owner.
+
+
 Existing daccess schema v0 databases are backed up through SQLite before the library upgrades them through schema v3. The older 0.8.2 `location_rule_sets/location_rules` format is unsupported and stops startup with the original database preserved; it is never silently replaced with new defaults. Missing, corrupt, incomplete, and unsupported databases are distinguished. Pishoo does not create identity credentials, `server.conf`, or an instance configuration file. Linux packages use `User=root` without setting `DHTTP_HOME`. Existing manual overrides remain authoritative; custom deployments can set them in `/etc/systemd/system/pishoo.service.d/`.
 
 `<identity-home>/<identity>/file/` is the personal file library. It has no static HTTP endpoint; explicit business actions copy verified content into it. `/std/file` is an internal per-Lib storage capability only. Ordinary `/file/*` paths still use configured proxies.
 
-The same-identity DHTTP forwarding route streams request bytes through the native request writer. Request trailers are currently unsupported: declared trailers are rejected before forwarding, and trailers discovered during upload cancel that upload. Response bodies and trailers retain their native streaming behavior.
+Authenticated callers with ACL permission for the forwarding method and path can forward requests using the workspace identity. Forward ACLs use canonical target names and communication resource paths. App HEAD responses include `pishoo-owner-subject` only when the authenticated caller matches the local owner name and subject. For pending approvals, `pishoo-review-hops` identifies the reviewing host by its distance from the browser-facing host, starting at zero. The DHTTP forwarding route streams request bytes through the native request writer. Request trailers are currently unsupported: declared trailers are rejected before forwarding, and trailers discovered during upload cancel that upload. Response bodies and trailers retain their native streaming behavior.
 
 ### Run
 
-Start the development build as the account that owns the identities in `~/.dhttp`. Identities and configuration load at startup; the running process automatically discovers new identities and applies listen and proxy changes. Setting listen to off stops hosting and preserves mounts and business data. Loaded identities require restart or disable/enable to replace certificate/key credentials. Libs load at startup, while online installation/update/removal changes the running Lib collection immediately. SIGHUP requests the existing serial identity/configuration reconciliation. Pishoo checks OCSP proofs for loaded identities every 72 hours. If the system sleeps through a check, Pishoo checks once after it wakes. It validates both the in-memory proof and the actual profile's cache and skips fetching when the longer-lived proof has more than 144 hours remaining, leaving at least one full refresh period after the next check. Within that window, it fetches and validates a response and replaces the existing proof only if its `nextUpdate` is later; equal or shorter lifetimes retain the existing proof. Changed caches are written atomically, and changed credentials refresh TLS registration, DNS publishers, and application outbound credentials. Cache writes and TLS reloads use each loaded identity's actual profile directory, including when a root service hosts identities from other accounts or the global home. A failed refresh logs the identity and reason and retains its previous in-memory credentials; the next attempt is at the next scheduled refresh. Refreshes do not renew expired identity certificates.
+Start the development build as the account that owns the selected identity
+home. The process discovers configured identities at startup. Device user
+changes and successful HTTP configuration writes trigger reconciliation.
+For filesystem changes or local CLI configuration changes, run
+`pishoo reload --pid PID` or use the device reload operation. Both reload
+running packages and reconcile hosting. SIGHUP also refreshes DHTTP and DNS.
+Disabling listening preserves mounts and business data. To load a replacement
+certificate and key, restart the host or disable and re-enable that identity.
 
-Startup skips identities with invalid credentials, including expired certificates, and logs the identity name and reason. Other identities continue loading. A skipped identity is retried by the periodic identity scan. Per-identity configuration, database, Lib and listener failures are logged and retried without stopping healthy identities. When an identity starts, Pishoo fetches an OCSP response if the cached response is missing, invalid, or has 72 hours or less before its next update. The running process checks OCSP every 72 hours. Certificate and key changes require a restart.
+Each listener renews its OCSP proof on a 72-hour schedule, with a 20-minute
+retry after failure. A check that falls due during sleep runs after wakeup.
+The host validates the cached and in-memory proofs and prefers the later
+expiry. It fetches a proof at startup when the cache is missing, invalid
+or within 72 hours of expiry. During renewal it fetches when the best
+valid proof has at most 144 hours remaining. The host writes changes to the
+cache atomically and updates the endpoint's credentials in place.
 
-The `pishoo` executable appends runtime diagnostics to `<identity-home>/log/error.log` (Linux root default `/etc/dhttp/log/error.log`; other runs `~/.dhttp/log/error.log`) and also writes them to stderr. This process-wide log includes shared network diagnostics and identity failures. The default level is `warn`; set `RUST_LOG=debug` for more detail in the same file. New log directories and files use permissions 0700 and 0600 on Unix. Failure to open the log stops startup with a stderr diagnostic. Each listening identity appends request records to its own `log/access.log`, including the timestamp, server and verified peer names (or anonymous), HTTP version, method, path, and response status. These records are written when response headers are ready, independently of `RUST_LOG`; request bodies and query strings are not logged. HTTP 5xx responses and access-log write failures also produce diagnostics in the global `error.log`. Failure to open an identity’s access log fails its listener setup. Per-identity `log/cert.log` remains the certificate-operation history written by gmutils.
+Per-identity loading, configuration and listener failures are logged.
+The next reconciliation can retry the affected identity while healthy
+identities continue serving.
+
+The `pishoo` executable appends Nginx-style runtime diagnostics (`YYYY/MM/DD HH:MM:SS.mmm [level] pid#tid: target: message, key: value`) to `<identity-home>/log/error.log` and also writes them to stderr. This process-wide log includes shared network diagnostics and identity failures. The default level is `warn`; set `RUST_LOG=debug` for more detail in the same file. New log directories and files use permissions 0700 and 0600 on Unix. Failure to open the log stops startup with a stderr diagnostic. Each listening identity appends Nginx-combined style request records (`<peer|-> - [<time>] "<method> <path> <version>" <status> <bytes|-> "<referer|->" "<user-agent|->" <request_time>`) to its own `log/access.log`, recording the verified DHTTP peer identity (or `-` when anonymous) instead of a client IP. Both `error.log` and `access.log` rotate automatically at 10 MiB, keeping up to 5 historical files (`*.1`..`*.5`). Access records are written when response headers are ready, independently of `RUST_LOG`; request bodies and query strings (including `Referer` queries) are not logged. HTTP 5xx responses and access-log write failures also produce diagnostics in the global `error.log`. Failure to open an identity’s access log fails its listener setup. Per-identity `log/cert.log` remains the certificate-operation history written by gmutils.
 
 For an interactive Echo over QUIC, use an already running Pishoo endpoint and a configured local DHTTP identity:
 
@@ -191,7 +207,7 @@ contains only cfg-gated test module declarations, reexports and injection hooks.
 `tests/` also holds CLI integration tests, WASM fixtures and opt-in scripts.
 Diagnostic binaries have an independent, unpublished manifest at
 `tests/tools/Cargo.toml` and are not host example targets. SDK/WIT and release
-tooling remain in `wit/` and `xtask/`. See [test layout](docs/testing-layout.md).
+tooling remain in `wit/` and `xtask/`. Test and SQL layout rules are enforced by `tests/repo_layout.rs`.
 
 Run the normal Rust checks from a release checkout with its registry lockfile:
 
@@ -221,7 +237,7 @@ anonymous authorization rules. Older named clients that omit OCSP must upgrade.
 
 A Lib exports a standard WASI HTTP backend. Package metadata and exact runtime dependencies belong to one manifest. A package may contain a backend, static pages, or both; its OpenAPI describes business APIs and is embedded in the backend component.
 
-Pishoo 0.9.2 ships with `pishoo-sdk` 0.1.0 on crates.io. Rust components can use it to read the verified caller identity, identify a directly calling Lib, and work with signatures. Run `python3 tools/package-sdk.py` to build a verified `.crate` and a standalone archive containing the SDK source, WIT and documentation. See the [SDK guide](wit/README.md).
+Rust components can use the [Pishoo SDK](wit/README.md) for verified identity and signature interfaces. Run `python3 tools/package-sdk.py` to produce a verified SDK `.crate` and a standalone archive containing SDK source, WIT and documentation. The SDK is not yet published to crates.io.
 
 1. Build the WASI HTTP backend and separate browser frontend, with the required package metadata and exact package dependencies.
 2. Use `jade build` to create a signed .waz release locally.
@@ -270,7 +286,7 @@ Access review decisions require an explicit boolean `remember` alongside `id`, `
 
 Pishoo uses daccess 0.2.0 from crates.io in `Cargo.toml`, with the exact resolved package and checksum recorded in `Cargo.lock`. Host compilation and VM testing should use the locked dependencies and matching independently built business packages.
 
-App and Lib developers must distinguish `202 pending_review` from accepted business jobs. See the [approval integration guide](docs/approval-handling.md) for response handling, live waits, timeouts, identity-bound status queries, idempotency and pending-state UI guidance.
+App and Lib developers must distinguish `202 pending_review` from accepted business jobs and keep pending-review requests bound to the authenticated caller and review ID.
 
 ### Local configuration with gmutils
 

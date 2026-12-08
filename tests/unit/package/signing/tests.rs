@@ -138,71 +138,64 @@ fn offline_receipts_bind_historical_time_identity_bytes_and_signer() {
         assert!(verify_receipt(&bad, at).is_err(), "{key}");
     }
     let files = crate::package::read_package(&bytes).unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    check_revocations(&files, directory.path(), &Value::Null, at).unwrap();
+    let (_root, _profile, db) = signing_database();
+    check_revocations(&files, &db, &Value::Null, at).unwrap();
 }
+
+fn signing_database() -> (
+    tempfile::TempDir,
+    crate::identity::IdentityProfile,
+    Connection,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let profile = crate::identity::IdentityProfile::try_from(root.path().join("owner")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let db =
+        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    (root, profile, db)
+}
+
 #[test]
 fn signed_crls_are_cached_and_cannot_be_rolled_back_or_omitted() {
     let (_, bytes, _) = fixture("history", "1.0.0", 'a', &[]);
     let files = crate::package::read_package(&bytes).unwrap();
-    let directory = tempfile::tempdir().unwrap();
+    let (_root, profile, db) = signing_database();
     let now = chrono::Utc::now().timestamp();
     let clean = crate::package::tests::packages::revocation_list(&bytes, 1, false, false);
-    check_revocations(
-        &files,
-        directory.path(),
-        &Value::from(STANDARD.encode(&clean)),
-        now,
-    )
-    .unwrap();
+    check_revocations(&files, &db, &Value::from(STANDARD.encode(&clean)), now).unwrap();
     let revoked = crate::package::tests::packages::revocation_list(&bytes, 2, true, false);
-    assert!(
-        check_revocations(
-            &files,
-            directory.path(),
-            &Value::from(STANDARD.encode(&revoked)),
-            now
+    assert!(check_revocations(&files, &db, &Value::from(STANDARD.encode(&revoked)), now).is_err());
+    assert!(check_revocations(&files, &db, &Value::Null, now).is_err());
+    assert!(check_revocations(&files, &db, &Value::from(STANDARD.encode(&clean)), now).is_err());
+    let (issuer, snapshot, updated): (String, Vec<u8>, i64) = db
+        .query_row(
+            "SELECT issuer_id,crl_der,updated_at FROM code_signing_crl",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .is_err()
-    );
-    assert!(check_revocations(&files, directory.path(), &Value::Null, now).is_err());
-    assert!(
-        check_revocations(
-            &files,
-            directory.path(),
-            &Value::from(STANDARD.encode(&clean)),
-            now
+        .unwrap();
+    assert_eq!(
+        issuer,
+        format!(
+            "{:x}",
+            Sha256::digest(certificates(&files).unwrap()[1].as_ref())
         )
-        .is_err()
     );
+    assert_eq!((snapshot, updated), (revoked, now));
+    assert!(!profile.join("trust").exists());
     let mut tampered = clean;
     *tampered.last_mut().unwrap() ^= 1;
-    assert!(
-        check_revocations(
-            &files,
-            directory.path(),
-            &Value::from(STANDARD.encode(tampered)),
-            now
-        )
-        .is_err()
-    );
-    let fresh = tempfile::tempdir().unwrap();
+    assert!(check_revocations(&files, &db, &Value::from(STANDARD.encode(tampered)), now).is_err());
+    let (_fresh_root, _fresh_profile, fresh) = signing_database();
     let expired = crate::package::tests::packages::revocation_list(&bytes, 3, false, true);
     assert!(
-        check_revocations(
-            &files,
-            fresh.path(),
-            &Value::from(STANDARD.encode(expired)),
-            now
-        )
-        .is_err()
+        check_revocations(&files, &fresh, &Value::from(STANDARD.encode(expired)), now).is_err()
     );
 }
 #[test]
 fn entire_graph_is_rejected_before_installation_and_evidence_is_persisted_atomically() {
     let dir = tempfile::tempdir().unwrap();
-    let profile =
-        dhttp_home::identity::IdentityProfile::try_from(dir.path().join("owner")).unwrap();
+    let profile = crate::identity::IdentityProfile::try_from(dir.path().join("owner")).unwrap();
     crate::setup::load_server_config(&profile).unwrap();
     let mut sandbox = crate::sandbox::Sandbox::new(std::sync::Arc::new(
         crate::sandbox::WasmRuntime::new().unwrap(),
@@ -212,7 +205,7 @@ fn entire_graph_is_rejected_before_installation_and_evidence_is_persisted_atomic
     let mut bad = dep.clone();
     bad.2["signature"] = Value::Null;
     assert!(
-        crate::package::files::install_packages(&profile, &[bad, root.clone()], &mut sandbox)
+        crate::package::install::install_packages(&profile, &[bad, root.clone()], &mut sandbox)
             .is_err()
     );
     assert!(
@@ -223,22 +216,31 @@ fn entire_graph_is_rejected_before_installation_and_evidence_is_persisted_atomic
             .is_empty()
     );
     assert!(!profile.join("app/root").exists() && !profile.join("app/dependency").exists());
-    crate::package::files::install_packages(&profile, &[dep.clone(), root.clone()], &mut sandbox)
+    crate::package::install::install_packages(&profile, &[dep.clone(), root.clone()], &mut sandbox)
         .unwrap();
     let installed = crate::package::installed_packages(&profile, Some(&root.0)).unwrap();
     assert!(installed.get("signature_policy_version").is_none());
     assert_eq!(installed["author_owner_hash"], "a".repeat(64));
     assert_eq!(installed["package_sha256"], root.2["package_sha256"]);
     // Reused dependencies must still pass locally cached signed revocations.
-    let mut revoked = dep;
+    let mut revoked = dep.clone();
     revoked.2["revocation_list"] = STANDARD
         .encode(crate::package::tests::packages::revocation_list(
             &revoked.1, 2, true, false,
         ))
         .into();
     assert!(
-        crate::package::files::install_packages(&profile, &[revoked, root], &mut sandbox).is_err()
+        crate::package::install::install_packages(&profile, &[revoked, root.clone()], &mut sandbox)
+            .is_err()
     );
+    assert!(matches!(
+        crate::package::install::install_packages(&profile, &[dep, root], &mut sandbox),
+        Err(Error::PackagePolicy {
+            code: "signing_certificate_revoked",
+            ..
+        })
+    ));
+    assert!(!profile.join("trust").exists());
     assert_eq!(
         crate::package::installed_packages(&profile, Some("alice.dhttp.net/root")).unwrap(),
         installed
@@ -247,59 +249,36 @@ fn entire_graph_is_rejected_before_installation_and_evidence_is_persisted_atomic
 #[test]
 fn owner_transfer_and_missing_old_evidence_cannot_seed_an_update_from_new_claims() {
     let dir = tempfile::tempdir().unwrap();
-    let profile =
-        dhttp_home::identity::IdentityProfile::try_from(dir.path().join("owner")).unwrap();
+    let profile = crate::identity::IdentityProfile::try_from(dir.path().join("owner")).unwrap();
     crate::setup::load_server_config(&profile).unwrap();
     let mut sandbox = crate::sandbox::Sandbox::new(std::sync::Arc::new(
         crate::sandbox::WasmRuntime::new().unwrap(),
     ));
     let old = fixture("root", "1.0.0", 'a', &[]);
-    crate::package::files::install_packages(&profile, std::slice::from_ref(&old), &mut sandbox)
+    crate::package::install::install_packages(&profile, std::slice::from_ref(&old), &mut sandbox)
         .unwrap();
     let takeover = fixture("root", "2.0.0", 'b', &[]);
-    assert!(crate::package::files::install_packages(&profile, &[takeover], &mut sandbox).is_err());
+    assert!(
+        crate::package::install::install_packages(&profile, &[takeover], &mut sandbox).is_err()
+    );
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute("UPDATE package SET author_owner_hash=NULL,package_sha256=NULL,signer_leaf_fingerprint_sha256=NULL",[]).unwrap();
+    db.execute(
+        "UPDATE package SET author_subject=NULL,package_sha256=NULL,signer_fp=NULL",
+        [],
+    )
+    .unwrap();
     let mut legitimate = fixture("root", "2.0.0", 'a', &[]);
     assert!(
-        crate::package::files::install_packages(&profile, &[legitimate.clone()], &mut sandbox)
+        crate::package::install::install_packages(&profile, &[legitimate.clone()], &mut sandbox)
             .is_err()
     );
     let mut forged = legitimate.clone();
     forged.2["_previous_release"] = old.2.clone();
     forged.2["_previous_release"]["publication_receipt"] = Value::Null;
-    assert!(crate::package::files::install_packages(&profile, &[forged], &mut sandbox).is_err());
+    assert!(crate::package::install::install_packages(&profile, &[forged], &mut sandbox).is_err());
     legitimate.2["_previous_release"] = old.2;
-    crate::package::files::install_packages(&profile, &[legitimate], &mut sandbox).unwrap();
-}
-#[test]
-fn legacy_registry_migration_keeps_evidence_unknown_and_preserves_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let profile =
-        dhttp_home::identity::IdentityProfile::try_from(dir.path().join("owner")).unwrap();
-    crate::setup::load_server_config(&profile).unwrap();
-    let db =
-        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute_batch("DROP TABLE package_operation; DROP TABLE package_capability; DROP TABLE package_root; DROP TABLE package_active; DROP TABLE package_transaction; DROP TABLE package_dependency; DROP TABLE package;")
-        .unwrap();
-    db.execute_batch(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/package/v3/schema.sql"
-    )))
-    .unwrap();
-    db.execute("INSERT INTO package(name,author,version,has_lib,has_app) VALUES('legacy','alice.dhttp.net','1.0.0',0,1)",[]).unwrap();
-    drop(db);
-    crate::setup::load_server_config(&profile).unwrap();
-    let row = crate::package::installed_packages(&profile, Some("alice.dhttp.net/legacy")).unwrap();
-    for key in [
-        "author_owner_hash",
-        "package_sha256",
-        "signer_leaf_fingerprint_sha256",
-    ] {
-        assert!(row[key].is_null());
-    }
-    assert_eq!(row["version"], "1.0.0");
+    crate::package::install::install_packages(&profile, &[legitimate], &mut sandbox).unwrap();
 }
 
 #[test]
@@ -319,13 +298,13 @@ fn actual_jade_signed_bytes_pass_the_same_installation_and_registration_gate() {
     crate::package::tests::packages::sign_publication(&mut proof);
     let root = tempfile::tempdir().unwrap();
     let profile =
-        dhttp_home::identity::IdentityProfile::try_from(root.path().join("installer")).unwrap();
+        crate::identity::IdentityProfile::try_from(root.path().join("installer")).unwrap();
     crate::setup::load_server_config(&profile).unwrap();
     let mut sandbox = crate::sandbox::Sandbox::new(std::sync::Arc::new(
         crate::sandbox::WasmRuntime::new().unwrap(),
     ));
     let id = "developer.dhttp.net/developer-jade-smoke";
-    crate::package::files::install_packages(
+    crate::package::install::install_packages(
         &profile,
         &[(id.into(), bytes, proof.clone())],
         &mut sandbox,
