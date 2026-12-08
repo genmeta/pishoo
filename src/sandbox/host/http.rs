@@ -1,13 +1,18 @@
 //! Standard WASI HTTP through explicitly granted native resources.
 use std::time::Duration;
 
-use ::http::{Request, header};
+use ::http::{HeaderMap, HeaderValue, Request, header};
+use dhttp_identity::{
+    certificate::{CertificateSequence, OwnerHash},
+    identity::extract_dhttp_subject_key_identifier,
+    name::DhttpName,
+};
 use http_body_util::{BodyExt, StreamBody};
-use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiBody, WasiHttpHooks};
 
 use super::super::Outgoing;
+use crate::routes::signatures;
 
 impl WasiHttpHooks for Outgoing {
     fn p2_outgoing_body_buffer_chunks(&mut self) -> usize {
@@ -36,20 +41,21 @@ impl WasiHttpHooks for Outgoing {
         let resources = match self {
             Self::Granted {
                 endpoint,
-                access,
+                profile,
                 api,
                 source,
             } => Some((
                 endpoint.clone(),
-                access.clone(),
+                profile.clone(),
                 api.clone(),
                 source.clone(),
             )),
             Self::Denied => None,
         };
         Box::new(async move {
-            let (endpoint, access, api, source) = resources.ok_or(HttpError::HttpRequestDenied)?;
+            let (endpoint, profile, api, source) = resources.ok_or(HttpError::HttpRequestDenied)?;
             let config = options.unwrap_or_default();
+            let local_name = endpoint.name().ok_or(HttpError::HttpRequestDenied)?;
             if request.uri().scheme_str() != Some("https") {
                 return Err(HttpError::HttpRequestDenied);
             }
@@ -61,27 +67,28 @@ impl WasiHttpHooks for Outgoing {
                 return Err(HttpError::HttpRequestUriInvalid);
             }
             let host = if authority.host() == "~" {
-                endpoint.name().to_owned()
+                local_name.to_owned()
             } else {
-                authority.host().replace('~', dhttp_home::DHTTP_SUFFIX)
+                authority.host().replace('~', DhttpName::SUFFIX)
             };
             let target =
-                dhttp_home::normalize_name(&host).ok_or(HttpError::HttpRequestUriInvalid)?;
+                crate::identity::normalize_name(&host).ok_or(HttpError::HttpRequestUriInvalid)?;
             let canonical = if let Some(sequence) = authority.port() {
                 let sequence = sequence
                     .as_str()
                     .parse::<u64>()
                     .ok()
-                    .and_then(|n| dhttp_home::certificate::CertificateSequence::try_from(n).ok())
+                    .and_then(|n| CertificateSequence::try_from(n).ok())
                     .ok_or(HttpError::HttpRequestUriInvalid)?;
-                if target == endpoint.name() {
-                    let local = endpoint.local_authority().map_err(network_error)?;
-                    let ski = dhttp_home::certificate::extract_dhttp_subject_key_identifier(
-                        local.certificates(),
-                    )
-                    .map_err(|_| HttpError::HttpRequestDenied)?;
+                if target == local_name {
+                    let local = endpoint
+                        .local_authority()
+                        .map_err(network_error)?
+                        .ok_or(HttpError::TlsCertificateError)?;
+                    let ski = extract_dhttp_subject_key_identifier(local.certificates())
+                        .map_err(|_| HttpError::TlsCertificateError)?;
                     if ski.chain().sequence() != sequence {
-                        return Err(HttpError::HttpRequestDenied);
+                        return Err(HttpError::TlsCertificateError);
                     }
                 }
                 format!("{target}:{}", sequence.get())
@@ -99,15 +106,24 @@ impl WasiHttpHooks for Outgoing {
             if request.headers().contains_key(header::TRAILER) {
                 return Err(HttpError::HttpProtocolError);
             }
+            if request.headers().contains_key(signatures::SIGN)
+                || request.headers().contains_key(signatures::AS)
+            {
+                return Err(HttpError::HttpRequestDenied);
+            }
+            let expected = take_control_header(request.headers_mut(), "pishoo-expect-subject")?
+                .map(|value| parse_owner(&value))
+                .transpose()?;
+            signatures::clear(request.headers_mut());
             clean_headers(request.headers_mut());
             let stream_requested = request
                 .headers()
                 .get_all(header::ACCEPT)
                 .iter()
                 .filter_map(|value| value.to_str().ok())
-                .any(accepts_events);
+                .any(crate::routes::accepts_events);
             request.extensions_mut().clear();
-            if target == endpoint.name()
+            if target == local_name
                 && let Some(source) = source
             {
                 request.extensions_mut().insert(source);
@@ -116,12 +132,17 @@ impl WasiHttpHooks for Outgoing {
                 .headers()
                 .get("if-reviewed")
                 .is_some_and(|value| value == "waiting");
-            let deadline =
-                tokio::time::Instant::now() + Duration::from_secs(if waiting { 300 } else { 15 });
+            let connect = timeout(config.connect_timeout, 10, 30);
+            let first = timeout(
+                config.first_byte_timeout,
+                15,
+                if waiting { 300 } else { 30 },
+            );
+            let upload_idle = timeout(config.between_bytes_timeout, 30, 60);
             let (parts, mut body) = request.into_parts();
             let frames = async_stream::try_stream! {
                 let mut bytes = 0usize;
-                while let Some(frame) = tokio::time::timeout_at(deadline, body.frame()).await
+                while let Some(frame) = tokio::time::timeout(upload_idle, body.frame()).await
                     .map_err(|_| HttpError::ConnectionTimeout)? {
                     let frame = frame?;
                     let data = frame.into_data().map_err(|_| HttpError::HttpProtocolError)?;
@@ -135,34 +156,48 @@ impl WasiHttpHooks for Outgoing {
             let request: Request<WasiBody> =
                 Request::from_parts(parts, StreamBody::new(Box::pin(frames)).boxed_unsync());
 
-            let (response, worker) = if target == endpoint.name() {
-                let response = tokio::time::timeout_at(
-                    deadline.min(
-                        tokio::time::Instant::now()
-                            + config
-                                .first_byte_timeout
-                                .unwrap_or(Duration::from_secs(600))
-                                .min(Duration::from_secs(300)),
-                    ),
-                    api.oneshot(request.map(axum::body::Body::new)),
-                )
-                .await
-                .map_err(|_| HttpError::ConnectionTimeout)?
-                .unwrap_or_else(|never| match never {});
+            let (response, worker) = if target == local_name {
+                if let Some(expected) = expected {
+                    let local = endpoint
+                        .local_authority()
+                        .map_err(network_error)?
+                        .ok_or(HttpError::TlsCertificateError)?;
+                    let ski = extract_dhttp_subject_key_identifier(local.certificates())
+                        .map_err(|_| HttpError::TlsCertificateError)?;
+                    if ski.owner_hash() != &expected {
+                        return Err(HttpError::TlsCertificateError);
+                    }
+                }
+                let response =
+                    tokio::time::timeout(first, api.oneshot(request.map(axum::body::Body::new)))
+                        .await
+                        .map_err(|_| HttpError::HttpResponseTimeout)?
+                        .unwrap_or_else(|never| match never {});
                 let response = response.map(|body| {
                     body.map_err(|error| HttpError::InternalError(Some(error.to_string())))
                         .boxed_unsync()
                 });
                 (response, None)
             } else {
-                let current = match access.find_contact_by_name(&target).await {
-                    Ok(contact) => Some(contact),
-                    Err(sea_orm::DbErr::RecordNotFound(_)) => None,
-                    Err(error) => {
-                        return Err(HttpError::InternalError(Some(error.to_string())));
-                    }
-                };
-                let (mut parts, mut body) = request.into_parts();
+                let current = profile
+                    .as_ref()
+                    .map(|profile| crate::contact::bound_subject(profile, &target))
+                    .transpose()
+                    .map_err(|error| HttpError::InternalError(Some(error.to_string())))?
+                    .flatten();
+                let current = current
+                    .as_deref()
+                    .map(OwnerHash::try_from)
+                    .transpose()
+                    .map_err(|_| HttpError::HttpRequestDenied)?;
+                if current
+                    .as_ref()
+                    .zip(expected.as_ref())
+                    .is_some_and(|(bound, expected)| bound != expected)
+                {
+                    return Err(HttpError::TlsCertificateError);
+                }
+                let (mut parts, body) = request.into_parts();
                 parts.headers.insert(
                     header::HOST,
                     parts
@@ -173,68 +208,25 @@ impl WasiHttpHooks for Outgoing {
                         .parse()
                         .map_err(|_| HttpError::HttpRequestUriInvalid)?,
                 );
-                let mut outgoing = endpoint
-                    .from_request(Request::from_parts(parts, dhttp::WndBuf::new(64 * 1024)));
-                if let Some(contact) = current {
-                    let owner = std::str::from_utf8(contact.subject_id.as_bytes())
-                        .ok()
-                        .and_then(|hash| dhttp_home::certificate::OwnerHash::try_from(hash).ok())
-                        .ok_or(HttpError::HttpRequestDenied)?;
-                    outgoing = outgoing.expect_remote_owner_hash(owner);
+                if let Some(owner) = expected.or(current) {
+                    parts.extensions.insert(owner);
                 }
-                let (mut writer, response) = tokio::time::timeout_at(
-                    deadline.min(
-                        tokio::time::Instant::now()
-                            + config
-                                .connect_timeout
-                                .unwrap_or(Duration::from_secs(600))
-                                .min(Duration::from_secs(300)),
-                    ),
-                    outgoing,
+                let (sending, response) = tokio::time::timeout(
+                    connect,
+                    endpoint.exchange(Request::from_parts(parts, body)),
                 )
                 .await
                 .map_err(|_| HttpError::ConnectionTimeout)?
                 .map_err(network_error)?;
                 let upload = wasmtime_wasi::runtime::spawn(async move {
-                    let result = async {
-                        while let Some(frame) = tokio::time::timeout_at(deadline, body.frame())
-                            .await
-                            .map_err(|_| HttpError::ConnectionTimeout)?
-                        {
-                            let frame = frame?;
-                            let data = frame
-                                .into_data()
-                                .map_err(|_| HttpError::HttpProtocolError)?;
-                            tokio::time::timeout_at(deadline, writer.write_all(&data))
-                                .await
-                                .map_err(|_| HttpError::ConnectionTimeout)?
-                                .map_err(|error| {
-                                    HttpError::InternalError(Some(error.to_string()))
-                                })?;
-                        }
-                        tokio::time::timeout_at(deadline, writer.shutdown())
-                            .await
-                            .map_err(|_| HttpError::ConnectionTimeout)?
-                            .map_err(|error| HttpError::InternalError(Some(error.to_string())))
-                    }
-                    .await;
-                    if let Err(error) = result {
-                        tracing::warn!(?error, "WASI DHTTP upload stopped");
+                    if let Err(error) = sending.await {
+                        tracing::warn!(%error, "WASI DHTTP upload stopped");
                     }
                 });
-                let response = tokio::time::timeout_at(
-                    deadline.min(
-                        tokio::time::Instant::now()
-                            + config
-                                .first_byte_timeout
-                                .unwrap_or(Duration::from_secs(600))
-                                .min(Duration::from_secs(300)),
-                    ),
-                    response,
-                )
-                .await
-                .map_err(|_| HttpError::ConnectionTimeout)?
-                .map_err(network_error)?;
+                let response = tokio::time::timeout(first, response)
+                    .await
+                    .map_err(|_| HttpError::HttpResponseTimeout)?
+                    .map_err(network_error)?;
                 (
                     response.map(|body| {
                         body.map_err(|error| HttpError::InternalError(Some(error.to_string())))
@@ -249,30 +241,22 @@ impl WasiHttpHooks for Outgoing {
                     .headers()
                     .get(header::CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| {
-                        value
-                            .split(';')
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .eq_ignore_ascii_case("text/event-stream")
-                    });
+                    .is_some_and(crate::routes::event_stream_content_type);
             let (mut parts, mut body) = response.into_parts();
             clean_headers(&mut parts.headers);
+            let idle = timeout(
+                config.between_bytes_timeout,
+                if streaming { 45 } else { 30 },
+                60,
+            );
             let frames = async_stream::try_stream! {
                 let mut bytes = 0usize;
-                while let Some(frame) = tokio::time::timeout_at(
-                    if streaming {
-                        tokio::time::Instant::now() + config.between_bytes_timeout.unwrap_or(Duration::from_secs(45)).min(Duration::from_secs(60))
-                    } else {
-                        deadline.min(tokio::time::Instant::now() + config.between_bytes_timeout.unwrap_or(Duration::from_secs(15)).min(Duration::from_secs(15)))
-                    },
-                    body.frame()).await
+                while let Some(frame) = tokio::time::timeout(idle, body.frame()).await
                     .map_err(|_| HttpError::HttpResponseTimeout)? {
                     let frame = frame?;
                     if let Some(data) = frame.data_ref() {
                         bytes = bytes.saturating_add(data.len());
-                        if !streaming && bytes > 20 * 1024 * 1024 {
+                        if bytes > 1024 * 1024 * 1024 {
                             Err(HttpError::HttpResponseBodySize(None))?;
                         }
                     }
@@ -295,33 +279,69 @@ impl WasiHttpHooks for Outgoing {
     }
 }
 
-fn accepts_events(value: &str) -> bool {
-    value.split(',').any(|range| {
-        let mut parts = range.split(';');
-        parts
-            .next()
-            .unwrap_or("")
-            .trim()
-            .eq_ignore_ascii_case("text/event-stream")
-            && parts.all(|parameter| {
-                let Some((name, value)) = parameter.trim().split_once('=') else {
-                    return false;
-                };
-                !name.trim().eq_ignore_ascii_case("q")
-                    || value
-                        .trim()
-                        .parse::<f64>()
-                        .is_ok_and(|quality| quality > 0.0 && quality <= 1.0)
-            })
-    })
+fn take_control_header(
+    headers: &mut HeaderMap,
+    name: &'static str,
+) -> Result<Option<HeaderValue>, HttpError> {
+    if headers.get_all(name).iter().count() > 1 {
+        return Err(HttpError::HttpRequestDenied);
+    }
+    Ok(headers.remove(name))
 }
 
-fn network_error(error: dhttp::Error) -> HttpError {
-    if matches!(error, dhttp::Error::RemoteIdentityChanged) {
-        HttpError::HttpRequestDenied
-    } else {
-        HttpError::InternalError(Some(error.to_string()))
+fn parse_owner(value: &HeaderValue) -> Result<OwnerHash, HttpError> {
+    let value = value.to_str().map_err(|_| HttpError::HttpRequestDenied)?;
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(HttpError::HttpRequestDenied);
     }
+    OwnerHash::try_from(value).map_err(|_| HttpError::HttpRequestDenied)
+}
+
+fn timeout(value: Option<Duration>, default: u64, maximum: u64) -> Duration {
+    value
+        .unwrap_or(Duration::from_secs(default))
+        .min(Duration::from_secs(maximum))
+}
+
+// Reserve WASI's TlsCertificateError for DHTTP subject pinning failures.
+// The SDK exposes this specific result as ClientError::TlsSubjectMismatch.
+fn network_error(error: dhttp::Error) -> HttpError {
+    use std::io::ErrorKind;
+    if matches!(error, dhttp::Error::RemoteIdentityChanged) {
+        return HttpError::TlsCertificateError;
+    }
+    // The pinned DHTTP transport carries resolver failures in the QUIC close
+    // reason. Other NoViablePath failures lack this resolver marker.
+    if let dhttp::Error::Quic(source) = &error
+        && source.to_string().contains(", reason: DNS lookup for ")
+    {
+        return HttpError::DnsError {
+            rcode: None,
+            info_code: None,
+        };
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::TimedOut => return HttpError::ConnectionTimeout,
+                ErrorKind::ConnectionRefused => return HttpError::ConnectionRefused,
+                ErrorKind::NotFound => {
+                    return HttpError::DnsError {
+                        rcode: None,
+                        info_code: None,
+                    };
+                }
+                _ => {}
+            }
+        }
+        source = cause.source();
+    }
+    HttpError::InternalError(Some(error.to_string()))
 }
 
 fn clean_headers(headers: &mut ::http::HeaderMap) {
@@ -337,6 +357,9 @@ fn clean_headers(headers: &mut ::http::HeaderMap) {
     }
     for name in [
         "pishoo-source-lib",
+        "pishoo-member-history",
+        "pishoo-stream-response",
+        "pishoo-expect-subject",
         "connection",
         "keep-alive",
         "proxy-connection",

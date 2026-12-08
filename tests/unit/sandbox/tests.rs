@@ -4,9 +4,8 @@ use bytes::Bytes;
 use http::Request;
 use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
-use wasmtime::StoreLimits;
 
-use super::{host::identity, *};
+use super::*;
 use crate::{
     Body,
     package::{
@@ -15,9 +14,6 @@ use crate::{
         validate_lib,
     },
 };
-
-#[path = "tests/versions.rs"]
-mod versions;
 
 #[path = "tests/api.rs"]
 mod api;
@@ -35,18 +31,12 @@ mod store_network;
 pub(crate) fn api_router(sandbox: &Sandbox, endpoint: dhttp::Endpoint) -> axum::Router {
     Sandbox::api_router(
         Arc::new(RwLock::new(Sandbox {
-            versions: sandbox.versions.clone(),
             libs: sandbox.libs.clone(),
             apps: sandbox.apps.clone(),
             runtime: sandbox.runtime.clone(),
             tasks: sandbox.tasks.clone(),
-            dev_libs: HashMap::new(),
         })),
         endpoint.clone(),
-        Arc::new(access_control::AccessService::new(
-            sea_orm::DatabaseConnection::default(),
-            endpoint.name(),
-        )),
         axum::Router::new(),
     )
 }

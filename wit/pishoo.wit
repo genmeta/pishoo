@@ -1,77 +1,299 @@
-package pishoo:sdk;
+package pishoo:host@1.0.0;
 
-world sdk {
-    include identity-v1;
-    include identity-v2;
-    include call-context;
-}
-
-world identity-v1 {
-    import pishoo:identity/request-identity@0.1.0;
-    import pishoo:identity/signatures@0.1.0;
-}
-
-world identity-v2 {
-    import pishoo:identity/request-identity@0.2.0;
-}
-
-world call-context {
-    import pishoo:identity/call-context@0.3.0;
-}
-
-package pishoo:identity@0.1.0 {
-    /// Read-only identity of this invocation, taken from the verified handshake.
-    /// These operations never consult HTTP headers or guest-supplied identity data.
-    interface request-identity {
-        local-name: func() -> string;
-        caller-name: func() -> option<string>;
-        /// Both the normalized name and certificate owner_hash must match.
-        /// Anonymous callers and unavailable certificate identifiers return false.
-        caller-is-owner: func() -> bool;
+interface identity {
+    /// Host-verified cryptographic identity binding human name to 64-char lowercase hex OwnerHash.
+    record principal {
+        name: string,
+        subject: string,
     }
 
-    /// Host operations on DHTTP identity signatures. The signing identity is
-    /// selected by the host from the current Server, never by the guest.
-    interface signatures {
-        variant sign-error {
-            denied,
-            input-too-large,
-            unavailable,
-            failed,
-        }
-
-        variant verify-error {
-            invalid-identity,
-            unknown-identity,
-            no-trusted-certificate,
-            input-too-large,
-            unavailable,
-            failed,
-        }
-
-        /// Sign exactly the supplied bytes with the current Server identity.
-        sign: func(data: list<u8>) -> result<list<u8>, sign-error>;
-
-        /// A valid signature returns true; a mismatched signature returns false.
-        verify: func(signature: list<u8>, data: list<u8>, identity: string) -> result<bool, verify-error>;
+    /// Verified agent acting on behalf of the local identity under an active delegation.
+    record delegated-caller {
+        agent: principal,
+        appointment-id: string,
     }
+
+    /// Authenticated origin of a request forwarded by a local trusted Lib.
+    /// Eliminates illegal `(origin=none, origin-delegated=true)` states and preserves `appointment-id`.
+    variant origin {
+        anonymous,
+        direct(principal),
+        delegated(delegated-caller),
+    }
+
+    /// Direct call originating from another trusted local Lib on the same identity host.
+    record service-caller {
+        /// Canonical package name of the calling local Lib (e.g. "std/comm/group").
+        %package: string,
+        /// Authenticated origin of the triggering request.
+        origin: origin,
+    }
+
+    /// Mutually exclusive caller classification; makes local-service vs owner confusion unrepresentable.
+    variant caller {
+        /// Public unauthenticated HTTP request or background `wasi:cli/run`.
+        anonymous,
+        /// Direct authenticated HTTP/mTLS caller (may equal `local` for self-calls).
+        direct(principal),
+        /// Verified agent operating under an active delegation for `local`.
+        delegated(delegated-caller),
+        /// Direct invocation from another trusted local Lib.
+        local-service(service-caller),
+    }
+
+    /// Immutable invocation context snapshot verified by the host.
+    record context {
+        local: principal,
+        caller: caller,
+    }
+
+    /// Returns the complete host-verified invocation context in a single host call.
+    current: func() -> context;
 }
 
-package pishoo:identity@0.2.0 {
-    /// Verified invocation identity. Tuple order is (name, owner-hash from SKI).
-    /// No HTTP headers or guest-supplied values contribute to these facts.
-    interface request-identity {
-        local: func() -> tuple<string, string>;
-        /// Anonymous HTTP requests and background runs have no caller.
-        caller: func() -> option<tuple<string, string>>;
+interface signatures {
+    use identity.{principal};
+
+    enum algorithm {
+        rsa-pss-sha512,
+        ecdsa-p256-sha256,
+        ecdsa-p384-sha384,
+        ed25519,
     }
+
+    /// Self-describing signature envelope carrying algorithm, signer binding, and certificate sequence.
+    record signature {
+        algorithm: algorithm,
+        signer: principal,
+        /// DHTTP certificate chain sequence number of the signing key.
+        key-sequence: u64,
+        /// Raw cryptographic signature bytes (<= 8192 bytes).
+        bytes: list<u8>,
+    }
+
+    variant sign-error {
+        /// Domain string is empty, > 64 bytes, or contains invalid characters.
+        invalid-domain(string),
+        /// Input data exceeds host limit (1 MiB).
+        input-too-large,
+        /// Host signing operation failed.
+        failed(string),
+    }
+
+    variant verify-error {
+        /// Domain string is empty, > 64 bytes, or contains invalid characters.
+        invalid-domain(string),
+        /// Input data (> 1 MiB) or signature bytes (> 8192 bytes) exceed host limits.
+        input-too-large,
+        /// `signature.signer` does not match the local identity or the active mTLS peer's verified (name, subject).
+        signer-not-present,
+        /// Signature bytes, algorithm, or cryptographic verification failed.
+        invalid-signature,
+    }
+
+    /// Signs `data` with the local identity key using host-enforced domain separation:
+    ///   `b"pishoo.sig.v1\0" || caller_namespace || b"\0" || domain || b"\0" || u64_be(len(data)) || data`
+    /// Prevents cross-Lib and cross-protocol (RFC 9421 / TLS) signature confusion.
+    sign: func(domain: string, data: list<u8>) -> result<signature, sign-error>;
+
+    /// Verifies `signature` over `data` under the executing Lib's own namespace and `domain`
+    /// against the current session's verified trust set (`local` or active mTLS `remote`, matching
+    /// both `name` and `subject`). Returns `ok` only when cryptographically valid.
+    verify: func(domain: string, data: list<u8>, signature: signature) -> result<_, verify-error>;
 }
 
-package pishoo:identity@0.3.0 {
-    /// Host-established direct service identity. Tuple order is full author/package,
-    /// bound owner hash, and executing package version. Installed packages bind
-    /// their verified author. Owner-managed previews bind the execution owner.
-    interface call-context {
-        caller-service: func() -> option<tuple<string, string, string>>;
+interface db {
+    variant value {
+        null-val,
+        integer(s64),
+        real(f64),
+        text(string),
+        blob(list<u8>),
     }
+
+    record row {
+        values: list<value>,
+    }
+
+    record exec-result {
+        rows-affected: u64,
+        last-insert-rowid: s64,
+    }
+
+    /// Explicit transaction lock acquisition mode (eliminates `begin(bool)` trap).
+    enum tx-mode {
+        deferred,
+        immediate,
+    }
+
+    enum constraint-kind {
+        unique,
+        foreign-key,
+        check,
+        not-null,
+        primary-key,
+        other,
+    }
+
+    variant db-error {
+        /// SQLite constraint violation with structured kind and SQLite diagnostic detail.
+        constraint(tuple<constraint-kind, string>),
+        /// Lock contention or connection pool timeout (SQLITE_BUSY / SQLITE_LOCKED).
+        busy,
+        /// SQL syntax error, bad bindings, or invalid statement.
+        invalid-sql(string),
+        /// Statement or PRAGMA blocked by host SQLite authorizer sandbox policy.
+        denied(string),
+        /// Query result exceeded host safety cap (10,000 rows or 16 MiB).
+        result-too-large,
+        /// Backing storage I/O, corruption, or unexpected host error.
+        io-error(string),
+    }
+
+    /// Capability handle bound to one SQLite transaction.
+    /// Automatically rolled back and returned to the pool on drop.
+    /// Finalized exclusively via owned `commit(tx)` / `rollback(tx)` so use-after-close
+    /// is unrepresentable at the WIT ABI and compile-time level.
+    resource transaction {
+        query: func(sql: string, params: list<value>) -> result<list<row>, db-error>;
+        execute: func(sql: string, params: list<value>) -> result<exec-result, db-error>;
+        execute-batch: func(sql: string) -> result<_, db-error>;
+    }
+
+    query: func(sql: string, params: list<value>) -> result<list<row>, db-error>;
+    execute: func(sql: string, params: list<value>) -> result<exec-result, db-error>;
+    execute-batch: func(sql: string) -> result<_, db-error>;
+    begin: func(mode: tx-mode) -> result<transaction, db-error>;
+    /// Consumes the transaction handle and commits atomically.
+    commit: func(tx: transaction) -> result<_, db-error>;
+    /// Consumes the transaction handle and rolls back explicitly.
+    rollback: func(tx: transaction) -> result<_, db-error>;
+}
+
+interface fs {
+    use wasi:io/streams@0.2.12.{input-stream, output-stream};
+
+    enum digest-algorithm {
+        sha256,
+        blake3,
+    }
+
+    record digest {
+        algorithm: digest-algorithm,
+        /// 64-char lowercase hex.
+        hex: string,
+    }
+
+    record upload-state {
+        offset: u64,
+        /// Unix timestamp (seconds) when the unfinished upload expires.
+        expires-at: u64,
+    }
+
+    /// Mutually exclusive lifecycle state; eliminates invalid (ready=true, sha256=none) combinations.
+    variant state {
+        uploading(upload-state),
+        /// Immutable ready object; carries canonical 64-char lowercase hex SHA-256.
+        ready(string),
+    }
+
+    /// Mirrors POSIX `struct stat` for a host-managed object.
+    record file-stat {
+        id: string,
+        scope: string,
+        name: string,
+        media-type: string,
+        size: u64,
+        state: state,
+    }
+
+    /// Spec for `create` (resumable named upload session).
+    record create-spec {
+        scope: string,
+        name: string,
+        media-type: string,
+        size: u64,
+        /// Explicit idempotency key scoped to (namespace, scope).
+        /// `none` always allocates a fresh upload (O_CREAT|O_EXCL semantics);
+        /// `some(k)` returns the existing unfinished upload if parameters match,
+        /// or `conflict` if parameters differ.
+        idempotency-key: option<string>,
+    }
+
+    /// Spec for `open-temp` (Linux O_TMPFILE single-shot atomic ingest).
+    record temp-spec {
+        scope: string,
+        name: string,
+        media-type: string,
+        /// Hard upper bound enforced during `splice-in` (must be <= host global cap 1 GiB).
+        max-size: u64,
+        /// Optional exact length; if set, `splice-in` fails with `invalid` / `too-large` on mismatch.
+        expected-size: option<u64>,
+    }
+
+    /// POSIX errno-inspired orthogonal error set (pure filesystem errors, no HTTP/network leakage).
+    variant fs-error {
+        not-found,                  // ENOENT: missing, expired, or outside (namespace, scope)
+        conflict(string),           // EEXIST / EBUSY: offset mismatch, already ready, concurrent write, key mismatch
+        too-large,                  // EFBIG: exceeds max-size or 1 GiB host cap
+        invalid(string),            // EINVAL: bad argument, invalid range, bad state transition
+        io-error(string),           // EIO: backing storage, SQLite, or stream I/O failure
+    }
+
+    /// Capability handle bound to one object in the caller's namespace (like a Linux fd).
+    /// Uncommitted temp files are automatically unlinked on drop (O_TMPFILE semantics).
+    resource file {
+        /// fstat(2): returns current metadata snapshot.
+        stat: func() -> result<file-stat, fs-error>;
+
+        /// Linux splice(2) inbound: zero-copy drain `src` until EOF into this fd starting at `offset`.
+        /// - For a resumable upload (`create`): verifies `offset == current_offset`, appends bytes
+        ///   under a per-file write lock, rolls back truncated writes on stream error, and transitions
+        ///   to `ready` when `offset == size` (computing/persisting canonical SHA-256).
+        /// - For a temp file (`open-temp`): requires `offset == 0`, streams once into temp file while
+        ///   computing SHA-256 in a single pass, enforces `max-size` / `expected-size`, and marks the
+        ///   temp handle ready for `commit` (still invisible in `identity.db` until `commit`).
+        splice-in: func(src: borrow<input-stream>, offset: u64) -> result<file-stat, fs-error>;
+
+        /// Linux splice(2) outbound: zero-copy stream `[offset, offset + len)` of a ready fd
+        /// into `dst` (observing native host backpressure). Returns bytes written.
+        splice-out: func(dst: borrow<output-stream>, offset: u64, len: u64) -> result<u64, fs-error>;
+
+        /// Linux linkat(2) for O_TMPFILE: atomically moves a completed temp file into `.files/<id>`
+        /// and inserts a `ready` row into `identity.db`. Invalid on non-temp handles or before ingest completes.
+        commit: func() -> result<file-stat, fs-error>;
+
+        /// fs-verity style digest measurement on a ready (or completed temp) fd.
+        /// - `sha256`: returns cached canonical digest in O(1).
+        /// - `blake3`: streams backing file in host memory and returns 64-char lowercase hex.
+        digest: func(algorithm: digest-algorithm) -> result<digest, fs-error>;
+    }
+
+    /// openat(2): opens an existing object strictly matching `(namespace, scope, id)`.
+    open: func(scope: string, id: string) -> result<file, fs-error>;
+
+    /// open(O_CREAT): creates (or idempotently resumes by `idempotency-key`) a resumable upload.
+    /// When `size == 0`, immediately creates a `ready` empty file with empty SHA-256.
+    create: func(spec: create-spec) -> result<file, fs-error>;
+
+    /// open(O_TMPFILE): creates an anonymous temp file under `.files/.tmp/`.
+    /// Invisible to other calls; automatically unlinked if dropped before `commit`.
+    open-temp: func(spec: temp-spec) -> result<file, fs-error>;
+
+    /// stat(2): lightweight metadata lookup strictly matching `(namespace, scope, id)`.
+    stat: func(scope: string, id: string) -> result<file-stat, fs-error>;
+
+    /// Content-addressed cache lookup: returns a `ready` object matching `(namespace, scope, sha256)`,
+    /// if any. Used to avoid re-downloading remote attachments on repeated reads / Range seeks.
+    lookup-ready: func(scope: string, sha256: string) -> result<option<file-stat>, fs-error>;
+
+    /// unlink(2): deletes index row and backing file strictly matching `(namespace, scope, id)`.
+    unlink: func(scope: string, id: string) -> result<_, fs-error>;
+}
+
+world guest {
+    import identity;
+    import signatures;
+    import db;
+    import fs;
 }

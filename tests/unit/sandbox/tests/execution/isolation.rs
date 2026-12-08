@@ -118,6 +118,95 @@ async fn filesystem_grants_are_private_writable_and_hold_the_open_directory() {
     }
 }
 
+#[tokio::test]
+async fn identity_import_keeps_the_wasi_database_preopen() {
+    use wasmtime_wasi::{
+        filesystem::WasiFilesystemCtxView,
+        p2::bindings::filesystem::{
+            preopens::Host,
+            types::{DescriptorFlags, HostDescriptor, OpenFlags, PathFlags},
+        },
+    };
+
+    let component = wat::parse_str(
+        r#"
+        (component
+            (import "pishoo:host/identity@1.0.0" (instance))
+            (import "wasi:http/types@0.2.12" (instance $types
+                (export "incoming-request" (type (sub resource)))
+                (export "response-outparam" (type (sub resource)))
+            ))
+            (alias export $types "incoming-request" (type $request))
+            (alias export $types "response-outparam" (type $response))
+            (core module $guest (func (export "handle") (param i32 i32)))
+            (core instance $guest (instantiate $guest))
+            (func $handle
+                (param "request" (own $request))
+                (param "response-out" (own $response))
+                (canon lift (core func $guest "handle")))
+            (instance $handler (export "handle" (func $handle)))
+            (export "wasi:http/incoming-handler@0.2.12" (instance $handler))
+        )
+    "#,
+    )
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let lib = load(&component, directory.path());
+    std::fs::write(directory.path().join("database"), b"business data").unwrap();
+    let mut table = ResourceTable::new();
+    let mut filesystem = lib.filesystem.clone();
+    let mut view = WasiFilesystemCtxView {
+        ctx: &mut filesystem,
+        table: &mut table,
+    };
+    let directories = Host::get_directories(&mut view).unwrap();
+    let (descriptor, mount) = directories.into_iter().next().unwrap();
+    assert_eq!(mount, "/db");
+    let file = view
+        .open_at(
+            descriptor,
+            PathFlags::empty(),
+            "database".into(),
+            OpenFlags::empty(),
+            DescriptorFlags::READ,
+        )
+        .await
+        .unwrap();
+    assert_eq!(view.read(file, 100, 0).await.unwrap().0, b"business data");
+}
+
+#[test]
+fn profile_database_rename_preserves_committed_wal_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("live");
+    let live = rusqlite::Connection::open(&source).unwrap();
+    live.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE retained(value); INSERT INTO retained VALUES ('from WAL');",
+    )
+    .unwrap();
+    let profile = crate::identity::IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let volume = profile.join(".volume/std/profile");
+    std::fs::create_dir_all(&volume).unwrap();
+    std::fs::copy(&source, volume.join("profile.db")).unwrap();
+    std::fs::copy(root.path().join("live-wal"), volume.join("profile.db-wal")).unwrap();
+
+    Lib::load(
+        Arc::new(WasmRuntime::new().unwrap()),
+        "std.dhttp.net/std/profile".into(),
+        &component(READ),
+        &volume,
+    )
+    .unwrap();
+    assert!(!volume.join("profile.db").exists());
+    let database = rusqlite::Connection::open(volume.join("database")).unwrap();
+    let retained: String = database
+        .query_row("SELECT value FROM retained", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(retained, "from WAL");
+}
+
 #[test]
 fn lib_ids_follow_the_deployment_grammar() {
     let directory = tempfile::tempdir().unwrap();
@@ -220,11 +309,11 @@ async fn root_guest_error_and_cancellation_repair_actual_preopened_directory() {
         let tasks = TaskTracker::new();
         let endpoint = crate::test_support::identity::endpoint("alice.dhttp.net");
         let outgoing = if cancelled {
-            let access = Arc::new(
-                access_control::AccessService::load_from_db(
+            let _access = Arc::new(
+                crate::test_support::access(
                     "sqlite::memory:",
-                    endpoint.name(),
-                    &access_control::SubjectId::new("a".repeat(64).as_bytes()).unwrap(),
+                    endpoint.name().unwrap(),
+                    &access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
                 )
                 .await
                 .unwrap(),
@@ -235,9 +324,10 @@ async fn root_guest_error_and_cancellation_repair_actual_preopened_directory() {
             );
             tokio::time::pause();
             Outgoing::Granted {
+                profile: None,
                 source: None,
                 endpoint: endpoint.clone(),
-                access,
+
                 api,
             }
         } else {

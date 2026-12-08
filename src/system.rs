@@ -8,42 +8,39 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use dhttp_home::DhttpHome;
 use http::{Method, Request, StatusCode, header};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 
-use crate::{Error, Result};
+use crate::{Error, Result, identity::IdentityHome};
 
 mod storage;
 mod users;
 pub(crate) use storage::open;
 
-pub(crate) async fn recover(home: &DhttpHome, db: &Arc<Mutex<Connection>>) -> Result<()> {
-    users::recover(home, &mut *db.lock().await)
+pub(crate) async fn recover(db: &Arc<Mutex<Connection>>) -> Result<()> {
+    users::recover(&mut *db.lock().await)
 }
 
 pub(crate) fn router(
-    home: DhttpHome,
+    home: IdentityHome,
     db: Arc<Mutex<Connection>>,
     commands: mpsc::Sender<&'static str>,
-) -> Router {
+    reconcile_notify: Arc<Notify>,
+) -> Router<Router> {
+    let database = db.clone();
     let handler = move |request: Request<Body>| {
-        let (home, db, commands) = (home.clone(), db.clone(), commands.clone());
+        let (home, db, commands, reconcile_notify) = (
+            home.clone(),
+            db.clone(),
+            commands.clone(),
+            reconcile_notify.clone(),
+        );
         async move {
-            let response = match handle(&home, &db, &commands, request).await {
+            let response = match handle(&home, &db, &commands, &reconcile_notify, request).await {
                 Ok(response) => response,
-                Err(error) => {
-                    if error.status().is_server_error() {
-                        tracing::error!(%error, "system request failed");
-                    }
-                    (
-                        error.status(),
-                        axum::Json(json!({"error":error.to_string()})),
-                    )
-                        .into_response()
-                }
+                Err(error) => crate::error::respond(error),
             };
             let mut response = response;
             response
@@ -55,23 +52,17 @@ pub(crate) fn router(
     Router::new()
         .route("/sys", any(handler.clone()))
         .route("/sys/{*path}", any(handler))
+        .merge(permissions_router(database))
 }
 
 /// Project device authority into the existing permission catalog for administrators.
-pub(crate) fn permissions_router(
-    profile: dhttp_home::identity::IdentityProfile,
-    access: Arc<access_control::AccessService>,
-    database: Arc<Mutex<Connection>>,
-) -> Router {
+fn permissions_router(database: Arc<Mutex<Connection>>) -> Router<Router> {
     use tower::ServiceExt;
 
-    let catalog = crate::routes::capabilities_router(profile).layer(
-        axum::middleware::from_fn_with_state(access, crate::routes::authorize),
-    );
     Router::new().route(
-        "/std/acl/permissions",
-        any(move |request: Request<Body>| {
-            let (catalog, database) = (catalog.clone(), database.clone());
+        "/std/acl/permission/list",
+        any(move |axum::extract::State(catalog): axum::extract::State<Router>, request: Request<Body>| {
+            let database = database.clone();
             async move {
                 let result: Result<Response> = async {
                     if request.method() != Method::GET {
@@ -108,8 +99,10 @@ pub(crate) fn permissions_router(
                         let endpoints = json!({
                             "/sys/version": ["GET"],
                             "/sys/info": ["GET"],
-                            "/sys/admin": ["GET", "POST", "DELETE"],
-                            "/sys/user": ["GET", "POST", "DELETE"],
+                            "/sys/admin/list": ["GET"],
+                            "/sys/admin/{name}": ["PUT", "DELETE"],
+                            "/sys/user/list": ["GET"],
+                            "/sys/user/{name}": ["PUT", "DELETE"],
                             "/sys/reload": ["POST"],
                             "/sys/restart": ["POST"]
                         });
@@ -121,7 +114,7 @@ pub(crate) fn permissions_router(
                             json!({"title":{"en":"System administration","zh-CN":"系统管理"},
                             "endpoints":endpoints,"management":"administrator","members":members})
                         } else {
-                            endpoints
+                            json!({"title":{"en":"System administration","zh-CN":"系统管理"},"endpoints":endpoints})
                         }
                     };
                     let (mut parts, body) = response.into_parts();
@@ -138,8 +131,7 @@ pub(crate) fn permissions_router(
                     Ok(Response::from_parts(parts, Body::from(value.to_string())))
                 }
                 .await;
-                let mut response = result
-                    .unwrap_or_else(|error| (error.status(), error.to_string()).into_response());
+                let mut response = result.unwrap_or_else(crate::error::respond);
                 response
                     .headers_mut()
                     .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -151,17 +143,17 @@ pub(crate) fn permissions_router(
 
 pub(crate) async fn register_host(
     database: &Arc<Mutex<Connection>>,
-    profile: &dhttp_home::identity::IdentityProfile,
+    profile: &crate::identity::IdentityProfile,
     endpoint: &dhttp::Endpoint,
 ) -> Result<()> {
-    if profile.name() != endpoint.name() {
+    if Some(profile.name()) != endpoint.name() {
         return Err(Error::IdentityMismatch);
     }
     let mut db = database.lock().await;
     if storage::device_initialized(&db)? {
         return Ok(());
     }
-    let local = endpoint.local_authority()?;
+    let local = endpoint.local_authority()?.ok_or(Error::MissingHandshake)?;
     let owner = identity(local.name(), local.certificates())?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     storage::register_first_administrator(&tx, &owner)?;
@@ -170,11 +162,11 @@ pub(crate) async fn register_host(
 }
 
 fn identity(name: &str, certificates: &[qtls::CertificateDer<'_>]) -> Result<Visitor> {
-    let ski = dhttp_home::certificate::extract_dhttp_subject_key_identifier(certificates)
+    let ski = dhttp_identity::identity::extract_dhttp_subject_key_identifier(certificates)
         .map_err(|_| Error::Denied)?;
     Ok(Visitor::new(
         name,
-        SubjectId::new(ski.owner_hash().as_str().as_bytes()).map_err(|_| Error::Denied)?,
+        SubjectId::parse(ski.owner_hash().as_str()).map_err(|_| Error::Denied)?,
     ))
 }
 
@@ -182,7 +174,7 @@ fn caller(
     request: &Request<Body>,
     endpoint: &dhttp::Endpoint,
 ) -> Result<(Visitor, Option<Visitor>)> {
-    let local = endpoint.local_authority()?;
+    let local = endpoint.local_authority()?.ok_or(Error::MissingHandshake)?;
     let target = identity(local.name(), local.certificates())?;
     if let Some(handshake) = request.extensions().get::<dhttp::HandshakeSummary>() {
         let local = handshake.local.as_ref().ok_or(Error::MissingHandshake)?;
@@ -214,13 +206,18 @@ fn required<'a>(body: &'a Value, field: &str) -> Result<&'a str> {
 }
 
 fn allow(methods: &'static str) -> Response {
-    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, methods)]).into_response()
+    let mut response = crate::error::respond(Error::MethodNotAllowed);
+    response
+        .headers_mut()
+        .insert(header::ALLOW, http::HeaderValue::from_static(methods));
+    response
 }
 
 async fn handle(
-    home: &DhttpHome,
+    home: &IdentityHome,
     database: &Arc<Mutex<Connection>>,
     commands: &mpsc::Sender<&'static str>,
+    reconcile_notify: &Notify,
     request: Request<Body>,
 ) -> Result<Response> {
     let endpoint = request
@@ -232,39 +229,82 @@ async fn handle(
     let visitor = visitor.ok_or(Error::Denied)?;
     // Recheck after accepting the body so revocation is visible to mutations.
     storage::authorize(&*database.lock().await, &target, &visitor)?;
-    let path = request.uri().path().to_owned();
-    let builtin = matches!(
-        path.as_str(),
-        "/sys/version" | "/sys/info" | "/sys/admin" | "/sys/user" | "/sys/reload" | "/sys/restart"
-    );
-    if !builtin {
-        return Err(Error::RouteNotFound);
-    }
+    crate::routes::signatures::record_authorized(&request)?;
+    let raw_path = request.uri().path();
+    let (path, name, allow_methods) = match raw_path {
+        "/sys/version" | "/sys/info" | "/sys/admin/list" | "/sys/user/list" => {
+            (raw_path, None, "GET")
+        }
+        "/sys/reload" | "/sys/restart" => (raw_path, None, "POST"),
+        _ => {
+            let (root, name) = raw_path
+                .strip_prefix("/sys/admin/")
+                .map(|name| ("/sys/admin", name))
+                .or_else(|| {
+                    raw_path
+                        .strip_prefix("/sys/user/")
+                        .map(|name| ("/sys/user", name))
+                })
+                .ok_or(Error::RouteNotFound)?;
+            (root, Some(storage::canonical(name)?), "PUT, DELETE")
+        }
+    };
+    let path = path.to_owned();
     let method = request.method().clone();
+    let supported = match allow_methods {
+        "GET" => method == Method::GET,
+        "POST" => method == Method::POST,
+        _ => matches!(method, Method::PUT | Method::DELETE),
+    };
+    if !supported {
+        return Ok(allow(allow_methods));
+    }
     let query = request.uri().query().map(str::to_owned);
+    if query.is_some() && path != "/sys/info" {
+        return Err(Error::BadRequest("unexpected query".into()));
+    }
     let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
         .await
         .map_err(|_| {
             Error::BadRequest("system request exceeds 1 MiB or body could not be read".into())
         })?;
-    if query.is_some()
-        && !matches!(
-            (&method, path.as_str()),
-            (&Method::DELETE, "/sys/admin" | "/sys/user")
-        )
-    {
-        return Err(Error::BadRequest("unexpected query".into()));
-    }
-    if method != Method::POST && !bytes.is_empty() {
+    if method != Method::PUT && !bytes.is_empty() {
         return Err(Error::BadRequest("unexpected request body".into()));
+    }
+    let body = if method == Method::PUT {
+        let mut body: Value =
+            serde_json::from_slice(&bytes).map_err(|_| Error::BadRequest("invalid JSON".into()))?;
+        let object = body
+            .as_object_mut()
+            .ok_or_else(|| Error::BadRequest("expected JSON object".into()))?;
+        if object.contains_key("name") {
+            return Err(Error::BadRequest("name is supplied by the path".into()));
+        }
+        object.insert("name".into(), name.as_deref().unwrap().into());
+        body
+    } else {
+        Value::Null
+    };
+    if path == "/sys/user" && method == Method::PUT {
+        let root = dhttp::DHTTP_ROOT_CA_DER;
+        let user = users::NewUser::parse(home, &body, root)?;
+        {
+            let db = database.lock().await;
+            storage::authorize(&db, &target, &visitor)?;
+            if user.existing(home, &db)? {
+                return Ok(axum::Json(user.result(false)).into_response());
+            }
+        }
+        let stage = user.stage(home, root).await?;
+        let mut db = database.lock().await;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        storage::authorize(&tx, &target, &visitor)?;
+        let result = user.publish(home, tx, stage)?;
+        reconcile_notify.notify_one();
+        return Ok(axum::Json(result).into_response());
     }
     let mut db = database.lock().await;
     storage::authorize(&db, &target, &visitor)?;
-    let body = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).map_err(|_| Error::BadRequest("invalid JSON".into()))?
-    };
     let value = match path.as_str() {
         "/sys/version" => {
             if method != Method::GET {
@@ -276,74 +316,58 @@ async fn handle(
             if method != Method::GET {
                 return Ok(allow("GET"));
             }
-            json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"identity":target.name()})
+            let mut info = json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"identity":target.name()});
+            for (key, fields) in form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes()) {
+                if key != "include" {
+                    return Err(Error::BadRequest("unexpected info query".into()));
+                }
+                for field in fields.split(',') {
+                    match field {
+                        "administrators" | "admins" => info[field] = administrators(&db)?,
+                        "users" => info[field] = managed_users(&db, home)?,
+                        _ => return Err(Error::BadRequest("unknown info field".into())),
+                    }
+                }
+            }
+            info
         }
-        "/sys/admin" => match method {
-            Method::GET => {
-                let rows = db
-                    .prepare("SELECT name,subject_id FROM administrator ORDER BY name")?
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                Value::Array(rows.into_iter().map(|(name,subject)| json!({"name":name,"subject_id":String::from_utf8_lossy(&subject)})).collect())
-            }
-            Method::POST => {
-                let object = body
-                    .as_object()
-                    .ok_or_else(|| Error::BadRequest("admin requires a JSON object".into()))?;
-                if object
-                    .keys()
-                    .any(|k| !matches!(k.as_str(), "name" | "subject_id"))
-                {
-                    return Err(Error::BadRequest("unknown administrator field".into()));
+        "/sys/admin/list" => json!({"items":administrators(&db)?}),
+        "/sys/user/list" => json!({"items":managed_users(&db, home)?}),
+        "/sys/admin" => {
+            let name = name.as_deref().unwrap();
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            storage::authorize(&tx, &target, &visitor)?;
+            if method == Method::DELETE {
+                let removing_last = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM administrator WHERE name=?1) AND (SELECT count(*) FROM administrator)=1",
+                    [name], |row| row.get::<_, bool>(0),
+                )?;
+                if removing_last {
+                    return Err(storage::conflict("last_administrator_required"));
                 }
-                let name = storage::canonical(required(&body, "name")?)?;
-                let subject = required(&body, "subject_id")?;
-                if subject.len() != 64
-                    || !subject
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
-                    return Err(Error::BadRequest(
-                        "subject_id must be a lowercase certificate owner hash".into(),
-                    ));
-                }
-                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                storage::authorize(&tx, &target, &visitor)?;
-                storage::put_admin(&tx, &name, subject.as_bytes())?;
+                tx.execute("DELETE FROM administrator WHERE name=?1", [name])?;
                 tx.commit()?;
-                json!({"name":name})
+                return Ok(StatusCode::NO_CONTENT.into_response());
             }
-            Method::DELETE => {
-                let name = delete_name(query.as_deref())?;
-                db.execute("DELETE FROM administrator WHERE name=?1", [&name])?;
-                json!({"name":name,"deleted":true})
+            if body
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|key| !matches!(key.as_str(), "name" | "subject_id"))
+            {
+                return Err(Error::BadRequest("unknown administrator field".into()));
             }
-            _ => return Ok(allow("GET, POST, DELETE")),
-        },
-        "/sys/user" => match method {
-            Method::GET => {
-                let mut rows = db
-                    .prepare("SELECT name,phase FROM managed_user ORDER BY name")?
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()?;
-                for profile in crate::server::local_profiles(home)? {
-                    rows.entry(profile.name().to_owned())
-                        .or_insert_with(|| "active".into());
-                }
-                Value::Array(
-                    rows.into_iter()
-                        .map(|(name, phase)| json!({"name":name,"phase":phase}))
-                        .collect(),
-                )
-            }
-            Method::POST => {
-                users::create(home, &mut db, body, dhttp::trust::DHTTP_ROOT_CA_DER).await?
-            }
-            Method::DELETE => users::delete(home, &mut db, &delete_name(query.as_deref())?).await?,
-            _ => return Ok(allow("GET, POST, DELETE")),
-        },
+            let subject = required(&body, "subject_id")?;
+            SubjectId::parse(subject).map_err(|error| Error::BadRequest(error.to_string()))?;
+            storage::put_admin(&tx, name, subject)?;
+            tx.commit()?;
+            json!({"name":name,"subject_id":subject})
+        }
+        "/sys/user" => {
+            users::delete(home, &mut db, name.as_deref().unwrap()).await?;
+            reconcile_notify.notify_one();
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
         "/sys/reload" | "/sys/restart" => {
             if method != Method::POST {
                 return Ok(allow("POST"));
@@ -385,15 +409,50 @@ async fn handle(
     Ok(axum::Json(value).into_response())
 }
 
-fn delete_name(query: Option<&str>) -> Result<String> {
-    let query = query.ok_or_else(|| Error::BadRequest("name query is required".into()))?;
-    let fields = form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>();
-    if fields.len() != 1 || fields[0].0 != "name" {
-        return Err(Error::BadRequest(
-            "exactly one name query is required".into(),
-        ));
+fn administrators(db: &Connection) -> Result<Value> {
+    let rows = db
+        .prepare("SELECT name,subject_id FROM administrator ORDER BY name")?
+        .query_map([], |row| {
+            Ok(json!({"name":row.get::<_,String>(0)?,"subject_id":row.get::<_,String>(1)?}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.into())
+}
+
+fn managed_users(db: &Connection, home: &IdentityHome) -> Result<Value> {
+    let mut rows = db
+        .prepare("SELECT name,subject_id,phase FROM managed_user ORDER BY name")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
+    for profile in crate::server::local_profiles(home)? {
+        if !rows.contains_key(profile.name()) {
+            use qtls::PemObject;
+            let certificates = std::fs::read(profile.cert_path()).and_then(|pem| {
+                qtls::CertificateDer::pem_slice_iter(&pem)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(std::io::Error::other)
+            });
+            if let Some(subject) = certificates
+                .ok()
+                .and_then(|chain| identity(profile.name(), &chain).ok())
+            {
+                rows.insert(
+                    profile.name().to_owned(),
+                    (subject.subject_id().as_str().to_owned(), "active".into()),
+                );
+            }
+        }
     }
-    storage::canonical(&fields[0].1)
+    Ok(Value::Array(
+        rows.into_iter()
+            .map(|(name, (subject, phase))| json!({"name":name,"subject_id":subject,"phase":phase}))
+            .collect(),
+    ))
 }
 
 #[cfg(test)]

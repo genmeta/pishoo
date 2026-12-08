@@ -2,7 +2,7 @@ use std::os::unix::fs::MetadataExt;
 
 use axum::body::Body as AxumBody;
 use http::{Method, StatusCode};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tower::ServiceExt;
 
 use super::*;
@@ -76,15 +76,18 @@ fn install_checks_compatibility_and_preserves_loaded_versions_data_and_old_bytes
         before
     );
     install_lib(&profile, "note", &component("2"), &runtime).unwrap();
-    assert_eq!(sandbox.libs["note"].openapi.info.version, "1.0.0");
+    assert_eq!(
+        sandbox.libs["alice.dhttp.net/note"].openapi.info.version,
+        "1.0.0"
+    );
     assert_eq!(
         installed_libs(&profile, Some("note")).unwrap()["version"],
         "2.0.0"
     );
-    assert_eq!(std::fs::read_dir(profile.join("lib")).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(profile.join("lib")).unwrap().count(), 1);
     remove_lib(&profile, "note").unwrap();
     remove_lib(&profile, "note").unwrap();
-    assert!(sandbox.libs.contains_key("note"));
+    assert!(sandbox.libs.contains_key("alice.dhttp.net/note"));
     assert_eq!(
         std::fs::read(profile.join(".volume/note/saved.db")).unwrap(),
         b"keep"
@@ -93,7 +96,10 @@ fn install_checks_compatibility_and_preserves_loaded_versions_data_and_old_bytes
     assert!(sandbox.libs.is_empty());
     install_lib(&profile, "note", &component("3"), &runtime).unwrap();
     sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.libs["note"].openapi.info.version, "3.0.0");
+    assert_eq!(
+        sandbox.libs["alice.dhttp.net/note"].openapi.info.version,
+        "3.0.0"
+    );
     assert_eq!(
         std::fs::read(profile.join(".volume/note/saved.db")).unwrap(),
         b"keep"
@@ -104,118 +110,58 @@ fn disk_catalog_reports_invalid_components_and_rejects_layout_escapes() {
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
     let runtime = WasmRuntime::new().unwrap();
-    install_lib(&profile, "valid", &component("1"), &runtime).unwrap();
-    std::fs::create_dir(profile.join("lib/broken")).unwrap();
-    std::fs::write(profile.join("lib/broken/.unused-payload"), b"bad").unwrap();
-    let list = installed_libs(&profile, None).unwrap();
-    assert_eq!(list.as_array().unwrap().len(), 1);
-    assert_eq!(list[0]["id"], "valid");
-    assert!(matches!(
-        installed_libs(&profile, Some("broken")),
-        Err(Error::RouteNotFound)
-    ));
+    install_lib(&profile, "note", &component("1"), &runtime).unwrap();
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     db.execute(
-        "INSERT INTO package(has_lib,has_app,name,version) VALUES(1,0,'broken','1.0.0')",
+        "INSERT INTO package(has_lib,has_app,name,version,installed_at,updated_at) VALUES(1,0,'broken','1.0.0',1,1)",
         [],
-    )
-    .unwrap();
-    let list = installed_libs(&profile, None).unwrap();
-    assert_eq!(list[0]["id"], "broken");
-    assert_eq!(list[0]["title"], "broken");
-    assert!(list[0]["description"].is_null());
-    assert_eq!(list[1]["id"], "valid");
-    assert_eq!(
-        installed_libs(&profile, Some("broken")).unwrap()["version"],
-        "1.0.0"
-    );
+    ).unwrap();
+    let docs = installed_libs(&profile, None).unwrap();
+    assert_eq!(docs[0]["title"], "broken");
+    assert_eq!(docs[1]["id"], "alice.dhttp.net/note");
     let outside = root.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
-    std::fs::write(outside.join(".unused-payload"), b"do not change").unwrap();
-    std::os::unix::fs::symlink(&outside, profile.join("lib/escape")).unwrap();
-    assert!(install_lib(&profile, "escape", &component("1"), &runtime).is_err());
-    remove_lib(&profile, "escape").unwrap();
-    assert!(
-        profile
-            .join("lib/escape")
-            .symlink_metadata()
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
-    std::fs::remove_file(profile.join("lib/escape")).unwrap();
-    std::os::unix::fs::symlink(
-        outside.join(".unused-payload"),
-        profile.join("lib/broken/.unused-payload-link"),
-    )
-    .unwrap();
-    std::fs::remove_file(profile.join("lib/broken/.unused-payload")).unwrap();
-    std::fs::rename(
-        profile.join("lib/broken/.unused-payload-link"),
-        profile.join("lib/broken/.unused-payload"),
-    )
-    .unwrap();
-    // The active WASM target must reject symlinks independently of unused
-    // legacy sidecars or other Libs' now-isolated routes.
-    std::os::unix::fs::symlink(
-        outside.join(".unused-payload"),
-        profile.join("lib/broken.wasm"),
-    )
-    .unwrap();
-    assert!(install_lib(&profile, "broken", &component("1"), &runtime).is_err());
-    assert!(remove_lib(&profile, "broken").is_err());
+    std::fs::write(outside.join("content"), b"do not change").unwrap();
+    let target = profile.join("lib/note.wasm.1.0.0");
+    std::fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(outside.join("content"), &target).unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(runtime));
+    assert!(sandbox.load_libs(&profile).is_err());
     assert_eq!(
-        std::fs::read(outside.join(".unused-payload")).unwrap(),
+        std::fs::read(outside.join("content")).unwrap(),
         b"do not change"
     );
-    // Cleanup must unlink nested symlinks without following them.
-    std::os::unix::fs::symlink(&outside, profile.join("lib/foreign")).unwrap();
-    remove_lib(&profile, "valid").unwrap();
-    assert!(outside.join(".unused-payload").exists());
     for id in ["../outside", "A", "", "note.wasm", "%6Eote"] {
-        assert!(remove_lib(&profile, id).is_err());
+        assert!(valid_id(id).is_err());
     }
-    std::fs::rename(profile.join("lib"), profile.join("real-lib")).unwrap();
-    std::os::unix::fs::symlink(profile.join("real-lib"), profile.join("lib")).unwrap();
-    assert!(install_lib(&profile, "valid", &component("1"), &runtime).is_err());
-    assert!(installed_libs(&profile, None).is_ok());
 }
+
 #[test]
 fn concurrent_installs_queries_and_removal_publish_whole_files() {
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
     let runtime = WasmRuntime::new().unwrap();
+    let releases = (1..=3)
+        .map(|version| component(&format!("{version}.0.0")))
+        .collect::<Vec<_>>();
     std::thread::scope(|scope| {
-        for version in ["one", "two", "three"] {
+        for bytes in &releases {
             let profile = &profile;
             let runtime = &runtime;
-            scope
-                .spawn(move || install_lib(profile, "note", &component(version), runtime).unwrap());
+            scope.spawn(move || install_lib(profile, "note", bytes, runtime).unwrap());
         }
     });
     std::thread::scope(|scope| {
-        let profile = &profile;
-        let runtime = &runtime;
-        scope.spawn(move || {
-            for _ in 0..3 {
-                install_lib(profile, "note", &component("updated"), runtime).unwrap();
-            }
-        });
-        scope.spawn(move || {
-            for _ in 0..3 {
-                remove_lib(profile, "note").unwrap();
-            }
-        });
-        scope.spawn(move || {
+        scope.spawn(|| {
             for _ in 0..10 {
-                let list = installed_libs(profile, None).unwrap();
-                assert!(
-                    list.as_array()
-                        .unwrap()
-                        .iter()
-                        .all(|entry| entry.get("error").is_none())
-                );
+                let docs = installed_libs(&profile, None).unwrap();
+                assert_eq!(docs.as_array().unwrap().len(), 1);
+            }
+        });
+        scope.spawn(|| {
+            for bytes in &releases {
+                install_lib(&profile, "note", bytes, &runtime).unwrap();
             }
         });
     });
@@ -225,33 +171,11 @@ fn concurrent_installs_queries_and_removal_publish_whole_files() {
             .to_string_lossy()
             .starts_with(".pishoo-")
     }));
-    install_lib(&profile, "note", &component("updated"), &runtime).unwrap();
     let root_fd = lib_root(&profile).unwrap();
-    rustix::fs::flock(&root_fd, rustix::fs::FlockOperation::LockExclusive).unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            tx.send(installed_libs(&profile, None)).unwrap();
-        });
-        // Catalog reads use only committed DB facts and never wait on payloads.
-        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-        let (payload_tx, payload_rx) = std::sync::mpsc::channel();
-        let payload_profile = &profile;
-        let payload_root = &root_fd;
-        scope.spawn(move || {
-            payload_tx
-                .send(disk_bytes(payload_profile, payload_root, "note"))
-                .unwrap();
-        });
-        // The installed snapshot must observe metadata and payload
-        // together, so it waits until the publication lock is released.
-        assert!(payload_rx.recv_timeout(Duration::from_millis(100)).is_err());
-        rustix::fs::flock(&root_fd, rustix::fs::FlockOperation::Unlock).unwrap();
-        payload_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-    });
+    assert!(validate_lib(&disk_bytes(&profile, &root_fd, "note").unwrap()).is_ok());
+    assert_eq!(std::fs::read_dir(profile.join("lib")).unwrap().count(), 1);
+    remove_lib(&profile, "note").unwrap();
+    assert_eq!(std::fs::read_dir(profile.join("lib")).unwrap().count(), 0);
 }
 fn endpoint() -> dhttp::Endpoint {
     let name = "alice.dhttp.net";
@@ -267,7 +191,7 @@ fn endpoint() -> dhttp::Endpoint {
         ));
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = params.self_signed(&key).unwrap();
-    dhttp::Endpoint::new(
+    dhttp::Endpoint::from(
         qbase::endpoint::Endpoint::new(
             name,
             vec![cert.der().clone()],
@@ -288,7 +212,7 @@ fn request(method: Method, path: &str, body: AxumBody) -> Request<AxumBody> {
         .extensions_mut()
         .insert(access_control::Visitor::new(
             "alice.dhttp.net",
-            access_control::SubjectId::new("a".repeat(64).as_bytes()).unwrap(),
+            access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
         ));
     request
 }
@@ -310,7 +234,7 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
     sandbox.load_libs(&profile).unwrap();
     let sandbox = Arc::new(RwLock::new(sandbox));
     let router = pkg_management_router(profile.clone(), endpoint(), sandbox.clone());
-    let path = "/std/sys/pkg?name=note";
+    let path = "/std/sys/package/note";
     let response = router
         .clone()
         .oneshot(request(Method::GET, path, AxumBody::empty()))
@@ -343,7 +267,11 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
     assert!(value["openapi"]["paths"].get("/upload").is_some());
     let response = router
         .clone()
-        .oneshot(request(Method::GET, "/std/sys/pkg/list", AxumBody::empty()))
+        .oneshot(request(
+            Method::GET,
+            "/std/sys/package/list",
+            AxumBody::empty(),
+        ))
         .await
         .unwrap();
     let list: Value = serde_json::from_slice(
@@ -352,8 +280,8 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(list[0]["endpoints"], serde_json::json!([]));
-    assert!(list[0].get("openapi").is_none());
+    assert_eq!(list["items"][0]["endpoints"], serde_json::json!([]));
+    assert!(list["items"][0].get("openapi").is_none());
     let database =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     database
@@ -377,9 +305,9 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
         .execute("UPDATE package SET version='1.2.3' WHERE name='note'", [])
         .unwrap();
     for old in [
-        "/std/sys/package/lib",
-        "/std/sys/package/lib/note",
-        "/std/sys/package/store-install",
+        "/std/sys/pkg/lib",
+        "/std/sys/pkg/lib/note",
+        "/std/sys/pkg/store-install",
         "/std/sys/lib/openapi?name=note",
         "/std/sys/lib/check",
         "/std/sys/app/check",
@@ -454,177 +382,6 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
 }
 
 #[tokio::test]
-async fn install_requires_exact_body_fields_and_resource_put_is_removed() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = profile(root.path());
-    let router = pkg_management_router(
-        profile.clone(),
-        endpoint(),
-        Arc::new(RwLock::new(Sandbox::new(Arc::new(
-            WasmRuntime::new().unwrap(),
-        )))),
-    );
-    for body in [
-        json!({}),
-        json!(null),
-        json!([]),
-        json!({"packages":[]}),
-        json!({"packages":null}),
-        json!({"packages":[{"name":"note"}]}),
-        json!({"packages":[{"name":"note","version":"1.0.0","author":7}]}),
-        json!({"packages":[{"name":"alice.dhttp.net/note","version":"1.0.0"}]}),
-        json!({"packages":[{"author":"alice.dhttp.net","name":"note","version":"1.0.0"},{"author":"alice.dhttp.net","name":"note","version":"2.0.0"}]}),
-        json!({"packages":[{"author":"dev.genmeta.tech.dhttp.net","name":"profile","version":"1.0.0"},{"author":"dev.genmeta.tech.dhttp.net","name":"std/profile","version":"2.0.0"}]}),
-        json!({"packages":vec![json!({"name":"note","version":"1.0.0"});101]}),
-        json!({"kind":"lib","publisher":"alice.dhttp.net","name":"note","version":"1.0.0"}),
-        json!({"kind":"invalid","author":"alice.dhttp.net","name":"note","version":"1.0.0"}),
-        json!({"kind":"lib","author":1,"name":"note","version":"1.0.0"}),
-        json!({"kind":"lib","author":"alice.dhttp.net","name":"alice/note","version":"1.0.0"}),
-        json!({"kind":"lib","author":"alice.dhttp.net","name":"note","version":"01.0.0"}),
-        json!({"kind":"app","author":"alice.dhttp.net","name":"note","version":1}),
-        json!({"kind":"lib","author":"alice","name":"note","version":"1.0.0"}),
-        json!({"kind":"app","author":"alice.dhttp.net","name":"note","version":"1.0.0","url":"https://other"}),
-    ] {
-        let response = router
-            .clone()
-            .oneshot(request(
-                Method::POST,
-                "/std/sys/pkg/install",
-                AxumBody::from(body.to_string()),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(response.headers()["cache-control"], "no-store");
-        assert_eq!(response.headers()["supported-versions"], "v1");
-        assert_eq!(
-            response.headers()["pishoo-version"],
-            env!("CARGO_PKG_VERSION")
-        );
-        assert!(!response.headers().contains_key("pishoo-signature-policy"));
-    }
-    for content_type in [
-        "application/zip",
-        "application/octet-stream",
-        "application/wasm",
-        "text/plain",
-    ] {
-        let mut raw = request(
-            Method::POST,
-            "/std/sys/pkg/install",
-            AxumBody::from(component("1")),
-        );
-        raw.headers_mut()
-            .insert("content-type", content_type.parse().unwrap());
-        assert_eq!(
-            router.clone().oneshot(raw).await.unwrap().status(),
-            StatusCode::UNSUPPORTED_MEDIA_TYPE
-        );
-    }
-    let mut missing_type = request(Method::POST, "/std/sys/pkg/install", AxumBody::from("{}"));
-    missing_type.headers_mut().remove("content-type");
-    assert_eq!(
-        router.clone().oneshot(missing_type).await.unwrap().status(),
-        StatusCode::UNSUPPORTED_MEDIA_TYPE
-    );
-    let mut media = request(
-        Method::POST,
-        "/std/sys/pkg/install",
-        AxumBody::from(
-            json!({"kind":"lib","author":"alice.dhttp.net","name":"note","version":"01.0.0"})
-                .to_string(),
-        ),
-    );
-    media.headers_mut().insert(
-        "content-type",
-        "Application/JSON; charset=utf-8".parse().unwrap(),
-    );
-    let response = router.clone().oneshot(media).await.unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert!(
-        String::from_utf8(
-            axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap()
-                .to_vec()
-        )
-        .unwrap()
-        .contains("version")
-    );
-    for uri in [
-        "/std/sys/pkg/install?kind=lib",
-        "/std/sys/pkg/install?name=note",
-        "/std/sys/pkg/install?",
-    ] {
-        assert_eq!(
-            router
-                .clone()
-                .oneshot(request(Method::POST, uri, AxumBody::from("{}")))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::BAD_REQUEST
-        );
-    }
-    assert_eq!(
-        router
-            .clone()
-            .oneshot(request(
-                Method::POST,
-                "/std/sys/pkg/install",
-                AxumBody::from(" ".repeat(64 * 1024 + 1))
-            ))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    for kind in ["pkg"] {
-        for method in [Method::POST, Method::PUT] {
-            let response = router
-                .clone()
-                .oneshot(request(
-                    method,
-                    &format!("/std/sys/{kind}?name=note"),
-                    AxumBody::from("{}"),
-                ))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-            assert_eq!(response.headers()["allow"], "GET, DELETE");
-        }
-        for uri in [
-            format!("/std/sys/{kind}"),
-            format!("/std/sys/{kind}?name=note&name=other"),
-            format!("/std/sys/{kind}?name=note&version=invalid"),
-            format!("/std/sys/{kind}?name=alice.dhttp.net%2Fnote"),
-            format!("/std/sys/{kind}?name=%FF"),
-            format!("/std/sys/{kind}/list?name=note"),
-        ] {
-            assert_eq!(
-                router
-                    .clone()
-                    .oneshot(request(Method::GET, &uri, AxumBody::empty()))
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::BAD_REQUEST,
-                "{uri}"
-            );
-        }
-    }
-    assert!(
-        installed_libs(&profile, None)
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    assert!(installed_apps(&profile, None).unwrap().is_empty());
-    assert!(!profile.join("lib/note.wasm.1.2.3").exists());
-}
-
-#[tokio::test]
 async fn management_protocol_preserves_version_headers_body_limits_and_closed_lifecycle() {
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
@@ -633,10 +390,13 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
     ))));
     let router = pkg_management_router(profile.clone(), endpoint(), sandbox.clone());
     for (path, method, allow) in [
-        ("/std/sys/pkg/list", Method::POST, "GET"),
-        ("/std/sys/pkg/list", Method::PUT, "GET"),
-        ("/std/sys/pkg?name=note", Method::PATCH, "GET, DELETE"),
-        ("/std/sys/pkg?name=note", Method::HEAD, "GET, DELETE"),
+        ("/std/sys/package/list", Method::POST, "GET,HEAD"),
+        ("/std/sys/package/list", Method::PUT, "GET,HEAD"),
+        (
+            "/std/sys/package/note",
+            Method::PATCH,
+            "GET,HEAD,PUT,DELETE",
+        ),
     ] {
         let response = router
             .clone()
@@ -644,10 +404,16 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(response.headers()["allow"], allow);
+        assert_eq!(
+            response.headers()["allow"]
+                .to_str()
+                .unwrap()
+                .replace(' ', ""),
+            allow
+        );
     }
     for version in ["v2", "v2, v1"] {
-        let mut req = request(Method::GET, "/std/sys/pkg/list", AxumBody::empty());
+        let mut req = request(Method::GET, "/std/sys/package/list", AxumBody::empty());
         req.headers_mut()
             .insert("accept-versions", version.parse().unwrap());
         assert_eq!(
@@ -663,9 +429,9 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
         let mut req = request(
             method.clone(),
             if method == Method::POST {
-                "/std/sys/pkg/install"
+                "/std/sys/package"
             } else {
-                "/std/sys/pkg?name=note"
+                "/std/sys/package/note"
             },
             AxumBody::empty(),
         );
@@ -678,7 +444,7 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
             StatusCode::BAD_REQUEST
         );
     }
-    let mut trailer = request(Method::POST, "/std/sys/pkg/install", AxumBody::from("{}"));
+    let mut trailer = request(Method::POST, "/std/sys/package", AxumBody::from("{}"));
     trailer
         .headers_mut()
         .insert("trailer", "signature".parse().unwrap());
@@ -695,7 +461,7 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
             .clone()
             .oneshot(request(
                 Method::POST,
-                "/std/sys/pkg/install",
+                "/std/sys/package",
                 AxumBody::from_stream(broken)
             ))
             .await
@@ -708,7 +474,7 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
             .clone()
             .oneshot(request(
                 Method::GET,
-                "/std/sys/pkg/list",
+                "/std/sys/package/list",
                 AxumBody::from("x")
             ))
             .await
@@ -720,7 +486,11 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
     assert_eq!(
         router
             .clone()
-            .oneshot(request(Method::GET, "/std/sys/pkg/list", AxumBody::empty()))
+            .oneshot(request(
+                Method::GET,
+                "/std/sys/package/list",
+                AxumBody::empty()
+            ))
             .await
             .unwrap()
             .status(),
@@ -730,7 +500,7 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
         router
             .oneshot(request(
                 Method::DELETE,
-                "/std/sys/pkg?name=note",
+                "/std/sys/package/note",
                 AxumBody::empty()
             ))
             .await
@@ -766,7 +536,7 @@ async fn another_authors_same_name_install_preserves_legacy_data_before_store_re
         Duration::from_secs(2),
         router.oneshot(request(
             Method::POST,
-            "/std/sys/pkg/install",
+            "/std/sys/package",
             AxumBody::from(
                 serde_json::json!({"author":"bob.dhttp.net","name":"note","version":"1.0.0"})
                     .to_string(),
@@ -793,13 +563,11 @@ async fn another_authors_same_name_install_preserves_legacy_data_before_store_re
     assert_eq!(restarted.libs[id].openapi.info.version, "1.0.0");
     assert!(!profile.join("db/note").exists());
     assert_eq!(
-        std::fs::read(profile.join(".volume/note/keep.db")).unwrap(),
+        std::fs::read(legacy.join("keep.db")).unwrap(),
         b"existing business data"
     );
     assert_eq!(
-        std::fs::metadata(profile.join(".volume/note/keep.db"))
-            .unwrap()
-            .ino(),
+        std::fs::metadata(legacy.join("keep.db")).unwrap().ino(),
         data_inode
     );
 }

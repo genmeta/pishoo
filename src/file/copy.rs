@@ -1,65 +1,23 @@
-//! Host-approved copies from a Lib's private directory to the owner's library.
-use tower::ServiceExt;
-
+//! The owner's personal file library.
 use super::*;
 
 const MAX_IMPORT_BYTES: u64 = 1024 * 1024 * 1024;
 
-// This router is present only in the host's internal HTTP router. It is never
-// merged into the external service or exposed as a WASI filesystem preopen.
-pub(crate) fn library_router(root: std::path::PathBuf, endpoint: dhttp::Endpoint) -> Router {
-    Router::new().route(
-        "/std/file/library",
-        any(move |request: Request<Body>| {
-            let (root, endpoint) = (root.clone(), endpoint.clone());
-            async move {
-                let result = async {
-                    crate::package::require_owner(&endpoint, &request)
-                        .map_err(|_| fail(403, "owner required for personal copies"))?;
-                    let root = blocking(move || {
-                        let fd = rustix::fs::open(
-                            &root,
-                            rustix::fs::OFlags::RDONLY
-                                | rustix::fs::OFlags::DIRECTORY
-                                | rustix::fs::OFlags::NOFOLLOW
-                                | rustix::fs::OFlags::CLOEXEC,
-                            rustix::fs::Mode::empty(),
-                        )
-                        .map_err(|e| io(e.into()))?;
-                        Ok(Dir::from_std_file(std::fs::File::from(fd)))
-                    })
-                    .await?;
-                    if request.method() == Method::GET {
-                        read_library(root, request).await
-                    } else {
-                        save(root, request).await
-                    }
-                }
-                .await;
-                reply(result)
-            }
-        }),
-    )
-}
-
-pub(super) fn router(root: Arc<Dir>, library: Router) -> Router {
-    Router::new().route(
-        "/std/file/copy",
-        any(move |request: Request<Body>| {
-            let (root, library) = (root.clone(), library.clone());
-            async move { reply(copy(root, library, request).await) }
-        }),
-    )
-}
-
 fn reply(result: Result<Response, Failure>) -> Response {
     let mut response = match result {
         Ok(response) => response,
-        Err((status, message)) => (
-            StatusCode::from_u16(status).unwrap(),
-            axum::Json(json!({"error":message})),
-        )
-            .into_response(),
+        Err((status, message)) => {
+            let status = StatusCode::from_u16(status).unwrap();
+            if !message.is_empty()
+                && message
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+            {
+                crate::error::failure(status, &message, &message)
+            } else {
+                crate::error::status_failure(status, message)
+            }
+        }
     };
     response
         .headers_mut()
@@ -67,240 +25,28 @@ fn reply(result: Result<Response, Failure>) -> Response {
     response
 }
 
-async fn copy(
-    root: Arc<Dir>,
-    library: Router,
-    request: Request<Body>,
-) -> Result<Response, Failure> {
-    if request.method() != Method::POST {
-        return Err(fail(405, "copy requires POST"));
-    }
-    let q = query(
-        &request,
-        &["id", "directory", "source", "name", "size", "digest"],
-    )?;
-    let destination = required(&q, "directory")?;
-    if !valid_directory(destination) {
-        return Err(fail(400, "invalid relative directory"));
-    }
-    let (name, size, digest, body) = if let Some(id) = q.get("id") {
-        if !valid_id(id) || q.len() != 2 {
-            return Err(fail(400, "invalid file copy parameters"));
-        }
-        let id = id.clone();
-        let value = index(root.clone(), move |db| record(db, &id)).await?;
-        let digest = value
-            .digest
-            .clone()
-            .filter(|_| value.offset == value.size)
-            .ok_or_else(|| fail(409, "upload incomplete"))?;
-        let (name, size) = (value.name.clone(), value.size);
-        let response = download(root, Request::new(Body::empty()), value).await?;
-        if response.status() != StatusCode::OK {
-            return Err(fail(409, "source unavailable"));
-        }
-        (name, size, digest, response.into_body())
-    } else {
-        // Business backends may copy a validated historical relative location.
-        // No identity root, other volume, absolute path or symlink is accepted.
-        let source = required(&q, "source")?.to_owned();
-        if !valid_directory(&source) {
-            return Err(fail(400, "invalid copy source"));
-        }
-        let name = required(&q, "name")?.to_owned();
-        let size = number(Some(required(&q, "size")?), "size")?;
-        let digest = required(&q, "digest")?.to_owned();
-        let file = blocking(move || {
-            let (parent, leaf) = source
-                .rsplit_once('/')
-                .ok_or_else(|| fail(400, "invalid copy source"))?;
-            let file = open(
-                &directory(&directory(&root, ".file", false)?, parent, false)?,
-                leaf,
-                false,
-                false,
-            )?;
-            if file.metadata().map_err(io)?.len() != size {
-                return Err(fail(409, "source size changed"));
-            }
-            Ok(file)
-        })
-        .await?;
-        let body = Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
-            tokio::fs::File::from_std(file),
-            16 * 1024,
-        ));
-        (name, size, digest, body)
-    };
-    let query = form_urlencoded::Serializer::new(String::new())
-        .extend_pairs([
-            ("directory", destination),
-            ("name", name.as_str()),
-            ("size", size.to_string().as_str()),
-            ("digest", digest.as_str()),
-        ])
-        .finish();
-    let mut output = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/std/file/library?{query}"))
-        .body(Body::empty())
-        .unwrap();
-    *output.extensions_mut() = request.extensions().clone();
-    // A normal native read owns the source descriptor and supplies bounded
-    // chunks. The library verifies its complete digest before publishing.
-    *output.body_mut() = body;
-    Ok(library.oneshot(output).await.expect("Router is infallible"))
-}
-
-async fn save(root: Dir, mut request: Request<Body>) -> Result<Response, Failure> {
-    if request.method() != Method::POST {
-        return Err(fail(405, "save requires POST"));
-    }
-    let q = query(&request, &["directory", "name", "size", "digest"])?;
-    let destination = required(&q, "directory")?.to_owned();
-    let name = required(&q, "name")?.to_owned();
-    let size = number(Some(required(&q, "size")?), "size")?;
-    let digest = required(&q, "digest")?.to_owned();
-    if !valid_directory(&destination)
-        || !valid_filename(&name)
-        || digest.len() != 64
-        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(fail(400, "invalid copy metadata"));
-    }
-    let owner = root
-        .try_clone()
-        .map_err(io)?
-        .into_std_file()
-        .metadata()
-        .map_err(io)?;
-    let directory_name = destination.clone();
-    let dir = Arc::new(blocking(move || personal_directory(&root, &directory_name)).await?);
-    let temp = format!(".pishoo-copy-{}", random_id()?);
-    let file = open(&dir, &temp, true, true)?;
-    // Cancellation removes an unpublished partial copy. No persistent job,
-    // permission token or hard link to the chat original is retained.
-    let cleanup = scopeguard::guard((dir.clone(), temp.clone()), |(dir, temp)| {
-        let _ = dir.remove_file(temp);
-    });
-    inherit_owner(&file, &owner)?;
-    let mut file = tokio::fs::File::from_std(file);
-    let mut count = 0u64;
-    let mut hash = blake3::Hasher::new();
-    while let Some(frame) = request.body_mut().frame().await {
-        let data = frame
-            .map_err(|_| fail(400, "copy interrupted"))?
-            .into_data()
-            .map_err(|_| fail(400, "copy trailers unsupported"))?;
-        count = count
-            .checked_add(data.len() as u64)
-            .filter(|n| *n <= size)
-            .ok_or_else(|| fail(409, "copy length mismatch"))?;
-        hash.update(&data);
-        file.write_all(&data).await.map_err(io)?;
-    }
-    if count != size || hash.finalize().to_hex().as_str() != digest {
-        return Err(fail(409, "copy integrity mismatch"));
-    }
-    file.sync_all().await.map_err(io)?;
-    drop(file);
-    let stored = blocking(move || {
-        for number in 1..=10_000 {
-            let candidate = collision_name(&name, number);
-            match dir.hard_link(&temp, &dir, &candidate) {
-                Ok(()) => {
-                    dir.try_clone()
-                        .map_err(io)?
-                        .into_std_file()
-                        .sync_all()
-                        .map_err(io)?;
-                    return Ok(candidate);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(io(e)),
-            }
-        }
-        Err(fail(409, "too many files with this name"))
-    })
-    .await?;
-    drop(cleanup);
-    Ok(
-        axum::Json(json!({"path":format!("{destination}/{stored}"),"size":size,"digest":digest}))
-            .into_response(),
-    )
-}
-
-fn inherit_owner(file: &std::fs::File, owner: &std::fs::Metadata) -> Result<(), Failure> {
-    use std::os::unix::fs::MetadataExt;
-    if rustix::process::geteuid().is_root() {
-        rustix::fs::fchown(
-            file,
-            Some(rustix::fs::Uid::from_raw(owner.uid())),
-            Some(rustix::fs::Gid::from_raw(owner.gid())),
-        )
-        .map_err(|e| io(e.into()))?;
-    }
-    Ok(())
-}
-
-fn personal_directory(root: &Dir, path: &str) -> Result<Dir, Failure> {
-    let owner = root
-        .try_clone()
-        .map_err(io)?
-        .into_std_file()
-        .metadata()
-        .map_err(io)?;
-    let mut dir = root.try_clone().map_err(io)?;
-    for segment in path.split('/') {
-        let created = match dir.create_dir(segment) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(e) => return Err(io(e)),
-        };
-        let next = directory(&dir, segment, false)?;
-        if created {
-            let file = next.try_clone().map_err(io)?.into_std_file();
-            inherit_owner(&file, &owner)?;
-            rustix::fs::fchmod(
-                &file,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR | rustix::fs::Mode::XUSR,
-            )
-            .map_err(|e| io(e.into()))?;
-            file.sync_all().map_err(io)?;
-            dir.open(".").map_err(io)?.sync_all().map_err(io)?;
-        }
-        dir = next;
-    }
-    Ok(dir)
-}
-
-#[cfg(test)]
-#[path = "../../tests/unit/file/copy.rs"]
-mod tests;
-
 async fn read_library(root: Dir, request: Request<Body>) -> Result<Response, Failure> {
-    let q = query(&request, &["path", "view", "version"])?;
-    let path = required(&q, "path")?.to_owned();
+    let resource = request.uri().path().strip_prefix("/std/sys/file/").unwrap();
+    let q = query(&request, &["version"])?;
+    let path = percent_encoding::percent_decode_str(resource)
+        .decode_utf8()
+        .map_err(|_| fail(400, "invalid library path"))?
+        .into_owned();
     let expected = q.get("version").cloned();
-    let info = q.get("view").is_some_and(|value| value == "meta");
+    let info = request.method() == Method::HEAD;
     // Imports use metadata to resume each range and request the digest at completion.
     let hash_contents = info && one(request.headers(), "prefer")? != Some("return=minimal");
     let (file,metadata)=blocking(move || {
         if !valid_directory(&path){return Err(fail(400,"invalid personal file path"));}
-        let mut parts=path.split('/').collect::<Vec<_>>();
-        let name=parts.pop().unwrap().to_owned();
-        let mut directory=root;
-        for part in parts{
-            let fd=rustix::fs::openat(&directory,part,rustix::fs::OFlags::RDONLY|rustix::fs::OFlags::DIRECTORY|rustix::fs::OFlags::NOFOLLOW|rustix::fs::OFlags::CLOEXEC,rustix::fs::Mode::empty()).map_err(|e|io(e.into()))?;
-            directory=Dir::from_std_file(std::fs::File::from(fd));
-        }
-        let mut file=open(&directory,&name,false,false)?;
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", &path));
+        let directory = if parent.is_empty() { root } else { open_directory(&root, parent, false).map_err(personal_io)? };
+        let mut file = open_file(&directory, name, false, false).map_err(personal_io)?;
         let selected = file.metadata().map_err(io)?;
         let size = selected.len();
         if size > MAX_IMPORT_BYTES { return Err(fail(413, "personal file exceeds import limit")); }
         let version = source_version(&selected);
         if expected.as_ref().is_some_and(|value|value!=&version){return Err(fail(409,"personal file version changed"));}
-        let mut metadata=json!({"name":name,"size":size,"version":version,"media_type":mime_guess::from_path(&name).first_or_octet_stream().essence_str()});
+        let mut metadata=json!({"name":name,"size":size,"version":version,"media_type":mime_guess::from_path(name).first_or_octet_stream().essence_str()});
         if hash_contents {
             let mut digest = blake3::Hasher::new();
             let mut buffer = [0; 64 * 1024];
@@ -316,8 +62,39 @@ async fn read_library(root: Dir, request: Request<Body>) -> Result<Response, Fai
         }
         Ok((file,metadata))
     }).await?;
-    if info {
-        return Ok(axum::Json(metadata).into_response());
+    if request.method() == Method::HEAD {
+        let mut response = StatusCode::OK.into_response();
+        for (field, value) in [
+            (
+                header::CONTENT_TYPE,
+                metadata["media_type"].as_str().unwrap().to_owned(),
+            ),
+            (header::CONTENT_LENGTH, metadata["size"].to_string()),
+            (
+                header::ETAG,
+                format!("\"{}\"", metadata["version"].as_str().unwrap()),
+            ),
+        ] {
+            response.headers_mut().insert(
+                field,
+                value
+                    .parse()
+                    .map_err(|_| fail(500, "invalid library metadata"))?,
+            );
+        }
+        response.headers_mut().insert(
+            "pishoo-file-metadata",
+            base64::engine::general_purpose::STANDARD
+                .encode(metadata.to_string())
+                .parse()
+                .unwrap(),
+        );
+        if let Some(digest) = metadata["digest"].as_str() {
+            response
+                .headers_mut()
+                .insert("pishoo-file-digest", digest.parse().unwrap());
+        }
+        return Ok(response);
     }
     crate::static_files::response(file, metadata["name"].as_str().unwrap(), &request)
         .map_err(|error| fail(503, error.to_string()))
@@ -343,26 +120,147 @@ fn source_version(metadata: &std::fs::Metadata) -> String {
     )
 }
 pub(crate) fn personal_files_router(root: std::path::PathBuf, endpoint: dhttp::Endpoint) -> Router {
-    Router::new().route(
-        "/std/sys/file/list",
-        any(move |request: Request<Body>| {
-            let (root, endpoint) = (root.clone(), endpoint.clone());
-            async move { reply(list_library(root, endpoint, request).await) }
-        }),
-    )
+    let files_root = root.clone();
+    let files_endpoint = endpoint.clone();
+    let handler = move |request: Request<Body>| {
+        let (root, endpoint) = (files_root.clone(), files_endpoint.clone());
+        async move { reply(personal_file(root, endpoint, request).await) }
+    };
+    Router::new()
+        .route(
+            "/std/sys/file/list",
+            axum::routing::get(move |request: Request<Body>| {
+                let (root, endpoint) = (root.clone(), endpoint.clone());
+                async move { reply(list_library(root, endpoint, request).await) }
+            }),
+        )
+        .route(
+            "/std/sys/file/{*path}",
+            axum::routing::get(handler.clone())
+                .head(handler.clone())
+                .put(handler.clone())
+                .delete(handler),
+        )
 }
+
+fn personal_io(error: std::io::Error) -> Failure {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        fail(404, "personal file not found")
+    } else {
+        io(error)
+    }
+}
+
+async fn personal_file(
+    root: std::path::PathBuf,
+    endpoint: dhttp::Endpoint,
+    request: Request<Body>,
+) -> Result<Response, Failure> {
+    crate::routes::require_owner(&endpoint, request.extensions().get())
+        .map_err(|_| fail(403, "owner required for personal files"))?;
+    let path = request.uri().path().strip_prefix("/std/sys/file/").unwrap();
+    let path = percent_encoding::percent_decode_str(path)
+        .decode_utf8()
+        .map_err(|_| fail(400, "invalid personal file path"))?
+        .into_owned();
+    if !valid_directory(&path)
+        || path
+            .split('/')
+            .any(|part| part.starts_with(".pishoo-copy-"))
+    {
+        return Err(fail(400, "invalid personal file path"));
+    }
+    let root = blocking(move || {
+        let fd = rustix::fs::open(
+            &root,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|error| io(error.into()))?;
+        Ok(Dir::from_std_file(std::fs::File::from(fd)))
+    })
+    .await?;
+    if matches!(*request.method(), Method::GET | Method::HEAD) {
+        return read_library(root, request).await;
+    }
+    let (parent, name) = path.rsplit_once('/').unwrap_or(("", &path));
+    let parent = parent.to_owned();
+    let name = name.to_owned();
+    let directory = blocking({
+        let source = root.try_clone().map_err(io)?;
+        move || {
+            if parent.is_empty() {
+                Ok(source)
+            } else {
+                open_directory(&source, &parent, false).map_err(personal_io)
+            }
+        }
+    })
+    .await?;
+    if request.method() == Method::DELETE {
+        blocking(move || {
+            let _file = open_file(&directory, &name, false, false).map_err(personal_io)?;
+            directory.remove_file(&name).map_err(personal_io)?;
+            directory.into_std_file().sync_all().map_err(io)
+        })
+        .await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let (directory, temporary, file, cleanup) = blocking(move || {
+        let source = root.into_std_file().metadata().map_err(io)?;
+        let temporary = format!(".pishoo-copy-{}", random_id()?);
+        let cleanup_dir = directory.try_clone().map_err(io)?;
+        let file = open(&directory, &temporary, true, true)?;
+        let cleanup = scopeguard::guard((cleanup_dir, temporary.clone()), |(dir, name)| {
+            let _ = dir.remove_file(name);
+        });
+        crate::fs::inherit_owner(&file, &source).map_err(|error| fail(500, error.to_string()))?;
+        Ok((directory, temporary, file, cleanup))
+    })
+    .await?;
+    let (mut body, mut output) = (request.into_body(), tokio::fs::File::from_std(file));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut size = 0u64;
+    while let Some(frame) = tokio::time::timeout_at(deadline, body.frame())
+        .await
+        .map_err(|_| fail(408, "file upload timed out"))?
+    {
+        let data = frame
+            .map_err(|_| fail(400, "file upload interrupted"))?
+            .into_data()
+            .map_err(|_| fail(400, "file upload trailers unsupported"))?;
+        size = size
+            .checked_add(data.len() as u64)
+            .filter(|size| *size <= MAX_IMPORT_BYTES)
+            .ok_or_else(|| fail(413, "personal file exceeds upload limit"))?;
+        output.write_all(&data).await.map_err(io)?;
+    }
+    output.sync_all().await.map_err(io)?;
+    drop(output);
+    blocking(move || {
+        directory
+            .rename(&temporary, &directory, &name)
+            .map_err(io)?;
+        scopeguard::ScopeGuard::into_inner(cleanup);
+        directory.into_std_file().sync_all().map_err(io)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 async fn list_library(
     root: std::path::PathBuf,
     endpoint: dhttp::Endpoint,
     request: Request<Body>,
 ) -> Result<Response, Failure> {
-    crate::package::require_owner(&endpoint, &request)
+    crate::routes::require_owner(&endpoint, request.extensions().get())
         .map_err(|_| fail(403, "owner required for personal files"))?;
-    if request.method() != Method::GET {
-        return Err(fail(405, "file listing requires GET"));
-    }
     let query = query(&request, &["path", "limit", "cursor"])?;
     let path = query.get("path").cloned().unwrap_or_default();
+
     if !path.is_empty() && !valid_directory(&path) {
         return Err(fail(400, "invalid personal directory"));
     }

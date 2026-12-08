@@ -123,7 +123,7 @@ async fn access_groups_register_mounted_operations_and_populate_catalog() {
                 let response = crate::routes::capabilities_router(profile.clone())
                     .oneshot(
                         http::Request::builder()
-                            .uri("/std/acl/permissions")
+                            .uri("/std/acl/permission/list")
                             .body(axum::body::Body::empty())
                             .unwrap(),
                     )
@@ -146,7 +146,7 @@ async fn access_groups_register_mounted_operations_and_populate_catalog() {
                 let response = crate::routes::capabilities_router(profile)
                     .oneshot(
                         http::Request::builder()
-                            .uri("/std/acl/permissions?details=1")
+                            .uri("/std/acl/permission/list?details=1")
                             .body(axum::body::Body::empty())
                             .unwrap(),
                     )

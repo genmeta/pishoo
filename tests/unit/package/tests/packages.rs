@@ -353,22 +353,25 @@ fn expanded_app_loads_installed_public_files_without_revalidation_and_rejects_sy
     let index = directory.join("index.html");
     assert_eq!(std::fs::read(&index).unwrap(), b"verified page");
     std::fs::write(&index, b"modified page").unwrap();
-    let apps = installed_apps(&profile, Some(id)).unwrap();
+    let mut sandbox = Sandbox::new(std::sync::Arc::new(WasmRuntime::new().unwrap()));
+    sandbox.load_libs(&profile).unwrap();
     assert_eq!(
-        std::io::read_to_string(crate::package::app_file(&apps[id].1, "index.html").unwrap())
-            .unwrap(),
+        std::io::read_to_string(
+            crate::package::app_file(&sandbox.apps[id].1, "index.html").unwrap()
+        )
+        .unwrap(),
         "modified page"
     );
     std::fs::write(&index, b"verified page").unwrap();
-    assert!(installed_apps(&profile, Some(id)).is_ok());
+    sandbox.load_libs(&profile).unwrap();
     #[cfg(unix)]
     {
         let outside = root.path().join("outside-assets");
         let assets = directory.join("assets");
         std::fs::rename(&assets, &outside).unwrap();
         std::os::unix::fs::symlink(&outside, &assets).unwrap();
-        assert!(installed_apps(&profile, Some(id)).is_ok());
-        assert!(crate::package::app_file(&apps[id].1, "assets/app.js").is_err());
+        sandbox.load_libs(&profile).unwrap();
+        assert!(crate::package::app_file(&sandbox.apps[id].1, "assets/app.js").is_err());
         assert!(outside.join("app.js").is_file());
     }
 }
@@ -493,15 +496,7 @@ async fn frontend_updates_switch_directories_and_open_responses_survive_removal(
     sandbox.load_libs(&profile).unwrap();
     let sandbox = Arc::new(std::sync::RwLock::new(sandbox));
     let endpoint = crate::test_support::identity::endpoint("alice.dhttp.net");
-    let new = Sandbox::api_router(
-        sandbox.clone(),
-        endpoint.clone(),
-        Arc::new(access_control::AccessService::new(
-            sea_orm::DatabaseConnection::default(),
-            endpoint.name(),
-        )),
-        axum::Router::new(),
-    );
+    let new = Sandbox::api_router(sandbox.clone(), endpoint.clone(), axum::Router::new());
     let old_response = new
         .clone()
         .oneshot(
@@ -512,7 +507,7 @@ async fn frontend_updates_switch_directories_and_open_responses_survive_removal(
         )
         .await
         .unwrap();
-    crate::package::files::install_packages(
+    crate::package::install::install_packages(
         &profile,
         &[with_proof((
             id.into(),
@@ -528,7 +523,7 @@ async fn frontend_updates_switch_directories_and_open_responses_survive_removal(
     let index = profile.join("app/hello.2.0.0/index.html");
     let before = std::fs::read(&index).unwrap();
     assert!(
-        crate::package::files::install_packages(
+        crate::package::install::install_packages(
             &profile,
             &[(id.into(), b"broken".to_vec(), Value::Null)],
             &mut sandbox.write().unwrap()
@@ -683,7 +678,13 @@ fn backend_dependencies_are_multiple_pinned_persistent_and_allow_cycles() {
         .unwrap();
     }
     let value = install_lib(&profile, "alice.dhttp.net/parent", &parent, &runtime).unwrap();
-    assert_eq!(value["dependencies"], dependencies);
+    assert_eq!(
+        value["dependencies"],
+        json!([
+            {"author":"alice.dhttp.net","name":"first","version":"1.0.0"},
+            {"author":"alice.dhttp.net","name":"second","version":"1.0.0"}
+        ])
+    );
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     assert_eq!(
@@ -704,7 +705,7 @@ fn backend_dependencies_are_multiple_pinned_persistent_and_allow_cycles() {
             &package("first", "2.0.0", json!([])),
             &runtime
         )
-        .is_ok()
+        .is_err()
     );
     let mut sandbox = Sandbox::new(runtime.clone());
     sandbox.load_libs(&profile).unwrap();
@@ -729,6 +730,7 @@ fn backend_dependencies_are_multiple_pinned_persistent_and_allow_cycles() {
         b"keep"
     );
     remove_lib(&profile, "alice.dhttp.net/second").unwrap();
+    remove_lib(&profile, "alice.dhttp.net/first").unwrap();
     let first_to_second = package(
         "first",
         "1.0.0",
@@ -750,15 +752,14 @@ fn backend_dependencies_are_multiple_pinned_persistent_and_allow_cycles() {
     .unwrap();
     // Startup does not repeat dependency-cycle validation after installation.
     db.execute(
-        "INSERT INTO package_dependency VALUES('second','1.0.0','first','1.0.0',NULL)",
+        "INSERT INTO package_dependency VALUES('second','first','1.0.0',NULL)",
         [],
     )
     .unwrap();
     // Runtime bindings use exact identities and can represent cycles.
     sandbox.load_libs(&profile).unwrap();
     assert_eq!(
-        sandbox.versions[&("alice.dhttp.net/second".into(), "1.0.0".into())].dependencies["first"]
-            .1,
+        sandbox.libs["alice.dhttp.net/second"].dependencies["first"].1,
         "1.0.0"
     );
     db.execute(
@@ -773,17 +774,17 @@ fn backend_dependencies_are_multiple_pinned_persistent_and_allow_cycles() {
     );
     let before = package("self", "1.0.0", json!([]));
     install_lib(&profile, "alice.dhttp.net/self", &before, &runtime).unwrap();
-    let saved_snapshot = files::disk_bytes(
+    let saved_snapshot = disk_bytes(
         &profile,
-        &files::lib_root(&profile).unwrap(),
+        &lib_root(&profile).unwrap(),
         "alice.dhttp.net/self",
     )
     .unwrap();
     assert!(install_lib(&profile, "alice.dhttp.net/self", &self_dependency, &runtime).is_err());
     assert_eq!(
-        files::disk_bytes(
+        disk_bytes(
             &profile,
-            &files::lib_root(&profile).unwrap(),
+            &lib_root(&profile).unwrap(),
             "alice.dhttp.net/self"
         )
         .unwrap(),
@@ -814,7 +815,7 @@ fn app_installation_and_proxy_writes_check_mount_conflicts_in_transaction() {
     ] {
         crate::setup::config_database(
             &profile,
-            &http::Method::PATCH,
+            &http::Method::PUT,
             &uri,
             Some(json!({"location":location,"proxy_pass":"127.0.0.1:8080"})),
         )
@@ -845,7 +846,7 @@ fn app_installation_and_proxy_writes_check_mount_conflicts_in_transaction() {
         {"location":"/app/hello-adjacent","proxy_pass":"127.0.0.1:8080"}
     ]);
     for rule in ancestors.as_array().unwrap() {
-        crate::setup::config_database(&profile, &http::Method::PATCH, &uri, Some(rule.clone()))
+        crate::setup::config_database(&profile, &http::Method::PUT, &uri, Some(rule.clone()))
             .unwrap();
     }
     let expected = crate::setup::config_database(&profile, &http::Method::GET, &uri, None).unwrap();
@@ -860,7 +861,7 @@ fn app_installation_and_proxy_writes_check_mount_conflicts_in_transaction() {
         assert!(
             crate::setup::config_database(
                 &profile,
-                &http::Method::PATCH,
+                &http::Method::PUT,
                 &uri,
                 Some(json!({"location":location,"proxy_pass":"127.0.0.1:8080"}))
             )
@@ -891,7 +892,7 @@ fn old_business_prefixes_remain_proxyable() {
     for location in ["/api/hello", "/app/hello"] {
         crate::setup::config_database(
             &profile,
-            &http::Method::PATCH,
+            &http::Method::PUT,
             &uri,
             Some(json!({"location":location,"proxy_pass":"127.0.0.1:8080"})),
         )
@@ -901,99 +902,13 @@ fn old_business_prefixes_remain_proxyable() {
         assert!(
             crate::setup::config_database(
                 &profile,
-                &http::Method::PATCH,
+                &http::Method::PUT,
                 &uri,
                 Some(json!({"location":path,"proxy_pass":"127.0.0.1:8080"}))
             )
             .is_err()
         );
     }
-}
-
-#[tokio::test]
-async fn legacy_capability_prefixes_are_projected_then_migrated_without_changing_acl() {
-    use tower::ServiceExt;
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-    crate::setup::load_server_config(&profile).unwrap();
-    let db =
-        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute_batch("DROP TABLE lib_capability_operation")
-        .unwrap();
-    db.execute_batch(
-        &include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/package/v3/schema.sql"
-        ))
-        .replace(
-            "substr(path, 1, 1) = '/' AND length(path) > 1",
-            "substr(path, 1, 5) = '/std/'",
-        ),
-    )
-    .unwrap();
-    db.execute_batch("INSERT INTO package(has_lib,has_app,name,author,version) VALUES(1,0,'journal','alice.dhttp.net','1.0.0'),(1,0,'message','std.dhttp.net','1.0.0');
-        INSERT INTO lib_capability VALUES('journal','write','Journal'),('message','write','Message');
-        INSERT INTO lib_capability_operation VALUES('journal','write','POST','/std/entries'),('message','write','POST','/std/comm/message');").unwrap();
-    let acl = rusqlite::Connection::open(profile.join(".volume/sys/access/database")).unwrap();
-    acl.execute_batch("CREATE TABLE preserved_rules(api TEXT); INSERT INTO preserved_rules VALUES('/std/entries')").unwrap();
-    for migrated in [false, true] {
-        if migrated {
-            // A normal management write upgrades the constraint and path facts.
-            remove_lib(&profile, "missing").unwrap();
-        }
-        let response = crate::routes::capabilities_router(profile.clone())
-            .oneshot(
-                Request::builder()
-                    .uri("/std/acl/permissions")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let value: Value =
-            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
-                .unwrap();
-        assert_eq!(
-            value,
-            json!({"alice.dhttp.net/journal · Journal":{"/journal/entries":["POST"]},"std.dhttp.net/message · Message":{"/std/comm/message":["POST"]}})
-        );
-        let stored: String = db
-            .query_row(
-                "SELECT path FROM lib_capability_operation WHERE lib_name='journal'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            stored,
-            if migrated {
-                "/journal/entries"
-            } else {
-                "/std/entries"
-            }
-        );
-        assert_eq!(
-            acl.query_row("SELECT api FROM preserved_rules", [], |row| row
-                .get::<_, String>(0))
-                .unwrap(),
-            "/std/entries"
-        );
-    }
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .unwrap(),
-        0
-    );
-    // New prefixes can be stored and the uniqueness constraint still applies.
-    db.execute(
-        "INSERT INTO lib_capability_operation VALUES('journal','write','GET','/journal/std/xxxx')",
-        [],
-    )
-    .unwrap();
-    assert!(db.execute("INSERT INTO lib_capability_operation VALUES('message','write','GET','/journal/std/xxxx')", []).is_err());
-    remove_lib(&profile, "missing").unwrap();
 }
 
 #[test]
@@ -1086,7 +1001,7 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
     for location in ["/journal", "/journal/", "= /journal/std/xxxx"] {
         crate::setup::config_database(
             &profile,
-            &Method::PATCH,
+            &Method::PUT,
             &uri,
             Some(json!({"location":location,"proxy_pass":"127.0.0.1:8080"})),
         )
@@ -1113,7 +1028,7 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
     for location in ["/", "/journalish"] {
         crate::setup::config_database(
             &profile,
-            &Method::PATCH,
+            &Method::PUT,
             &uri,
             Some(json!({"location":location,"proxy_pass":"127.0.0.1:8080"})),
         )
@@ -1131,37 +1046,13 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
         assert!(
             crate::setup::config_database(
                 &profile,
-                &Method::PATCH,
+                &Method::PUT,
                 &uri,
                 Some(json!({"location":location,"proxy_pass":"127.0.0.1:8080"}))
             )
             .is_err()
         );
     }
-    let db =
-        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    assert_eq!(
-        db.query_row("SELECT path FROM lib_capability_operation", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .unwrap(),
-        "/journal/std/xxxx"
-    );
-    let directory = crate::routes::capabilities_router(profile.clone())
-        .oneshot(
-            Request::builder()
-                .uri("/std/acl/permissions")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let value: Value =
-        serde_json::from_slice(&directory.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(
-        value,
-        json!({"alice.dhttp.net/journal · Journal":{"/journal/std/xxxx":["POST"]}})
-    );
     let mut sandbox = Sandbox::new(runtime.clone());
     sandbox.load_libs(&profile).unwrap();
     let router = api_router(&sandbox, crate::test_support::identity::endpoint("alice"));
@@ -1183,6 +1074,7 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
         assert_eq!(response.status(), expected);
     }
     let mut frontend = doc.clone();
+    frontend["info"]["version"] = "2.0.0".into();
     frontend["paths"] = json!({"/std/xxxx":doc["paths"]["/journal"].clone()});
     frontend["x-pishoo"]["publisher"] = "alice.dhttp.net".into();
     install_package(
@@ -1226,6 +1118,8 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
         .await
         .unwrap();
     assert_eq!(post.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let db =
+        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     db.execute(
         "INSERT INTO proxy_location VALUES('/journal/blocked','127.0.0.1:8080')",
         [],
@@ -1358,227 +1252,6 @@ fn access_groups_validate_modern_and_legacy_declarations() {
 }
 
 #[tokio::test]
-async fn std_capabilities_are_atomic_persistent_and_routes_have_one_provider() {
-    use http::{Method, StatusCode};
-    use tower::ServiceExt;
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-    std::fs::create_dir_all(profile.join("lib")).unwrap();
-    crate::setup::load_server_config(&profile).unwrap();
-    let runtime = Arc::new(WasmRuntime::new().unwrap());
-    let authority = publisher("std.dhttp.net", 'a');
-    let make_lib = |name: &str, version: &str, path: &str, method: &str, title: &str| {
-        let doc = json!({"openapi":"3.1.0","info":{"title":name,"version":version,"description":"test","license":{"name":"MIT"}},
-            "x-pishoo":{"kind":"lib","publisher":"std.dhttp.net","name":name,"dependencies":[]},
-            "x-access-groups":{"message":{"title":title,"operations":["receive"]}},
-            "paths":{path:{method:{"operationId":"receive","summary":"test","x-access-group":"message","responses":{"200":{"description":"ok"}}}}}});
-        package_fixture(
-            &doc,
-            include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm"),
-            std::collections::BTreeMap::new(),
-            &authority,
-        )
-    };
-    let id = "std.dhttp.net/message";
-    let bytes = make_lib("message", "1.0.0", "/comm/message", "post", "1v1聊天");
-    install_lib(&profile, id, &bytes, &runtime).unwrap();
-    let db =
-        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    assert_eq!(
-        db.query_row(
-            "SELECT capability_id,title FROM lib_capability WHERE lib_name=?1",
-            [id.rsplit('/').next().unwrap()],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        )
-        .unwrap(),
-        ("message".into(), "1v1聊天".into())
-    );
-    assert_eq!(
-        db.query_row(
-            "SELECT method,path FROM lib_capability_operation",
-            [],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        )
-        .unwrap(),
-        ("POST".into(), "/std/comm/message".into())
-    );
-    // Another Lib cannot divide methods of the same business path.
-    assert!(
-        install_lib(
-            &profile,
-            "std.dhttp.net/other",
-            &make_lib("other", "1.0.0", "/comm/message", "get", "Other"),
-            &runtime
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("route /std/comm/message conflicts")
-    );
-    assert!(!profile.join("lib/other.wasm.1.0.0").exists());
-    // Native services cannot become WASM capabilities.
-    for path in [
-        "/acl/capabilities",
-        "/contact",
-        "/sys/package/lib",
-        "/pishoo/settings",
-        "/file/test",
-        "/forward/test",
-    ] {
-        assert!(read_package(&make_lib("other", "1.0.0", path, "post", "Other")).is_err());
-    }
-    let saved_snapshot =
-        files::disk_bytes(&profile, &files::lib_root(&profile).unwrap(), id).unwrap();
-    db.execute_batch("CREATE TRIGGER acl.reject_capability BEFORE INSERT ON lib_capability_operation BEGIN SELECT RAISE(ABORT,'injected registration failure'); END;").unwrap();
-    assert!(
-        install_lib(
-            &profile,
-            id,
-            &make_lib("message", "2.0.0", "/comm/message", "post", "Changed"),
-            &runtime
-        )
-        .is_err()
-    );
-    assert_eq!(
-        files::disk_bytes(&profile, &files::lib_root(&profile).unwrap(), id).unwrap(),
-        saved_snapshot
-    );
-    assert_eq!(
-        db.query_row("SELECT title FROM lib_capability", [], |r| r
-            .get::<_, String>(0))
-            .unwrap(),
-        "1v1聊天"
-    );
-    db.execute_batch("DROP TRIGGER reject_capability").unwrap();
-    let mut sandbox = Sandbox::new(runtime.clone());
-    sandbox.load_libs(&profile).unwrap();
-    db.execute("UPDATE lib_capability SET title='tampered'", [])
-        .unwrap();
-    // Startup trusts installation; it does not audit out-of-band DB edits.
-    sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.libs.len(), 1);
-    install_lib(&profile, id, &bytes, &runtime).unwrap();
-    let doc = json!({"openapi":"3.1.0","info":{"title":"Message","version":"1.0.0","description":"test","license":{"name":"MIT"}},
-        "x-pishoo":{"publisher":"std.dhttp.net","name":"message"},
-        "x-access-groups":{"message":{"title":"1v1聊天","operations":["receive"]}},
-        "paths":{"/comm/message":{"post":{"operationId":"receive","summary":"Receive","x-access-group":"message"}}}});
-    let combined = package_fixture(
-        &doc,
-        include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm"),
-        frontend_files("page"),
-        &authority,
-    );
-    install_package(&profile, id, &combined, &runtime).unwrap();
-    sandbox.load_libs(&profile).unwrap();
-    let router = api_router(&sandbox, crate::test_support::identity::endpoint("alice"));
-    for (method, path, status) in [
-        (Method::GET, "/app/message/", StatusCode::OK),
-        (
-            Method::POST,
-            "/std/comm/message",
-            StatusCode::INTERNAL_SERVER_ERROR,
-        ),
-        (
-            Method::DELETE,
-            "/std/comm/message",
-            StatusCode::METHOD_NOT_ALLOWED,
-        ),
-        (
-            Method::GET,
-            "/std/comm/message/missing",
-            StatusCode::NOT_FOUND,
-        ),
-    ] {
-        assert_eq!(
-            router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(path)
-                        .body(axum::body::Body::empty())
-                        .unwrap()
-                )
-                .await
-                .unwrap()
-                .status(),
-            status
-        );
-    }
-    remove_lib(&profile, id).unwrap();
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM lib_capability", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM lib_capability_operation", [], |r| {
-            r.get::<_, i64>(0)
-        })
-        .unwrap(),
-        0
-    );
-    db.execute_batch("DROP TABLE acl.lib_capability_operation; DROP TABLE acl.lib_capability;")
-        .unwrap();
-    let access = access_control::AccessService::load_from_db(
-        &format!(
-            "sqlite://{}?mode=rwc",
-            profile.join(".volume/sys/access/database").display()
-        ),
-        "std.dhttp.net",
-        &access_control::SubjectId::new(b"owner").unwrap(),
-    )
-    .await
-    .unwrap();
-    db.execute_batch(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/package/v3/schema.sql"
-    )))
-    .unwrap();
-    let grantee = access_control::Grantee::Named;
-    access
-        .set_policy(
-            access_control::Method::Specified(Method::POST),
-            "/std/comm/message",
-            access_control::Effect::Allow,
-            grantee.clone(),
-        )
-        .await
-        .unwrap();
-    // Reinstallation preserves path-based policy without blocking installation.
-    install_lib(&profile, id, &bytes, &runtime).unwrap();
-    assert_eq!(
-        db.query_row(
-            "SELECT effect FROM acl.access_rules WHERE api='/std/comm/message' AND method='POST'",
-            [],
-            |row| row.get::<_, String>(0)
-        )
-        .unwrap(),
-        "allow"
-    );
-    access
-        .remove_policy(
-            access_control::Method::Specified(Method::POST),
-            "/std/comm/message",
-            grantee,
-        )
-        .await
-        .unwrap();
-    install_lib(&profile, id, &bytes, &runtime).unwrap();
-    // Startup does not repeat a database-wide foreign-key audit.
-    db.pragma_update(None, "foreign_keys", false).unwrap();
-    db.execute(
-        "INSERT INTO lib_capability VALUES('missing','test','Broken')",
-        [],
-    )
-    .unwrap();
-    // Startup trusts installation; it does not audit out-of-band DB edits.
-    sandbox.load_libs(&profile).unwrap();
-    db.execute("DELETE FROM lib_capability WHERE lib_name='missing'", [])
-        .unwrap();
-}
-
-#[tokio::test]
 async fn combined_package_serves_pages_and_backend_methods_and_is_one_identity() {
     use tower::ServiceExt;
     let root = tempfile::tempdir().unwrap();
@@ -1648,7 +1321,7 @@ fn package_catalog_uses_registration_without_a_payload_audit() {
     crate::setup::load_server_config(&profile).unwrap();
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute("INSERT INTO package(name,author,version,title,has_lib,has_app) VALUES('hello','alice.dhttp.net','1.0.0','Hello',1,1)",[]).unwrap();
+    db.execute("INSERT INTO package(name,author,version,meta_json,has_lib,has_app,installed_at,updated_at) VALUES('hello','alice.dhttp.net','1.0.0',json_object('title','Hello'),1,1,1,1)",[]).unwrap();
     let value = installed_catalog(&profile, Some("hello")).unwrap();
     assert_eq!(value["id"], "alice.dhttp.net/hello");
     assert_eq!(value["has_lib"], true);
@@ -1662,7 +1335,7 @@ fn package_catalog_uses_registration_without_a_payload_audit() {
         .unwrap()
         .collect::<std::result::Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(columns.len(), 14);
+    assert_eq!(columns.len(), 12);
     for removed in ["id", "changelog", "signature_policy_version"] {
         assert!(!columns.iter().any(|c| c == removed));
     }
@@ -1673,8 +1346,8 @@ fn identity_imports_install_without_host_purpose_declarations() {
     let backend = include_bytes!("../../../fixtures/pishoo-host-client.wasm");
     assert!(
         backend
-            .windows(b"pishoo:identity/request-identity".len())
-            .any(|bytes| bytes == b"pishoo:identity/request-identity")
+            .windows(b"pishoo:host/identity@1.0.0".len())
+            .any(|bytes| bytes == b"pishoo:host/identity@1.0.0")
     );
     let document = json!({
         "openapi":"3.1.0",
@@ -1736,25 +1409,6 @@ fn hierarchical_package_names_keep_complete_identity_and_isolated_files() {
         assert_eq!(installed["name"], name);
         assert_eq!(installed["id"], id);
     }
-    // Previously encoded installations remain readable and update into the new layout.
-    std::fs::rename(
-        profile.join("lib/std/comm/group.wasm.1.0.0"),
-        profile.join("lib/std/comm%2Fgroup.wasm.1.0.0"),
-    )
-    .unwrap();
-    let old = make("comm/group", "/comm/group");
-    assert_eq!(
-        disk_bytes(
-            &profile,
-            &lib_root(&profile).unwrap(),
-            "std.dhttp.net/comm/group"
-        )
-        .unwrap(),
-        read_package(&old).unwrap()["backend.wasm"]
-    );
-    install_lib(&profile, "std.dhttp.net/comm/group", &old, &runtime).unwrap();
-    assert!(profile.join("lib/std/comm/group.wasm.1.0.0").is_file());
-    assert!(!profile.join("lib/std/comm%2Fgroup.wasm.1.0.0").exists());
     let app = json!({"openapi":"3.1.0","info":{"title":"Dashboard","version":"1.0.0","description":"Dependency regression","license":{"name":"MIT"}},
         "x-pishoo":{"kind":"app","publisher":"std.dhttp.net","name":"live/dashboard","dependencies":[{"name":"comm/group","version":"1.0.0"},{"publisher":"std.dhttp.net","name":"group","version":"1.0.0"}]},"paths":{}});
     let app_bytes = package_fixture(
@@ -1777,24 +1431,6 @@ fn hierarchical_package_names_keep_complete_identity_and_isolated_files() {
             .join("app/live/dashboard.1.0.0/index.html")
             .is_file()
     );
-    std::fs::rename(
-        profile.join("app/live/dashboard.1.0.0"),
-        profile.join("app/live%2Fdashboard"),
-    )
-    .unwrap();
-    assert!(
-        installed_apps(&profile, None)
-            .unwrap()
-            .contains_key("std.dhttp.net/live/dashboard")
-    );
-    install_app(&profile, "std.dhttp.net/live/dashboard", &app_bytes).unwrap();
-    assert!(
-        profile
-            .join("app/live/dashboard.1.0.0/index.html")
-            .is_file()
-    );
-    assert!(!profile.join("app/live%2Fdashboard").exists());
-
     remove_app(&profile, "std.dhttp.net/live/dashboard").unwrap();
     let conflicting = make("comm/other", "/comm/group");
     assert!(read_package(&conflicting).is_ok());

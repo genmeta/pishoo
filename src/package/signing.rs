@@ -2,6 +2,7 @@
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -41,7 +42,7 @@ pub(super) fn verify_chain(
 ) -> Result<()> {
     #[cfg(not(test))]
     {
-        verify_chain_with_root(chain, domain, at, dhttp::trust::DHTTP_ROOT_CA_DER)
+        verify_chain_with_root(chain, domain, at, dhttp::DHTTP_ROOT_CA_DER)
     }
     #[cfg(test)]
     {
@@ -124,7 +125,7 @@ fn verify_chain_with_root(
         .ok_or_else(bad)?;
     if names.value.general_names.len() != 1
         || !matches!(&names.value.general_names[0], x509_parser::extensions::GeneralName::DNSName(name) if *name == domain)
-        || dhttp_home::normalize_name(domain).as_deref() != Some(domain)
+        || crate::identity::normalize_name(domain).as_deref() != Some(domain)
     {
         return Err(policy(
             "signing_identity_mismatch",
@@ -139,8 +140,8 @@ fn verify_chain_with_root(
         ));
     }
     let ski =
-        dhttp_home::certificate::extract_dhttp_subject_key_identifier(chain).map_err(|_| bad())?;
-    if ski.chain().usage() != dhttp_home::certificate::CertificateUsage::ClientAndServer {
+        dhttp_identity::identity::extract_dhttp_subject_key_identifier(chain).map_err(|_| bad())?;
+    if ski.chain().usage() != dhttp_identity::certificate::CertificateUsage::ClientAndServer {
         return Err(bad());
     }
     let root = qtls::CertificateDer::from(root_der);
@@ -166,7 +167,7 @@ pub(super) fn facts(files: &super::PackageFiles, domain: &str, at: i64) -> Resul
     let chain = certificates(files)?;
     verify_chain(&chain, domain, at)?;
     let (_, leaf) = x509_parser::parse_x509_certificate(chain[0].as_ref()).unwrap();
-    let ski = dhttp_home::certificate::extract_dhttp_subject_key_identifier(&chain)
+    let ski = dhttp_identity::identity::extract_dhttp_subject_key_identifier(&chain)
         .map_err(|_| policy("signing_identity_mismatch", http::StatusCode::FORBIDDEN))?;
     Ok(
         serde_json::json!({"leaf_fingerprint_sha256":format!("{:x}",Sha256::digest(chain[0].as_ref())),
@@ -188,7 +189,7 @@ pub(super) fn verify_receipt(metadata: &Value, at: i64) -> Result<()> {
         ));
     }
     #[cfg(not(test))]
-    let root = dhttp::trust::DHTTP_ROOT_CA_DER.to_vec();
+    let root = dhttp::DHTTP_ROOT_CA_DER.to_vec();
     #[cfg(test)]
     let root = crate::package::tests::packages::signing_root()
         .as_ref()
@@ -255,8 +256,8 @@ fn verify_receipt_with_root(metadata: &Value, at: i64, root: &[u8]) -> Result<()
         &qtls::ServerName::try_from(super::store::STORE_NAME).map_err(|_| bad())?,
     )
     .map_err(|_| bad())?;
-    let ski =
-        dhttp_home::certificate::extract_dhttp_subject_key_identifier(&chain).map_err(|_| bad())?;
+    let ski = dhttp_identity::identity::extract_dhttp_subject_key_identifier(&chain)
+        .map_err(|_| bad())?;
     if ski.owner_hash().as_str() != super::store::STORE_OWNER {
         return Err(bad());
     }
@@ -269,7 +270,7 @@ fn verify_receipt_with_root(metadata: &Value, at: i64, root: &[u8]) -> Result<()
         .map_err(|_| bad())?;
     let mut input = b"pishoo-publication-receipt-v1\0".to_vec();
     input.extend_from_slice(&payload);
-    if !dhttp_home::certificate::verify_signature(cert.public_key().raw, &input, &signature)
+    if !dhttp_identity::identity::verify_signature(cert.public_key().raw.into(), &input, &signature)
         .map_err(|_| bad())?
     {
         return Err(bad());
@@ -281,24 +282,19 @@ fn verify_receipt_with_root(metadata: &Value, at: i64, root: &[u8]) -> Result<()
 /// No list means no claim about current revocation, never an online lookup.
 pub(super) fn check_revocations(
     files: &super::PackageFiles,
-    directory: &std::path::Path,
+    db: &Connection,
     supplied: &Value,
     now: i64,
 ) -> Result<()> {
     let chain = certificates(files)?;
     let issuer_id = format!("{:x}", Sha256::digest(chain[1].as_ref()));
-    let path = directory.join(format!("{issuer_id}.crl"));
-    let cached = match std::fs::read(&path) {
-        Ok(bytes) if bytes.len() <= 4 * 1024 * 1024 => Some(bytes),
-        Ok(_) => {
-            return Err(policy(
-                "signing_revocation_list_invalid",
-                http::StatusCode::UNPROCESSABLE_ENTITY,
-            ));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
+    let cached: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT crl_der FROM code_signing_crl WHERE issuer_id=?1",
+            [&issuer_id],
+            |row| row.get(0),
+        )
+        .optional()?;
     let incoming = supplied
         .as_str()
         .map(|s| {
@@ -325,14 +321,12 @@ pub(super) fn check_revocations(
         _ => cached.as_deref(),
     };
     if let Some(bytes) = selected {
-        if incoming.as_deref() == Some(bytes) && new > old {
-            std::fs::create_dir_all(directory)?;
-            let mut file = tempfile::NamedTempFile::new_in(directory)?;
-            use std::io::Write;
-            file.write_all(bytes)?;
-            file.as_file().sync_all()?;
-            file.persist(path).map_err(|e| e.error)?;
-            std::fs::File::open(directory)?.sync_all()?;
+        if new > old {
+            db.execute(
+                "INSERT INTO code_signing_crl (issuer_id,crl_der,updated_at) VALUES (?1,?2,?3)
+                 ON CONFLICT(issuer_id) DO UPDATE SET crl_der=excluded.crl_der,updated_at=excluded.updated_at",
+                params![issuer_id, bytes, now],
+            )?;
         }
         validate_crl(bytes, &chain, now, true)?;
     }
@@ -372,8 +366,8 @@ fn validate_crl(
         || crl
             .iter_revoked_certificates()
             .any(|e| e.extensions().iter().any(|x| x.critical))
-        || !dhttp_home::certificate::verify_signature(
-            issuer.public_key().raw,
+        || !dhttp_identity::identity::verify_signature(
+            issuer.public_key().raw.into(),
             crl.tbs_cert_list.as_ref(),
             crl.signature_value.data.as_ref(),
         )

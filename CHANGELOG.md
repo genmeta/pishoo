@@ -1,14 +1,19 @@
 # Changelog
 
-## [0.9.2] - 2026-11-30
+## [0.9.3-preview.1] - Unreleased
 
-This release promotes the features shipped through 0.9.2-preview.3, including signed WAZ v2 packages, versioned App and Lib installs, device administration, and personal file imports up to 1 GiB.
+- Serve precompressed JavaScript and CSS App assets to clients that accept gzip. Range reads keep the original byte offsets.
+- Identity owners can appoint a verified contact at `/std/sys/identity/agents/{name}` and revoke the observed appointment with `If-Match`. Delegated forward requests are signed on the operator’s host. The receiving host checks the certificate subject, signature, nonce, current appointment and ordinary resource permission. Both hosts retain the signed request and record the actual HTTP response status when available.
+- Contact applications, permission rules, packages, personal files and device administration have resource-addressed methods. A new Contact approval can grant a selected capability in the decision transaction. Persisted sources preserve the principal, operation and scope across package upgrades. Blocking a contact suspends its application grants and deleting the contact ends them.
+- The published communication wire adapters are `src/routes/released.rs` and `src/contact/released.rs`. Their registration sites are `routes.rs`, `routes/access.rs`, `contact.rs` and `contact/delivery.rs`. The `released-wire` feature enables those sites and their protocol-specific tests under `tests/unit/routes/tests/authorization.rs` and `tests/unit/contact/tests.rs`. The package converter in `src/package/communication_migration.rs` and the Contact database migrations serve released databases independently of the network adapters.
 
-- Linux DEB and RPM builds link the bundled SQLite library so native file operations can open Message databases that use SQLite JSON functions.
-- At identity startup, refresh the cached OCSP response when it has 72 hours or less before its next update.
-- Publish `pishoo-sdk` 0.1.0 to crates.io with the read-only `context::caller_service()` binding. Libs can identify their direct caller within the same hosted identity using the interface shipped in 0.9.2-preview.3.
+## [0.9.2-preview.4] - Unreleased
 
-## [0.9.2-preview.3] - 2026-11-24
+- Refresh the cached OCSP response at startup when it has 72 hours or less remaining before its next update.
+- Authorize communication resources by canonical method and path and verify the Group broadcast migration against the signed Message dependency.
+- Apply resource ACLs to preview Apps and Libs. Forwarding uses the workspace identity for the outbound request. Revoking the forward grant closes a forwarded event stream before another frame is delivered.
+
+## [0.9.2-preview.3] - Unreleased
 
 - Admit reads between verified local standard libraries using their running package identities. Allow local standard libraries to read Contact group bindings.
 

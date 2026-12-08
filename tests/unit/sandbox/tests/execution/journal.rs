@@ -25,13 +25,13 @@ pub(super) async fn journal_credentials(
     .unwrap();
     let mut authorities = Vec::new();
     for name in ["alice", "bob"] {
-        let profile = dhttp_home::identity::IdentityProfile::try_from(root.join(name)).unwrap();
+        let profile = crate::identity::IdentityProfile::try_from(root.join(name)).unwrap();
         authorities.push(
             dhttp::LocalAuthority::new(
                 &qtls::default_provider(),
                 Arc::from(format!("{name}.dhttp.net")),
-                profile.load_certs().await.unwrap(),
-                profile.load_key().await.unwrap(),
+                profile.load_certificates().await.unwrap(),
+                profile.load_private_key().await.unwrap(),
                 profile.load_ocsp().await.unwrap(),
             )
             .unwrap(),
@@ -95,95 +95,6 @@ pub(super) fn journal_remote(
 }
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-
-fn journal_authority(name: &str, owner: char) -> dhttp::LocalAuthority {
-    let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
-    let ski = format!("0:0:{}", owner.to_string().repeat(64));
-    let mut der = vec![4, ski.len() as u8];
-    der.extend_from_slice(ski.as_bytes());
-    params
-        .custom_extensions
-        .push(rcgen::CustomExtension::from_oid_content(
-            &[2, 5, 29, 14],
-            der,
-        ));
-    let key = rcgen::KeyPair::generate().unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    dhttp::LocalAuthority::new(
-        &qtls::default_provider(),
-        Arc::from(name),
-        vec![cert.der().clone()],
-        qtls::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
-        vec![1],
-    )
-    .unwrap()
-}
-
-#[tokio::test]
-#[ignore = "run alone: generates credentials and sets process-wide TLS roots"]
-async fn request_identity_is_derived_from_handshake_and_owner_requires_name_and_key() {
-    use identity::pishoo::identity0_1_0::request_identity::Host;
-    let root = tempfile::tempdir().unwrap();
-    let (local, owner, bob) = journal_credentials(root.path()).await;
-    let mut state = StoreData {
-        caller_service: None,
-        commands: std::sync::Arc::default(),
-        table: ResourceTable::new(),
-        wasi: wasmtime_wasi::WasiCtx::builder().build(),
-        http: wasmtime_wasi_http::WasiHttpCtx::new(),
-        memory: StoreLimits::default(),
-        outgoing: Outgoing::Denied,
-        local: local.clone(),
-        remote: None,
-        sqlite_locks: Default::default(),
-    };
-    use crate::sandbox::host::identity_v2::pishoo::identity0_2_0::request_identity::Host as HostV2;
-    let verified_local = HostV2::local(&mut state).await.unwrap();
-    assert_eq!(verified_local.0, "alice.dhttp.net");
-    assert_eq!(HostV2::caller(&mut state).await.unwrap(), None);
-    assert_eq!(Host::local_name(&mut state).await, "alice.dhttp.net");
-    assert_eq!(Host::caller_name(&mut state).await, None);
-    assert!(!Host::caller_is_owner(&mut state).await);
-    state.remote = Some(owner.clone());
-    assert!(Host::caller_is_owner(&mut state).await);
-    assert_eq!(
-        HostV2::caller(&mut state).await.unwrap(),
-        Some(verified_local.clone())
-    );
-    state.local = journal_authority("alice.dhttp.net", 'b');
-    assert!(!Host::caller_is_owner(&mut state).await);
-    assert_ne!(
-        HostV2::caller(&mut state).await.unwrap(),
-        Some(HostV2::local(&mut state).await.unwrap())
-    );
-    state.local = local;
-    state.remote = Some(bob);
-    assert_eq!(
-        Host::caller_name(&mut state).await,
-        Some("bob.dhttp.net".into())
-    );
-    assert!(!Host::caller_is_owner(&mut state).await);
-    assert_eq!(
-        HostV2::caller(&mut state).await.unwrap().unwrap().0,
-        "bob.dhttp.net"
-    );
-    assert_ne!(
-        HostV2::caller(&mut state).await.unwrap(),
-        Some(verified_local)
-    );
-    let invalid = rcgen::generate_simple_self_signed(vec!["alice.dhttp.net".into()]).unwrap();
-    state.local = dhttp::LocalAuthority::new(
-        &qtls::default_provider(),
-        Arc::from("alice.dhttp.net"),
-        vec![invalid.cert.der().clone()],
-        qtls::PrivateKeyDer::try_from(invalid.signing_key.serialize_der()).unwrap(),
-        vec![1],
-    )
-    .unwrap();
-    state.remote = Some(owner);
-    assert!(!Host::caller_is_owner(&mut state).await);
-    assert!(HostV2::local(&mut state).await.is_err());
-}
 
 fn journal_package(kind: &str) -> Vec<u8> {
     let root = std::path::PathBuf::from(
@@ -1162,13 +1073,13 @@ async fn journal_frontend_is_served_from_package_with_daccess_for_every_file() {
 
     let credentials = tempfile::tempdir().unwrap();
     let (local, _, bob) = journal_credentials(credentials.path()).await;
-    let ski = dhttp_home::certificate::extract_dhttp_subject_key_identifier(local.certificates())
+    let ski = dhttp_identity::identity::extract_dhttp_subject_key_identifier(local.certificates())
         .unwrap();
     let access = Arc::new(
-        access_control::AccessService::load_from_db(
+        crate::test_support::access(
             "sqlite::memory:",
             local.name(),
-            &SubjectId::new(ski.owner_hash().as_str().as_bytes()).unwrap(),
+            &SubjectId::parse(ski.owner_hash().as_str()).unwrap(),
         )
         .await
         .unwrap(),
@@ -1200,7 +1111,7 @@ async fn journal_frontend_is_served_from_package_with_daccess_for_every_file() {
         let path = format!("/{}{suffix}", id.rsplit('/').next().unwrap());
         for grantee in [Grantee::Anony, Grantee::Named] {
             access
-                .set_policy(
+                .set_rule(
                     access_control::Method::Unspecified,
                     &path,
                     Effect::Deny,
@@ -1225,7 +1136,7 @@ async fn journal_frontend_is_served_from_package_with_daccess_for_every_file() {
             );
         }
         access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Unspecified,
                 &path,
                 Effect::Allow,

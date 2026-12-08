@@ -5,7 +5,6 @@ use bytes::Bytes;
 use dhttp::resolve::{EndpointAddr, Family, Resolve, ResolveFuture, Source};
 use futures::{FutureExt, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
-use tokio::io::AsyncWriteExt;
 type Failure = Box<dyn Error + Send + Sync>;
 
 #[derive(Debug)]
@@ -13,6 +12,12 @@ struct LocalPeers;
 impl fmt::Display for LocalPeers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("explicit localhost sandbox peers")
+    }
+}
+
+impl qdns::Publish for LocalPeers {
+    fn publish(&self, _: &mut dyn Iterator<Item = EndpointAddr>) -> qdns::PublishFuture<'_> {
+        Box::pin(std::future::ready(Ok(())))
     }
 }
 impl Resolve for LocalPeers {
@@ -48,16 +53,10 @@ async fn main() -> Result<(), Failure> {
     if !std::path::Path::new(&root).is_absolute() {
         return Err("sandbox home must be absolute".into());
     }
-    dhttp::resolve::Resolver::add(Arc::new(LocalPeers));
-    dhttp::DhttpNetwork::init().await?;
+    qdns::NameService::add(Arc::new(LocalPeers));
+    dhttp::init().await?;
     let port = if mode == "host" { 13445 } else { 0 };
-    let socket = Arc::new(qprotocol::UdpSocket::bind(([127, 0, 0, 1], port).into())?);
-    qprotocol::Dock::global()
-        .add(socket.clone())?
-        .ok_or("sandbox UDP binding already exists")?;
-    let _socket = scopeguard::guard(socket, |socket| {
-        qprotocol::Dock::global().remove(&socket);
-    });
+    let _socket = qprotocol::Dock::global().ephemeral_socket(([127, 0, 0, 1], port).into())?;
     if mode == "host" {
         return pishoo::run().await.map_err(Into::into);
     }
@@ -109,9 +108,9 @@ async fn forward(
     } else {
         ("host.sandbox.dhttp.net", path.to_owned())
     };
-    let home = dhttp_home::DhttpHome::load(dhttp_home::HomeScope::User)?;
+    let home = pishoo::identity::IdentityHome::load(pishoo::identity::HomeScope::User)?;
     let profile = home.identity_profile(&identity)?;
-    let endpoint = dhttp::Endpoint::load_from(profile.path()).await?;
+    let endpoint = profile.load_endpoint().await?;
     let bytes = Limited::new(body, 64 * 1024 * 1024)
         .collect()
         .await?
@@ -132,26 +131,14 @@ async fn forward(
             builder = builder.header(name, value);
         }
     }
-    let (mut writer, response) = endpoint
-        .from_request(builder.body(dhttp::WndBuf::new(64 * 1024))?)
-        .await?;
-    let send = async {
-        writer.write_all(&bytes).await?;
-        writer.shutdown().await?;
-        Ok::<_, Failure>(())
-    };
-    let receive = async {
-        let response = response.await?;
-        let (mut parts, body) = response.into_parts();
-        let bytes = Limited::new(body, 64 * 1024 * 1024)
-            .collect()
-            .await?
-            .to_bytes();
-        parts.version = http::Version::HTTP_11;
-        parts.headers.remove(http::header::TRANSFER_ENCODING);
-        parts.headers.remove(http::header::CONNECTION);
-        Ok::<_, Failure>(http::Response::from_parts(parts, Full::new(bytes)))
-    };
-    let (_, response) = tokio::try_join!(send, receive)?;
-    Ok(response)
+    let response = endpoint.send(builder.body(Full::new(bytes))?).await?;
+    let (mut parts, body) = response.into_parts();
+    let bytes = Limited::new(body, 64 * 1024 * 1024)
+        .collect()
+        .await?
+        .to_bytes();
+    parts.version = http::Version::HTTP_11;
+    parts.headers.remove(http::header::TRANSFER_ENCODING);
+    parts.headers.remove(http::header::CONNECTION);
+    Ok(http::Response::from_parts(parts, Full::new(bytes)))
 }

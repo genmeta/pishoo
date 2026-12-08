@@ -1,10 +1,13 @@
 use serde_json::json;
 
 use super::*;
-use crate::package::tests::{
-    package_fixture,
-    packages::{frontend_document, frontend_files},
-    publisher,
+use crate::package::{
+    lib_root,
+    tests::{
+        package_fixture,
+        packages::{frontend_document, frontend_files},
+        publisher,
+    },
 };
 
 fn component(id: &str, version: &str) -> Vec<u8> {
@@ -22,6 +25,7 @@ fn component(id: &str, version: &str) -> Vec<u8> {
     }
     let document = serde_json::json!({
         "openapi": "3.1.0", "info": { "title": "test", "version": version },
+        "x-pishoo":{"name":id},
         "paths": { format!("/{id}/upload"): { "post": { "responses": { "200": {"description": "ok"} } } } }
     })
     .to_string();
@@ -53,17 +57,17 @@ fn successful_load_replaces_libs_and_removes_missing_versions() {
     let runtime = Arc::new(WasmRuntime::new().unwrap());
     let mut sandbox = Sandbox::new(runtime.clone());
     sandbox.load_libs(&profile).unwrap();
-    let alpha = sandbox.libs["alpha"].clone();
+    let alpha = sandbox.libs["alice.dhttp.net/alpha"].clone();
     let task = sandbox.tasks.token();
 
     remove_lib(&profile, "beta").unwrap();
     install_lib(&profile, "alpha", &component("alpha", "2"), &runtime).unwrap();
     sandbox.load_libs(&profile).unwrap();
-    let replacement = sandbox.libs["alpha"].clone();
+    let replacement = sandbox.libs["alice.dhttp.net/alpha"].clone();
     assert!(!Arc::ptr_eq(&alpha, &replacement));
     assert!(alpha.stream_retired.is_cancelled());
     assert!(!replacement.stream_retired.is_cancelled());
-    assert!(!sandbox.libs.contains_key("beta"));
+    assert!(!sandbox.libs.contains_key("alice.dhttp.net/beta"));
     assert!(Arc::ptr_eq(&runtime, &sandbox.runtime));
     assert_eq!(sandbox.tasks.len(), 1);
 
@@ -93,7 +97,10 @@ fn startup_reads_raw_components_while_inputs_require_source_signatures() {
     let mut sandbox = Sandbox::new(runtime);
     sandbox.load_libs(&profile).unwrap();
     assert_eq!(sandbox.libs.len(), 2);
-    assert_eq!(sandbox.libs["alpha"].openapi.info.version, "1.0.0");
+    assert_eq!(
+        sandbox.libs["alice.dhttp.net/alpha"].openapi.info.version,
+        "1.0.0"
+    );
     assert!(
         installed_libs(&profile, None)
             .unwrap()
@@ -110,13 +117,16 @@ fn invalid_candidate_rejects_reload_and_retains_the_published_version() {
     let profile = profile(directory.path());
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     sandbox.load_libs(&profile).unwrap();
-    let original = sandbox.libs["alpha"].clone();
+    let original = sandbox.libs["alice.dhttp.net/alpha"].clone();
     std::fs::write(profile.join("lib/alpha.wasm.1.0.0"), b"invalid wasm").unwrap();
     assert!(matches!(
         sandbox.load_libs(&profile),
         Err(Error::InvalidComponent(_))
     ));
-    assert!(Arc::ptr_eq(&original, &sandbox.libs["alpha"]));
+    assert!(Arc::ptr_eq(
+        &original,
+        &sandbox.libs["alice.dhttp.net/alpha"]
+    ));
     assert!(!original.stream_retired.is_cancelled());
 }
 
@@ -132,7 +142,7 @@ fn missing_registered_files_reject_reload_and_keep_loaded_libs() {
 }
 
 #[test]
-fn database_registration_selects_exact_filename_and_legacy_layout_remains_readable() {
+fn database_registration_selects_the_only_active_filename() {
     let directory = tempfile::tempdir().unwrap();
     let profile = profile(directory.path());
     let runtime = Arc::new(WasmRuntime::new().unwrap());
@@ -149,7 +159,7 @@ fn database_registration_selects_exact_filename_and_legacy_layout_remains_readab
         .unwrap();
     sandbox.load_libs(&profile).unwrap();
     assert_eq!(sandbox.libs.len(), 1);
-    assert!(sandbox.libs.contains_key("alpha"));
+    assert!(sandbox.libs.contains_key("alice.dhttp.net/alpha"));
     assert!(profile.join("lib/beta.wasm.1.0.0").is_file());
     db.execute("UPDATE package SET version='2.0.0' WHERE name='alpha'", [])
         .unwrap();
@@ -162,10 +172,19 @@ fn database_registration_selects_exact_filename_and_legacy_layout_remains_readab
     assert!(sandbox.load_libs(&profile).is_err());
     db.execute("UPDATE package SET version='1.0.0' WHERE name='alpha'", [])
         .unwrap();
+    assert!(sandbox.load_libs(&profile).is_err());
+    std::fs::rename(
+        profile.join("lib/alpha.wasm"),
+        profile.join("lib/alpha.wasm.1.0.0"),
+    )
+    .unwrap();
     sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.libs["alpha"].openapi.info.version, "1.0.0");
     assert_eq!(
-        db.query_row("SELECT version FROM lib WHERE name='alpha'", [], |r| {
+        sandbox.libs["alice.dhttp.net/alpha"].openapi.info.version,
+        "1.0.0"
+    );
+    assert_eq!(
+        db.query_row("SELECT version FROM package WHERE name='alpha'", [], |r| {
             r.get::<_, String>(0)
         })
         .unwrap(),
@@ -186,13 +205,6 @@ fn startup_uses_current_runtime_files_without_integrity_comparison_or_repair() {
         .remove("entry");
     document["paths"] = json!({"/hello":{"post":{"operationId":"hello","summary":"Hello"}}});
     let id = "alice.dhttp.net/hello";
-    let source = package_fixture(
-        &document,
-        include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm"),
-        std::collections::BTreeMap::new(),
-        &publisher("alice.dhttp.net", 'a'),
-    );
-    install_lib(&profile, id, &source, &runtime).unwrap();
     crate::package::install_package(
         &profile,
         id,

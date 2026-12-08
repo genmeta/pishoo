@@ -518,6 +518,12 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
             f.write_str("Message acceptance peer")
         }
     }
+
+    impl qdns::Publish for Peer {
+        fn publish(&self, _: &mut dyn Iterator<Item = EndpointAddr>) -> qdns::PublishFuture<'_> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
     impl Resolve for Peer {
         fn lookup<'a>(&'a self, _: &'a str, _: &'a str, _: Option<Family>) -> ResolveFuture<'a> {
             async move { Ok(futures::stream::iter([(Source::System, self.0)]).boxed()) }.boxed()
@@ -542,27 +548,23 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
             None => std::env::remove_var("DHTTP_HOME"),
         }
     });
-    dhttp::DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     qtls::RootCerts::set([qtls::CertificateDer::from(
         std::fs::read(root.path().join("ca.der")).unwrap(),
     )])
     .unwrap();
-    let socket = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(socket.local_addr().unwrap());
-    qprotocol::Dock::global()
-        .add(socket.clone())
-        .unwrap()
+    let socket = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
         .unwrap();
-    let _socket = scopeguard::guard(socket, |socket| {
-        qprotocol::Dock::global().remove(&socket);
-    });
-    dhttp::resolve::Resolver::add(Arc::new(Peer(address)));
-    let endpoint = dhttp::Endpoint::load("alice").await.unwrap();
-    let slow = dhttp::Endpoint::load("slow").await.unwrap();
-    let fast = dhttp::Endpoint::load("fast").await.unwrap();
+    let address = EndpointAddr::direct(socket.socket().address());
+
+    qdns::NameService::add(Arc::new(Peer(address)));
+    let endpoint = crate::test_support::identity::load("alice").await.unwrap();
+    let slow = crate::test_support::identity::load("slow").await.unwrap();
+    let fast = crate::test_support::identity::load("fast").await.unwrap();
     let hash = |endpoint: &dhttp::Endpoint| {
-        dhttp_home::certificate::extract_dhttp_subject_key_identifier(
-            endpoint.local_authority().unwrap().certificates(),
+        dhttp_identity::identity::extract_dhttp_subject_key_identifier(
+            endpoint.local_authority().unwrap().unwrap().certificates(),
         )
         .unwrap()
         .owner_hash()
@@ -601,7 +603,6 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
                 }
             }),
         )
-        .await
         .unwrap();
     let fast_listener = fast
         .listen(
@@ -627,10 +628,9 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
                 }
             }),
         )
-        .await
         .unwrap();
-    let _slow = scopeguard::guard(tokio::spawn(slow_listener), |task| task.abort());
-    let _fast = scopeguard::guard(tokio::spawn(fast_listener), |task| task.abort());
+    let _slow = slow_listener;
+    let _fast = fast_listener;
     let data = root.path().join("data");
     std::fs::create_dir(&data).unwrap();
     let repo = std::path::PathBuf::from(
@@ -663,11 +663,11 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
             }
         }
     }
-    let access = Arc::new(
-        access_control::AccessService::load_from_db(
+    let _access = Arc::new(
+        crate::test_support::access(
             "sqlite::memory:",
-            endpoint.name(),
-            &access_control::SubjectId::new(local_hash.as_bytes()).unwrap(),
+            endpoint.name().unwrap(),
+            &access_control::SubjectId::parse(&local_hash).unwrap(),
         )
         .await
         .unwrap(),
@@ -688,12 +688,13 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
     );
     let tasks = TaskTracker::new();
     let outgoing = || Outgoing::Granted {
+        profile: None,
         source: None,
         endpoint: endpoint.clone(),
-        access: access.clone(),
+
         api: api.clone(),
     };
-    let local = endpoint.local_authority().unwrap().clone();
+    let local = endpoint.local_authority().unwrap().unwrap().clone();
     let owner = journal::journal_remote(&local, &local);
     #[expect(
         clippy::async_yields_async,

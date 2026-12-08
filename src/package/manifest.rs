@@ -86,7 +86,11 @@ pub fn validate_openapi(bytes: &[u8]) -> Result<oas3::OpenApiV3Spec> {
         if !valid_path(path) {
             return Err(invalid("unsupported API path"));
         }
-        if declared.iter().any(|other| api_paths_overlap(other, path)) {
+        if declared.iter().any(|other| {
+            api_paths_overlap(other, path)
+                && !more_specific(other, path)
+                && !more_specific(path, other)
+        }) {
             return Err(invalid("overlapping API paths"));
         }
         declared.push(path);
@@ -149,9 +153,9 @@ fn verify_component_signature(
         serde_json::from_slice(document).map_err(|_| invalid("invalid signed OpenAPI"))?;
     let publisher = document["x-pishoo"]["publisher"]
         .as_str()
-        .filter(|name| dhttp_home::normalize_name(name).as_deref() == Some(*name))
+        .filter(|name| crate::identity::normalize_name(name).as_deref() == Some(*name))
         .ok_or_else(|| invalid("invalid signed publisher"))?;
-    dhttp_home::certificate::extract_dhttp_subject_key_identifier(&certificates)
+    dhttp_identity::identity::extract_dhttp_subject_key_identifier(&certificates)
         .map_err(|_| invalid("invalid signer owner_hash"))?;
     if certificate.subject_alternative_name().map_err(|_| invalid("invalid signer names"))?
         .is_none_or(|names| !names.value.general_names.iter().any(|name| {
@@ -172,8 +176,12 @@ fn verify_component_signature(
     }
     let mut input = b"pishoo-lib-signature-v1\0".to_vec();
     input.extend_from_slice(&Sha256::digest(&bytes[..signed_end]));
-    if !dhttp_home::certificate::verify_signature(certificate.public_key().raw, &input, &signature)
-        .map_err(|_| invalid("unsupported publisher signing key"))?
+    if !dhttp_identity::identity::verify_signature(
+        certificate.public_key().raw.into(),
+        &input,
+        &signature,
+    )
+    .map_err(|_| invalid("unsupported publisher signing key"))?
     {
         return Err(invalid("publisher signature verification failed"));
     }
@@ -206,6 +214,20 @@ fn valid_path(path: &str) -> bool {
                     && names.insert(name)
             })
         }
+}
+
+// Within one provider a narrower template may coexist with its strict
+// superset. Intersections where each side fixes a different segment remain
+// ambiguous, even if one side happens to have more literal segments overall.
+fn more_specific(narrow: &str, broad: &str) -> bool {
+    let mut strict = false;
+    for (left, right) in narrow.split('/').zip(broad.split('/')) {
+        if left.starts_with('{') && !right.starts_with('{') {
+            return false;
+        }
+        strict |= !left.starts_with('{') && right.starts_with('{');
+    }
+    strict
 }
 
 /// Parameters consume one nonempty path segment, never a subtree.

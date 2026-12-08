@@ -21,6 +21,12 @@ impl std::fmt::Display for Peer {
         f.write_str("Profile and Contact peer")
     }
 }
+
+impl qdns::Publish for Peer {
+    fn publish(&self, _: &mut dyn Iterator<Item = EndpointAddr>) -> qdns::PublishFuture<'_> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
 impl Resolve for Peer {
     fn lookup<'a>(&'a self, _: &'a str, _: &'a str, _: Option<Family>) -> ResolveFuture<'a> {
         async move { Ok(futures::stream::iter([(Source::System, self.0)]).boxed()) }.boxed()
@@ -42,9 +48,9 @@ async fn call(
         .method(method)
         .uri(format!("https://{host}{path}"))
         .header("content-type", "application/json")
-        .body(dhttp::WndBuf::new(64 * 1024))
+        .body(())
         .unwrap();
-    let (mut writer, response) = endpoint.from_request(request).await.unwrap();
+    let (mut writer, response) = crate::test_support::identity::open_stream(&endpoint, request).await.unwrap();
     writer.write_all(&bytes).await.unwrap();
     writer.shutdown().await.unwrap();
     let response = tokio::time::timeout(Duration::from_secs(10), response)
@@ -80,23 +86,17 @@ async fn profile_and_native_contact_real_quic_workflow_persistence_and_uninstall
             None => std::env::remove_var("DHTTP_HOME"),
         }
     });
-    dhttp::DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     qtls::RootCerts::set([qtls::CertificateDer::from(
         std::fs::read(root.path().join("ca.der")).unwrap(),
     )])
     .unwrap();
-    let socket = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(socket.local_addr().unwrap());
-    qprotocol::Dock::global()
-        .add(socket.clone())
-        .unwrap()
-        .unwrap();
-    let _socket = scopeguard::guard(socket, |socket| {
-        qprotocol::Dock::global().remove(&socket);
-    });
-    dhttp::resolve::Resolver::add(Arc::new(Peer(address)));
-    let alice = dhttp::Endpoint::load("alice").await.unwrap();
-    let bob = dhttp::Endpoint::load("bob").await.unwrap();
+    let socket = qprotocol::Dock::global().ephemeral_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = EndpointAddr::direct(socket.socket().address());
+
+    qdns::NameService::add(Arc::new(Peer(address)));
+    let alice = crate::test_support::identity::load("alice").await.unwrap();
+    let bob = crate::test_support::identity::load("bob").await.unwrap();
     let project = PathBuf::from(
         std::env::var_os("PISHOO_PROFILE_REPO")
             .expect("set PISHOO_PROFILE_REPO to the independent Profile checkout"),
@@ -134,7 +134,7 @@ async fn profile_and_native_contact_real_quic_workflow_persistence_and_uninstall
     let runtime = Arc::new(WasmRuntime::new().unwrap());
     let mut resources = Vec::new();
     for endpoint in [&alice, &bob] {
-        let profile = dhttp_home::identity::IdentityProfile::try_from(
+        let profile = crate::identity::IdentityProfile::try_from(
             root.path()
                 .join(endpoint.name().trim_end_matches(".dhttp.net")),
         )
@@ -144,37 +144,31 @@ async fn profile_and_native_contact_real_quic_workflow_persistence_and_uninstall
         crate::setup::load_server_config(&profile).unwrap();
         install_lib(&profile, chat_id, &chat_package, &runtime).unwrap();
         install_lib(&profile, &id, &package, &runtime).unwrap();
-        let server = Server::load(profile.clone(), runtime.clone())
+        let server = load_server(profile.clone(), runtime.clone())
             .await
             .unwrap();
         let access = server.access.clone();
         // Contact submission and profile discovery use the host defaults.
         let sandbox = server.sandbox.clone();
-        let native = native_router(&server).layer(axum::middleware::from_fn_with_state(
-            access.clone(),
-            crate::routes::authorize,
-        ));
-        let api = server.router.read().unwrap().clone();
         let router = server.router.clone();
         let listener = endpoint
             .listen(
                 dhttp::Scope::Loopback.into(),
                 tower::service_fn(move |request: http::Request<Body>| {
-                    let router = router.read().unwrap().clone();
+                    let router = router.clone();
                     async move { router.oneshot(request.map(axum::body::Body::new)).await }
                 }),
             )
-            .await
             .unwrap();
-        let listener = tokio::spawn(listener);
-        resources.push((sandbox, access, native, profile, listener, api));
+
+        resources.push((sandbox, access, profile, listener));
     }
     let listeners = scopeguard::guard(resources, |resources| {
-        for (_, _, _, _, listener, _) in resources {
-            listener.abort();
+        for (_, _, _, listener) in resources {
+            drop(listener);
         }
     });
-    let (sandbox, access, _, profile, _, _) = &listeners[0];
+    let (sandbox, access, profile, _) = &listeners[0];
     let contact_db = Arc::new(std::sync::Mutex::new(
         crate::contact::database(profile).unwrap(),
     ));

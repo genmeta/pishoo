@@ -2,6 +2,7 @@
 use std::{error::Error, io, time::Duration};
 
 use bytes::Bytes;
+use dhttp::resolve::Resolve as _;
 use http_body_util::BodyExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -28,39 +29,21 @@ async fn run() -> Result<(), Failure> {
     }
     let identity =
         std::env::var("PISHOO_CLIENT_IDENTITY").unwrap_or_else(|_| "demo.dhttp.net".to_owned());
-    // A standalone client must explicitly install its name sources.
-    dhttp::resolve::Resolver::add(std::sync::Arc::new(dhttp::resolve::SystemResolver));
-    let h3_dns = std::sync::Arc::new(ddns::H3Resolver::anonymous(
-        ddns::resolvers::DHTTP_NAME_SERVICE.parse()?,
-    )?);
-    dhttp::resolve::Resolver::add(h3_dns.clone());
-    let mdns = ddns::mdns::MdnsResolverSet::new(ddns::resolvers::DHTTP_MDNS_SERVICE_DOMAIN);
     let h3_only = matches!(
         command.as_str(),
         "probe" | "nat-get" | "serve" | "query" | "publish"
     );
-    if !h3_only {
-        dhttp::resolve::Resolver::add(std::sync::Arc::new(mdns.clone()));
-    }
-    dhttp::DhttpNetwork::init().await?;
-    for (bound, device) in dhttp::AddressBook::global()
-        .inner_bindings()
-        .into_iter()
-        .filter(|_| !h3_only)
-    {
-        if qprotocol::Dock::global().find_socket(bound).is_some()
-            && let Err(error) = mdns
-                .upsert(ddns::mdns::MdnsBinding::new(device.name(), bound.ip()))
-                .await
-        {
-            eprintln!("client mDNS {} at {}: {error}", device.name(), bound.ip());
-        }
-    }
-    let home = dhttp_home::DhttpHome::for_user_home_dir(
+    dhttp::init().await?;
+    let resolver = ddns::Resolver::new(if h3_only {
+        dhttp::Scope::External.into()
+    } else {
+        dhttp::Scopes::ALL
+    })?;
+    let home = pishoo::identity::IdentityHome::for_user_home_dir(
         dirs::home_dir().ok_or("cannot locate user home directory")?,
     );
     let profile = home.identity_profile(&identity)?;
-    let endpoint = dhttp::Endpoint::load_from(profile.path()).await?;
+    let endpoint = profile.load_endpoint().await?;
     match command.as_str() {
         "probe" | "nat-get" | "serve" => {
             let target = if command == "nat-get" {
@@ -72,10 +55,7 @@ async fn run() -> Result<(), Failure> {
             } else {
                 None
             };
-            let addresses = dhttp::AddressBook::global();
-            let mut published = addresses.subscribe_ddns();
-            // Ordinary Network startup owns classification and heartbeat maintenance.
-            // Wait for its public mapping rather than probing the same socket twice.
+            let mut published = dhttp::watch_addresses(dhttp::Scope::External.into())?;
             tokio::time::timeout(Duration::from_secs(60), async {
                 while published.borrow_and_update().is_empty() {
                     published.changed().await.map_err(io::Error::other)?;
@@ -83,21 +63,13 @@ async fn run() -> Result<(), Failure> {
                 Ok::<_, io::Error>(())
             }).await??;
             eprintln!("Network DDNS after NAT: {:?}", published.borrow());
-            let dock = qprotocol::Dock::global();
-            let mut replay = addresses.subscribe_punch(dhttp::Scopes::ALL);
-            while let Ok(event) = replay.try_recv() {
-                if let qprotocol::AddressEvent::Added { bound, endpoint, nat } = event {
-                    if endpoint.scope() == Some(dhttp::Scope::External) {
-                        eprintln!("{bound}: NAT {nat:?}, mapped {endpoint}");
-                    } else if command != "probe" {
-                        // Acceptance deliberately excludes LAN/loopback shortcuts.
-                        addresses.remove(endpoint);
-                    }
-                }
+            let (candidate_tx, mut candidates) = tokio::sync::mpsc::unbounded_channel();
+            dhttp::AddressBook::global().attach_puncher(candidate_tx);
+            while let Ok(event) = candidates.try_recv() {
+                eprintln!("NAT candidate: {event:?}");
             }
-            // Every advertised public endpoint must already have a live QUIC alias.
             for endpoint in published.borrow().iter() {
-                if dock.topology().quic().find_socket(*endpoint).is_none() {
+                if qprotocol::Dock::global().topology().quic().find_socket(*endpoint).is_none() {
                     return Err(io::Error::other("public NAT mapping has no socket").into());
                 }
             }
@@ -135,8 +107,6 @@ async fn run() -> Result<(), Failure> {
         }
         "query" => {
             use futures::StreamExt as _;
-            let resolver =
-                ddns::H3Resolver::new(ddns::resolvers::DHTTP_NAME_SERVICE.parse()?, &endpoint)?;
             let target = args.next().unwrap_or(identity);
             let mut records = resolver.lookup(&target, "443", None).await?;
             while let Some((source, address)) = records.next().await {
@@ -147,9 +117,9 @@ async fn run() -> Result<(), Failure> {
             let addresses = args
                 .map(|address| address.parse::<dhttp::resolve::EndpointAddr>())
                 .collect::<Result<Vec<_>, _>>()?;
-            let resolver =
-                ddns::H3Resolver::new(ddns::resolvers::DHTTP_NAME_SERVICE.parse()?, &endpoint)?;
-            let lease = resolver.publish_endpoints(&identity, addresses).await?;
+            let publisher =
+                ddns::DdnsPublisher::new(ddns::DHTTP_NAME_SERVICE.parse()?, &endpoint)?;
+            let lease = publisher.publish(addresses).await?;
             println!("published {identity}: lease {lease:?}");
         }
         "smoke" => {
@@ -255,7 +225,7 @@ async fn run() -> Result<(), Failure> {
             }
             println!("HTTP/3 WASM upload and duplicate response trailers: 201");
 
-            let (mut upload, response) = endpoint.post(uri).await?;
+            let (mut upload, response) = open_stream(&endpoint, http::Request::post(uri).body(())?).await?;
             let mut response = response.await?;
             if response.version() != http::Version::HTTP_3
                 || response.status() != http::StatusCode::OK
@@ -285,7 +255,7 @@ async fn run() -> Result<(), Failure> {
             println!("HTTP/3 duplex Echo: each chunk arrived before upload EOF");
 
             let duplex_uri: http::Uri = "https://demo.dhttp.net/duplex".parse()?;
-            let (mut upload, response) = endpoint.post(duplex_uri).await?;
+            let (mut upload, response) = open_stream(&endpoint, http::Request::post(duplex_uri).body(())?).await?;
             let mut response = tokio::time::timeout(Duration::from_secs(5), response).await??;
             if response.version() != http::Version::HTTP_3
                 || response.status() != http::StatusCode::OK
@@ -317,7 +287,7 @@ async fn run() -> Result<(), Failure> {
             println!("HTTP/3 local proxy duplex: each chunk arrived before upload EOF");
 
             let uri: http::Uri = "https://demo.dhttp.net/api/echo/echo".parse()?;
-            let (mut upload, response) = endpoint.post(uri).await?;
+            let (mut upload, response) = open_stream(&endpoint, http::Request::post(uri).body(())?).await?;
             let mut response = response.await?;
             upload.write_all(b"abandoned\n").await?;
             let _ = tokio::time::timeout(Duration::from_secs(5), response.body_mut().frame())
@@ -359,8 +329,8 @@ async fn run() -> Result<(), Failure> {
                         .uri(format!("https://{authority}/api/websocket"))
                         .extension(std::sync::Arc::<str>::from("websocket"))
                         .header("sec-websocket-version", "13")
-                        .body(dhttp::WndBuf::new(64 * 1024))?;
-                    let (writer, response) = endpoint.from_request(request).await?;
+                        .body(())?;
+                    let (writer, response) = open_stream(&endpoint, request).await?;
                     let response = response.await?;
                     if response.status() != http::StatusCode::OK
                         || response.version() != http::Version::HTTP_3
@@ -500,7 +470,7 @@ async fn run() -> Result<(), Failure> {
             } else {
                 target.parse()?
             };
-            let (mut upload, response) = endpoint.post(uri).await?;
+            let (mut upload, response) = open_stream(&endpoint, http::Request::post(uri).body(())?).await?;
             let mut input = scopeguard::guard(
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -536,6 +506,7 @@ async fn run() -> Result<(), Failure> {
         }
         _ => return Err("usage: pishoo-client [echo [URL]|get URL|post URL BODY|put URL JSON|patch URL JSON|ha-websocket ORIGIN [ROUNDS]|ha-burst ORIGIN PATHS.json [ROUNDS]|smoke|probe|nat-get URL|serve|query [NAME]|publish [ADDRESS ...]]".into()),
     }
+    resolver.shutdown().await?;
     Ok(())
 }
 
@@ -574,15 +545,26 @@ async fn send_bytes(
             request = request.header(name.clone(), value.clone());
         }
     }
-    let (mut writer, response) = request.body(dhttp::WndBuf::new(64 * 1024)).await?;
-    let upload = scopeguard::guard(
-        tokio::spawn(async move {
-            writer.write_all(&bytes).await?;
-            writer.shutdown().await
-        }),
-        |task| task.abort(),
-    );
+    let (sending, response) = request.body(http_body_util::Full::new(bytes)).await?;
+    let upload = scopeguard::guard(tokio::spawn(sending), |task| task.abort());
     let response = response.await?;
     drop(scopeguard::ScopeGuard::into_inner(upload));
     Ok(response)
+}
+
+async fn open_stream(
+    endpoint: &dhttp::Endpoint,
+    request: http::Request<()>,
+) -> dhttp::Result<(
+    tokio::io::DuplexStream,
+    dhttp::BoxFuture<http::Response<dhttp::Body>>,
+)> {
+    use futures::TryStreamExt;
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let body = http_body_util::StreamBody::new(
+        tokio_util::io::ReaderStream::new(reader).map_ok(http_body::Frame::data),
+    );
+    let (sending, response) = endpoint.exchange(request.map(|()| body)).await?;
+    tokio::spawn(sending);
+    Ok((writer, response))
 }

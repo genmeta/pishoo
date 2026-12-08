@@ -97,7 +97,7 @@ pub(crate) fn response(
                 0
             },
         );
-        return builder.body(Body::empty()).map_err(Error::Http);
+        return builder.body(Body::default()).map_err(Error::Http);
     }
 
     // Neither our weak ETag nor a filesystem timestamp proves a strong
@@ -118,7 +118,7 @@ pub(crate) fn response(
                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
                 .header(header::CONTENT_RANGE, format!("bytes */{length}"))
                 .header(header::CONTENT_LENGTH, 0)
-                .body(Body::empty())
+                .body(Body::default())
                 .map_err(Error::Http)?;
             response.headers_mut().insert(
                 header::CACHE_CONTROL,
@@ -135,7 +135,7 @@ pub(crate) fn response(
             .as_ref(),
     );
     let body = if request.method() == Method::HEAD || count == 0 {
-        Body::empty()
+        Body::default()
     } else {
         file.seek(SeekFrom::Start(start))?;
         let mut reader =

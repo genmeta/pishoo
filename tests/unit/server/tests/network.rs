@@ -3,17 +3,24 @@ use std::{collections::BTreeMap, fmt, time::Duration};
 
 use bytes::Bytes;
 use dhttp::resolve::{EndpointAddr, Family, Resolve, ResolveFuture, Source};
-use dhttp_home::DhttpHome;
 use futures::{FutureExt, StreamExt};
 use http::{Method, StatusCode};
 use tokio::time::Instant;
 
-use super::{
-    ocsp::renew_ocsp,
-    run::{apply_ocsp, load_profile},
-    *,
-};
-use crate::test_support::credentials;
+use super::{ocsp::renew_ocsp, *};
+use crate::{identity::IdentityHome, test_support::credentials};
+
+async fn load_server(profile: IdentityProfile, runtime: Arc<WasmRuntime>) -> Result<Server> {
+    let config = load_server_config(&profile)?;
+    Server::load(
+        profile,
+        config,
+        runtime,
+        Router::new(),
+        Arc::new(Notify::new()),
+    )
+    .await
+}
 
 #[path = "network/transport.rs"]
 mod transport;
@@ -21,8 +28,8 @@ mod transport;
 #[path = "network/lib_http.rs"]
 mod lib_http;
 
-#[path = "network/workspace_split.rs"]
-mod workspace_split;
+#[path = "network/signed_http.rs"]
+mod signed_http;
 
 #[path = "network/system.rs"]
 mod system;
@@ -55,22 +62,18 @@ async fn websocket_real_h3_ha_roundtrip() {
             None => std::env::remove_var("DHTTP_HOME"),
         }
     });
-    dhttp::DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     qtls::RootCerts::set([dhttp::CertificateDer::from(
         std::fs::read(root.path().join("ca.der")).unwrap(),
     )])
     .unwrap();
-    let peer = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(peer.local_addr().unwrap());
-    qprotocol::Dock::global()
-        .add(peer.clone())
-        .unwrap()
+    let peer = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
         .unwrap();
-    let _socket = scopeguard::guard(peer, |peer| {
-        qprotocol::Dock::global().remove(&peer);
-    });
-    dhttp::resolve::Resolver::add(Arc::new(PeerResolver(address)));
-    let client = dhttp::Endpoint::load("alice").await.unwrap();
+    let address = EndpointAddr::direct(peer.socket().address());
+
+    qdns::NameService::add(Arc::new(PeerResolver(address)));
+    let client = crate::test_support::identity::load("alice").await.unwrap();
     let (upstream, task) = ha_upstream().await;
     let _upstream = scopeguard::guard(task, |task| task.abort());
     let profile = profile(root.path(), "receiver");
@@ -82,48 +85,15 @@ async fn websocket_real_h3_ha_roundtrip() {
             let mut wasm =
                 include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm")
                     .to_vec();
-            let manifest = br#"{"openapi":"3.1.0","info":{"title":"Note fixture","version":"1"},"paths":{"/upload":{"post":{}}}}"#;
-            let mut section = vec![14];
-            section.extend_from_slice(b"pishoo:openapi");
-            section.extend_from_slice(manifest);
-            wasm.push(0);
-            let mut length = section.len();
-            loop {
-                let byte = (length & 127) as u8;
-                length >>= 7;
-                wasm.push(byte | if length > 0 { 128 } else { 0 });
-                if length == 0 {
-                    break;
-                }
-            }
-            wasm.extend(section);
-            std::fs::create_dir_all(profile.join("lib/note")).unwrap();
-            std::fs::write(profile.join("lib/note/lib/component.wasm"), wasm).unwrap();
-            for location in [
-                "/api/note",
-                "/api/note/",
-                "= /api/note",
-                "= /api/note/upload",
-                "/api/note/child/",
-            ] {
-                config.execute("DELETE FROM proxy_location", []).unwrap();
-                config
-                    .execute(
-                        "INSERT INTO proxy_location VALUES(?1,?2)",
-                        [location, &format!("http://{upstream}")],
-                    )
-                    .unwrap();
-                let error = match Server::load(profile.clone(), runtime.clone()).await {
-                    Ok(_) => panic!("conflicting proxy accepted: {location}"),
-                    Err(error) => error,
-                };
-                assert!(matches!(error, Error::InvalidConfig(_)));
-                let message = error.to_string();
-                assert!(
-                    message.contains(location) && message.contains("reserved"),
-                    "{message}"
-                );
-            }
+            let manifest = br#"{"openapi":"3.1.0","info":{"title":"Note fixture","version":"1.0.0"},"paths":{"/upload":{"post":{}}},"x-pishoo":{"name":"note"}}"#;
+            append_openapi(&mut wasm, manifest);
+            crate::package::install_lib(
+                &profile,
+                "note",
+                &crate::package::tests::package_component(&wasm),
+                &runtime,
+            )
+            .unwrap();
         }
         config.execute("DELETE FROM proxy_location", []).unwrap();
         // HA owns its ordinary /api paths, independently of loaded /std/api Libs.
@@ -142,16 +112,20 @@ async fn websocket_real_h3_ha_roundtrip() {
                 )
                 .unwrap();
         }
-        let mut server = Server::load(profile.clone(), runtime.clone())
-            .await
-            .unwrap();
+        let mut server = load_server(profile.clone(), runtime.clone()).await.unwrap();
         assert_eq!(
-            server.sandbox.read().unwrap().libs.contains_key("note"),
+            server
+                .sandbox
+                .read()
+                .unwrap()
+                .libs
+                .keys()
+                .any(|id| crate::package::package_name(id) == "note"),
             loaded_lib
         );
         server
             .access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Unspecified,
                 "/api/websocket",
                 access_control::Effect::Deny,
@@ -167,20 +141,18 @@ async fn websocket_real_h3_ha_roundtrip() {
             .listen(
                 dhttp::Scope::Loopback.into(),
                 tower::service_fn(move |request: Request<Body>| {
-                    let app = app.read().unwrap().clone();
+                    let app = app.clone();
                     async move { app.oneshot(request.map(AxumBody::new)).await }
                 }),
             )
-            .await
             .unwrap();
-        let listener_task = scopeguard::guard(tokio::spawn(listener), |task| task.abort());
-        let mut request = ha_request(
-            "https://receiver.dhttp.net/api/websocket?case=ha",
-            dhttp::WndBuf::new(64 * 1024),
-        );
+        let listener_task = listener;
+        let mut request = ha_request("https://receiver.dhttp.net/api/websocket?case=ha", ());
         request.headers_mut().remove(http::header::CONNECTION);
         request.headers_mut().remove("x-drop");
-        let (writer, response) = client.from_request(request).await.unwrap();
+        let (writer, response) = crate::test_support::identity::open_stream(&client, request)
+            .await
+            .unwrap();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), response)
                 .await
@@ -192,7 +164,7 @@ async fn websocket_real_h3_ha_roundtrip() {
         drop(writer);
         server
             .access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Unspecified,
                 "/api/websocket",
                 access_control::Effect::Allow,
@@ -203,7 +175,7 @@ async fn websocket_real_h3_ha_roundtrip() {
         for path in ["/api/states", "/api/note"] {
             server
                 .access
-                .set_policy(
+                .set_rule(
                     access_control::Method::Unspecified,
                     path,
                     access_control::Effect::Allow,
@@ -221,28 +193,13 @@ async fn websocket_real_h3_ha_roundtrip() {
             response.into_body().collect().await.unwrap().to_bytes(),
             "[]"
         );
-        if loaded_lib {
-            for (path, expected) in [
-                ("/api/note", StatusCode::NOT_FOUND),
-                ("/api/note/", StatusCode::NOT_FOUND),
-                ("/api/note/missing", StatusCode::NOT_FOUND),
-                ("/api/note/upload", StatusCode::METHOD_NOT_ALLOWED),
-            ] {
-                let response = client
-                    .get(format!("https://receiver.dhttp.net{path}").parse().unwrap())
-                    .await
-                    .unwrap();
-                assert_eq!(response.status(), expected, "{path}");
-            }
-        }
         for _ in 0..2 {
-            let mut request = ha_request(
-                "https://receiver.dhttp.net/api/websocket?case=ha",
-                dhttp::WndBuf::new(64 * 1024),
-            );
+            let mut request = ha_request("https://receiver.dhttp.net/api/websocket?case=ha", ());
             request.headers_mut().remove(http::header::CONNECTION);
             request.headers_mut().remove("x-drop");
-            let (writer, response) = client.from_request(request).await.unwrap();
+            let (writer, response) = crate::test_support::identity::open_stream(&client, request)
+                .await
+                .unwrap();
             let response = tokio::time::timeout(Duration::from_secs(5), response)
                 .await
                 .unwrap()
@@ -264,9 +221,7 @@ async fn websocket_real_h3_ha_roundtrip() {
             .await;
             ha_exchange(&mut ws).await;
         }
-        let task = scopeguard::ScopeGuard::into_inner(listener_task);
-        task.abort();
-        let _ = task.await;
+        drop(listener_task);
         server.close().await.unwrap();
     }
 }
@@ -278,6 +233,12 @@ impl fmt::Display for PeerResolver {
         f.write_str("Workspace QUIC acceptance peer")
     }
 }
+
+impl qdns::Publish for PeerResolver {
+    fn publish(&self, _: &mut dyn Iterator<Item = EndpointAddr>) -> qdns::PublishFuture<'_> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
 impl Resolve for PeerResolver {
     fn lookup<'a>(&'a self, name: &'a str, _: &'a str, _: Option<Family>) -> ResolveFuture<'a> {
         async move {
@@ -286,6 +247,7 @@ impl Resolve for PeerResolver {
                 "receiver.dhttp.net"
                     | "alice.dhttp.net"
                     | "bob.dhttp.net"
+                    | "zero.ai.dhttp.net"
                     | "usopp.li.dhttp.net"
                     | "late.dhttp.net"
                     | "broken.dhttp.net"
@@ -301,6 +263,20 @@ fn profile(root: &std::path::Path, name: &str) -> IdentityProfile {
     std::fs::create_dir_all(profile.join(".volume/sys/setting")).unwrap();
     crate::configure(&profile, None, true).unwrap();
     profile
+}
+
+fn append_openapi(wasm: &mut Vec<u8>, document: &[u8]) {
+    let mut section = vec![14];
+    section.extend_from_slice(b"pishoo:openapi");
+    section.extend_from_slice(document);
+    wasm.push(0);
+    let mut length = section.len();
+    while length > 127 {
+        wasm.push((length & 127) as u8 | 128);
+        length >>= 7;
+    }
+    wasm.push(length as u8);
+    wasm.extend(section);
 }
 
 async fn owner_request(
@@ -328,13 +304,9 @@ async fn owner_bytes(
         .method(method)
         .uri(format!("https://{}{path}", server.name()))
         .header(http::header::CONTENT_TYPE, content_type)
-        .body(dhttp::WndBuf::new(64 * 1024))
+        .body(http_body_util::Full::new(Bytes::copy_from_slice(bytes)))
         .unwrap();
-    let (mut writer, response) = server.endpoint.from_request(request).await.unwrap();
-    use tokio::io::AsyncWriteExt;
-    writer.write_all(bytes).await.unwrap();
-    writer.shutdown().await.unwrap();
-    let response = response.await.unwrap();
+    let response = server.endpoint.send(request).await.unwrap();
     assert_eq!(response.version(), http::Version::HTTP_3);
     let status = response.status();
     let bytes = axum::body::to_bytes(AxumBody::new(response.into_body()), 1024 * 1024)
@@ -352,6 +324,8 @@ async fn owner_bytes(
 #[tokio::test]
 #[ignore = "run alone; requires OpenSSL/local TCP+UDP and owns global TLS/DNS/DHTTP_HOME"]
 async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use der::Decode;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -494,29 +468,28 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
             None => std::env::remove_var("DHTTP_HOME"),
         }
     });
-    dhttp::DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     qtls::RootCerts::set([dhttp::CertificateDer::from(
         std::fs::read(root.path().join("ca.der")).unwrap(),
     )])
     .unwrap();
-    let peer = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(peer.local_addr().unwrap());
-    qprotocol::Dock::global()
-        .add(peer.clone())
-        .unwrap()
+    let peer = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
         .unwrap();
-    let _socket = scopeguard::guard(peer, |peer| {
-        qprotocol::Dock::global().remove(&peer);
-    });
-    dhttp::resolve::Resolver::add(Arc::new(PeerResolver(address)));
+    let address = EndpointAddr::direct(peer.socket().address());
+
+    qdns::NameService::add(Arc::new(PeerResolver(address)));
     let profile = profile(root.path(), "receiver");
     crate::configure(&profile, Some("all"), true).unwrap();
-    let mut server = Server::load(profile, Arc::new(WasmRuntime::new().unwrap()))
+    let mut server = load_server(profile, Arc::new(WasmRuntime::new().unwrap()))
         .await
         .unwrap();
-    assert_eq!(server.endpoint.local_authority().unwrap().ocsp(), before);
+    assert_eq!(
+        server.endpoint.local_authority().unwrap().unwrap().ocsp(),
+        before
+    );
     assert_eq!(std::fs::read(server.profile.ocsp_path()).unwrap(), before);
-    let authority = server.endpoint.local_authority().unwrap();
+    let authority = server.endpoint.local_authority().unwrap().unwrap();
     let proof = authority.ocsp();
     let response = x509_ocsp::OcspResponse::from_der(proof)
         .unwrap()
@@ -540,21 +513,19 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
         );
     }
     // Keep the in-memory configuration and application resources through the update.
-    let router = server.router.clone();
-    let publisher = server.publisher.clone().unwrap();
-    let app = router.clone();
+    let endpoint_clone = server.endpoint.clone();
+    let app = server.router.clone();
     let listener = server
         .endpoint
         .listen(
             dhttp::Scope::Loopback.into(),
             tower::service_fn(move |request: Request<Body>| {
-                let app = app.read().unwrap().clone();
+                let app = app.clone();
                 async move { app.oneshot(request.map(AxumBody::new)).await }
             }),
         )
-        .await
         .unwrap();
-    let _listener = scopeguard::guard(tokio::spawn(listener), |task| task.abort());
+    let _listener = listener;
     let (status, _) = owner_request(
         &server,
         Method::GET,
@@ -565,6 +536,12 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
     assert_eq!(status, StatusCode::OK);
     // A disk config change must stay unapplied; no identity/Lib reload occurs.
     crate::configure(&server.profile, Some("internal"), true).unwrap();
+    let staged = rcgen::generate_simple_self_signed(vec![server.name().to_owned()]).unwrap();
+    std::fs::write(server.profile.cert_path(), staged.cert.pem()).unwrap();
+    let staged_key = server.profile.ssl_dir().join("staged-privkey.pem");
+    std::fs::write(&staged_key, staged.signing_key.serialize_pem()).unwrap();
+    std::fs::set_permissions(&staged_key, std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::rename(staged_key, server.profile.key_path()).unwrap();
 
     // Four days remaining is within the six-day renewal window: fetch even though it is
     // longer than the 72-hour polling period. Shorter/equal responses must leave bytes intact.
@@ -573,9 +550,13 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
         .modified()
         .unwrap();
     for _ in 0..2 {
-        let endpoint = renew_ocsp(&server.profile, &server.endpoint).await.unwrap();
-        apply_ocsp(&mut server, endpoint).await.unwrap();
-        assert_eq!(server.endpoint.local_authority().unwrap().ocsp(), before);
+        renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
+            .await
+            .unwrap();
+        assert_eq!(
+            server.endpoint.local_authority().unwrap().unwrap().ocsp(),
+            before
+        );
         assert_eq!(std::fs::read(server.profile.ocsp_path()).unwrap(), before);
         assert_eq!(
             std::fs::metadata(server.profile.ocsp_path())
@@ -586,17 +567,23 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
         );
     }
 
-    let endpoint = renew_ocsp(&server.profile, &server.endpoint).await.unwrap();
-    apply_ocsp(&mut server, endpoint).await.unwrap();
-    assert_eq!(server.endpoint.local_authority().unwrap().ocsp(), renewed);
+    renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.endpoint.local_authority().unwrap().unwrap().ocsp(),
+        renewed
+    );
+    assert_eq!(
+        endpoint_clone.local_authority().unwrap().unwrap().ocsp(),
+        renewed
+    );
     assert_eq!(std::fs::read(server.profile.ocsp_path()).unwrap(), renewed);
     assert_eq!(
         std::fs::read(default_ssl.join("stapling.ocsp")).unwrap(),
         before
     );
-    assert!(Arc::ptr_eq(&router, &server.router));
     assert_eq!(server.config.listen, "all");
-    assert!(!Arc::ptr_eq(&publisher, server.publisher.as_ref().unwrap()));
     // The existing pooled connection remains usable after renewal.
     let (status, settings) = owner_request(
         &server,
@@ -608,10 +595,10 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
     assert_eq!(status, StatusCode::OK, "{settings}");
     // Anonymous traffic creates a different connection and verifies the renewed TLS staple.
     let request = Request::builder()
-        .uri("https://receiver.dhttp.net/std/profile")
+        .uri("https://receiver.dhttp.net/std/sys/listen")
         .body(http_body_util::Empty::<Bytes>::new())
         .unwrap();
-    let response = dhttp::Request::new(request).await.unwrap();
+    let response = dhttp::Endpoint::anonymous().send(request).await.unwrap();
     // TLS succeeds with the renewed staple; native ACL still denies anonymous access.
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(
@@ -623,13 +610,24 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
         server.name()
     );
     // Equal lifetime after a successful renewal also preserves the selected response.
-    let endpoint = renew_ocsp(&server.profile, &server.endpoint).await.unwrap();
-    apply_ocsp(&mut server, endpoint).await.unwrap();
-    assert_eq!(server.endpoint.local_authority().unwrap().ocsp(), renewed);
+    renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.endpoint.local_authority().unwrap().unwrap().ocsp(),
+        renewed
+    );
     assert_eq!(std::fs::read(server.profile.ocsp_path()).unwrap(), renewed);
 
-    assert!(renew_ocsp(&server.profile, &server.endpoint).await.is_err());
-    assert_eq!(server.endpoint.local_authority().unwrap().ocsp(), renewed);
+    assert!(
+        renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        server.endpoint.local_authority().unwrap().unwrap().ocsp(),
+        renewed
+    );
     assert_eq!(std::fs::read(server.profile.ocsp_path()).unwrap(), renewed);
     tokio::time::timeout(
         Duration::from_secs(2),
@@ -642,16 +640,24 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
     // A longer proof installed on disk since startup is loaded without a network fetch.
     // The responder has closed, so any attempted fetch would fail this renewal.
     std::fs::write(server.profile.ocsp_path(), &cached).unwrap();
-    let endpoint = renew_ocsp(&server.profile, &server.endpoint).await.unwrap();
-    apply_ocsp(&mut server, endpoint).await.unwrap();
-    assert_eq!(server.endpoint.local_authority().unwrap().ocsp(), cached);
+    renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.endpoint.local_authority().unwrap().unwrap().ocsp(),
+        cached
+    );
     assert_eq!(std::fs::read(server.profile.ocsp_path()).unwrap(), cached);
 
     // A long-lived in-memory proof also skips fetching and repairs an invalid disk cache.
     std::fs::write(server.profile.ocsp_path(), b"invalid cache").unwrap();
-    let endpoint = renew_ocsp(&server.profile, &server.endpoint).await.unwrap();
-    apply_ocsp(&mut server, endpoint).await.unwrap();
-    assert_eq!(server.endpoint.local_authority().unwrap().ocsp(), cached);
+    renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.endpoint.local_authority().unwrap().unwrap().ocsp(),
+        cached
+    );
     assert_eq!(std::fs::read(server.profile.ocsp_path()).unwrap(), cached);
     server.close().await.unwrap();
 }
@@ -714,7 +720,7 @@ async fn identity_validation_failure_skips_profile_and_loads_other_identities() 
     }
 
     let runtime = Arc::new(WasmRuntime::new().unwrap());
-    let error = Server::load(
+    let error = load_server(
         IdentityProfile::try_from(root.path().join("expired")).unwrap(),
         runtime.clone(),
     )
@@ -736,51 +742,37 @@ async fn identity_validation_failure_skips_profile_and_loads_other_identities() 
             .is_none()
     );
     let mut servers = BTreeMap::new();
-    assert!(
-        !reconcile_profiles(
-            &ddns::mdns::MdnsResolverSet::new("pishoo-test.local"),
-            &DhttpHome::new(root.path().to_path_buf()),
-            None,
-            &mut servers,
-            runtime.clone()
-        )
-        .await
-        .unwrap()
-    );
+    reconcile_profiles(
+        &IdentityHome::new(root.path().to_path_buf()),
+        &mut servers,
+        runtime.clone(),
+    )
+    .await
+    .unwrap();
     assert!(servers.is_empty());
     assert!(!browser.join(".volume/sys/setting").exists());
     assert!(!browser.join("file").exists());
-    // Startup skips invalid identities and still loads later valid profiles.
+    // Configured identities with invalid credentials are isolated from the healthy host.
     for name in ["missing", "malformed", "expired", "bad-key"] {
-        let identity = IdentityProfile::try_from(root.path().join(name)).unwrap();
+        let identity = profile(root.path(), name);
+        crate::configure(&identity, Some("all"), false).unwrap();
         assert!(
-            load_profile(identity.clone(), runtime.clone())
+            load_profile(identity, runtime.clone())
                 .await
                 .unwrap()
                 .is_none(),
             "{name} must be skipped"
         );
-        assert!(
-            !identity.join(".volume/sys/setting").exists(),
-            "{name} must not be initialized"
-        );
     }
-    let mut valid = load_profile(profile(root.path(), "valid"), runtime.clone())
+    let valid = profile(root.path(), "valid");
+    crate::configure(&valid, Some("all"), false).unwrap();
+    let mut hosted = load_profile(valid, runtime.clone())
         .await
         .unwrap()
-        .expect("a valid identity after invalid profiles must load");
-    assert_eq!(valid.name(), "valid.dhttp.net");
-    valid.close().await.unwrap();
-    // A real empty v1 bootstrap is still supported through the run loop's loader.
-    let empty_profile = IdentityProfile::try_from(root.path().join("valid")).unwrap();
-    std::fs::write(empty_profile.join(".volume/sys/setting/database"), []).unwrap();
-    let mut recovered = load_profile(empty_profile, runtime.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_ne!(recovered.config.listen, "off");
-    assert_eq!(recovered.config.listen, "all");
-    recovered.close().await.unwrap();
+        .expect("the valid identity must load");
+    assert_eq!(hosted.name(), "valid.dhttp.net");
+    assert_eq!(hosted.config.listen, "all");
+    hosted.close().await.unwrap();
 
     // A corrected identity must not be remembered as permanently invalid.
     #[cfg(unix)]
@@ -803,23 +795,23 @@ async fn identity_validation_failure_skips_profile_and_loads_other_identities() 
     let config = profile(root.path(), "bad-config");
     crate::setup::open_config(&config, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .unwrap()
-        .execute_batch("UPDATE settings SET listen=99;")
+        .execute_batch("INSERT INTO setting(key,value) VALUES('listen','99') ON CONFLICT(key) DO UPDATE SET value='99';")
         .unwrap();
     assert!(matches!(
         load_profile(config, runtime.clone()).await,
         Err(Error::InvalidConfig(_))
     ));
     let lib = profile(root.path(), "bad-lib");
-    load_server_config(&lib).unwrap();
+    crate::configure(&lib, Some("all"), false).unwrap();
     crate::setup::open_config(&lib, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .unwrap()
         .execute(
-            "INSERT INTO package(has_lib,has_app,name,author,version) VALUES(1,0,'broken',NULL,'1.0.0')",
+            "INSERT INTO package(has_lib,has_app,name,author,version,installed_at,updated_at) VALUES(1,0,'broken','alice.dhttp.net','1.0.0',1,1)",
             [],
         )
         .unwrap();
-    std::fs::create_dir_all(lib.join("lib/broken")).unwrap();
-    std::fs::write(lib.join("lib/broken/.unused-payload"), b"not WASM").unwrap();
+    std::fs::create_dir_all(lib.join("lib")).unwrap();
+    std::fs::write(lib.join("lib/broken.wasm.1.0.0"), b"not WASM").unwrap();
     assert!(matches!(
         load_profile(lib, runtime).await,
         Err(Error::InvalidComponent(_))
@@ -847,64 +839,47 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
             None => std::env::remove_var("DHTTP_HOME"),
         }
     });
-    dhttp::DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     qtls::RootCerts::set([dhttp::CertificateDer::from(
         std::fs::read(root.path().join("ca.der")).unwrap(),
     )])
     .unwrap();
-    let peer = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(peer.local_addr().unwrap());
-    qprotocol::Dock::global()
-        .add(peer.clone())
-        .unwrap()
+    let peer = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
         .unwrap();
-    let _socket = scopeguard::guard(peer, |peer| {
-        qprotocol::Dock::global().remove(&peer);
-    });
-    dhttp::resolve::Resolver::add(Arc::new(PeerResolver(address)));
-    let mut server = Server::load(
+    let address = EndpointAddr::direct(peer.socket().address());
+
+    qdns::NameService::add(Arc::new(PeerResolver(address)));
+    let mut server = load_server(
         profile(root.path(), "receiver"),
         Arc::new(WasmRuntime::new().unwrap()),
     )
     .await
     .unwrap();
-    let app = server.router.clone();
-    let listener_app = app.clone();
-    let listener = server
-        .endpoint
-        .listen(
-            dhttp::Scope::Loopback.into(),
-            tower::service_fn(move |request: Request<Body>| {
-                let app = listener_app.read().unwrap().clone();
-                async move { app.oneshot(request.map(AxumBody::new)).await }
-            }),
-        )
-        .await
-        .unwrap();
-    let _listener = scopeguard::guard(tokio::spawn(listener), |task| task.abort());
+    let listen = |server: &Server| {
+        let router = server.router.clone();
+        server
+            .endpoint
+            .listen(
+                dhttp::Scope::Loopback.into(),
+                tower::service_fn(move |request: Request<Body>| {
+                    let router = router.clone();
+                    async move { router.oneshot(request.map(AxumBody::new)).await }
+                }),
+            )
+            .unwrap()
+    };
+    let listener = listen(&server);
 
     // Exercise the new disk APIs through real TLS, daccess and H3 transport.
     let mut wasm =
         include_bytes!("../../../fixtures/wasi-http-stream-response-until-cancelled.wasm").to_vec();
-    let doc = br#"{"openapi":"3.1.0","info":{"title":"Test","version":"1"},"paths":{"/upload":{"post":{}}}}"#;
-    let mut section = vec![14];
-    section.extend_from_slice(b"pishoo:openapi");
-    section.extend_from_slice(doc);
-    wasm.push(0);
-    let mut length = section.len();
-    loop {
-        let b = (length & 127) as u8;
-        length >>= 7;
-        wasm.push(b | if length > 0 { 128 } else { 0 });
-        if length == 0 {
-            break;
-        }
-    }
-    wasm.extend(section);
+    let doc = br#"{"openapi":"3.1.0","info":{"title":"Test","version":"1.0.0"},"paths":{"/upload":{"post":{}}},"x-pishoo":{"name":"note"}}"#;
+    append_openapi(&mut wasm, doc);
     let (status, saved) = owner_bytes(
         &server,
         Method::PUT,
-        "/std/sys/pkg?name=note",
+        "/std/sys/package/note",
         &wasm,
         "application/wasm",
     )
@@ -920,17 +895,25 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
         &runtime,
     )
     .unwrap();
-    assert!(!server.sandbox.read().unwrap().libs.contains_key("note"));
+    assert!(
+        !server
+            .sandbox
+            .read()
+            .unwrap()
+            .libs
+            .keys()
+            .any(|id| crate::package::package_name(id) == "note")
+    );
     assert_eq!(
         owner_request(
             &server,
             Method::GET,
-            "/std/sys/pkg/list",
+            "/std/sys/package/list",
             serde_json::Value::Null
         )
         .await
-        .1[0]["id"],
-        "note"
+        .1["items"][0]["id"],
+        "alice.dhttp.net/note"
     );
     assert!(server.sandbox.read().unwrap().libs.is_empty());
     for (location, upstream) in [
@@ -940,8 +923,8 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
         assert_eq!(
             owner_request(
                 &server,
-                Method::PATCH,
-                "/std/sys/forward",
+                Method::PUT,
+                "/std/sys/mount",
                 serde_json::json!({"location":location,"proxy_pass":upstream})
             )
             .await
@@ -949,22 +932,27 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
             StatusCode::OK
         );
     }
-    assert_eq!(
-        owner_request(
-            &server,
-            Method::GET,
-            "/std/sys/forward?location=%2Fone",
-            serde_json::Value::Null
+    let (status, mounts) = owner_request(
+        &server,
+        Method::GET,
+        "/std/sys/mount/list",
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mounts["items"][0]["location"], "/one");
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("location", "/one")
+        .append_pair(
+            "proxy_pass",
+            mounts["items"][0]["proxy_pass"].as_str().unwrap(),
         )
-        .await
-        .1["location"],
-        "/one"
-    );
+        .finish();
     assert_eq!(
         owner_request(
             &server,
             Method::DELETE,
-            "/std/sys/forward?location=%2Fone",
+            &format!("/std/sys/mount?{query}"),
             serde_json::Value::Null
         )
         .await
@@ -1003,15 +991,16 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
     let proxies =
         serde_json::json!([{"location":"/service/","proxy_pass":"http://127.0.0.1:8080/"}]);
     let (status, saved) =
-        owner_request(&server, Method::PUT, "/std/sys/forward", proxies.clone()).await;
+        owner_request(&server, Method::PUT, "/std/sys/mount", proxies[0].clone()).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
-    assert_eq!(saved, proxies);
+    assert!(saved["items"].as_array().unwrap().contains(&proxies[0]));
     assert!(
         server.config.proxy_locations.is_empty(),
         "proxies remain desired until the run loop applies them"
     );
+    drop(listener);
     server.close().await.unwrap();
-    server = Server::load(
+    server = load_server(
         server.profile.clone(),
         Arc::new(WasmRuntime::new().unwrap()),
     )
@@ -1021,22 +1010,33 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
         server.config.listen, "internal",
         "restart loads the saved listen setting"
     );
-    assert_eq!(server.config.proxy_locations[0].location, "/service/");
-    *app.write().unwrap() = server.router.read().unwrap().clone();
-    assert!(server.sandbox.read().unwrap().libs.contains_key("note"));
+    assert!(
+        server
+            .config
+            .proxy_locations
+            .iter()
+            .any(|proxy| proxy.location == "/service/")
+    );
+    let _listener = listen(&server);
+    assert!(
+        server
+            .sandbox
+            .read()
+            .unwrap()
+            .libs
+            .keys()
+            .any(|id| crate::package::package_name(id) == "note")
+    );
     use http_body_util::BodyExt;
-    use tokio::io::AsyncWriteExt;
-    let (mut upload, response) = server
+    let mut response = server
         .endpoint
         .post(
-            format!("https://{}/std/upload", server.name())
+            format!("https://{}/note/upload", server.name())
                 .parse()
                 .unwrap(),
         )
         .await
         .unwrap();
-    upload.shutdown().await.unwrap();
-    let mut response = response.await.unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
     assert!(
         response
@@ -1052,17 +1052,17 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
     let (status, saved) = owner_request(
         &server,
         Method::GET,
-        "/std/sys/forward",
+        "/std/sys/mount/list",
         serde_json::Value::Null,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
-    assert_eq!(saved, proxies);
+    assert!(saved["items"].as_array().unwrap().contains(&proxies[0]));
     let (status, _) = owner_request(
         &server,
         Method::PUT,
-        "/std/sys/forward",
-        serde_json::json!([{"location":"/std/sys/listen","proxy_pass":"127.0.0.1:8080"}]),
+        "/std/sys/mount",
+        serde_json::json!({"location":"/std/sys/listen","proxy_pass":"127.0.0.1:8080"}),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -1070,30 +1070,30 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
         owner_request(
             &server,
             Method::GET,
-            "/std/sys/forward",
+            "/std/sys/mount/list",
             serde_json::Value::Null
         )
         .await
         .1,
-        proxies
+        saved
     );
 
     assert_eq!(
         owner_request(
             &server,
             Method::GET,
-            "/std/sys/pkg/list",
+            "/std/sys/package/list",
             serde_json::Value::Null
         )
         .await
-        .1[0]["id"],
-        "note"
+        .1["items"][0]["id"],
+        "alice.dhttp.net/note"
     );
     assert_eq!(
         owner_request(
             &server,
             Method::DELETE,
-            "/std/sys/pkg?name=note",
+            "/std/sys/package/note",
             serde_json::Value::Null
         )
         .await
@@ -1101,12 +1101,12 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
         StatusCode::NO_CONTENT
     );
     assert!(server.sandbox.read().unwrap().libs.is_empty());
-    assert!(!server.profile.join("lib/note.wasm").exists());
+    assert!(!server.profile.join("lib/note.wasm.1.0.0").exists());
     assert!(server.profile.join(".volume/note").is_dir());
-    // An explicit ACL allows a different verified TLS identity to manage the profile.
+    // The named peer may list packages. Listen settings require the identity owner.
     server
         .access
-        .set_policy(
+        .set_rule(
             access_control::Method::Unspecified,
             "/std/sys",
             access_control::Effect::Allow,
@@ -1114,7 +1114,7 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
         )
         .await
         .unwrap();
-    let alice = dhttp::Endpoint::load("alice").await.unwrap();
+    let alice = crate::test_support::identity::load("alice").await.unwrap();
     let response = alice
         .get(
             format!("https://{}/std/sys/listen", server.name())
@@ -1124,10 +1124,10 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
         .await
         .unwrap();
     assert_eq!(response.version(), http::Version::HTTP_3);
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let response = alice
         .get(
-            format!("https://{}/std/sys/pkg/list", server.name())
+            format!("https://{}/std/sys/package/list", server.name())
                 .parse()
                 .unwrap(),
         )
@@ -1135,7 +1135,7 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    let response = dhttp::Anonymous
+    let response = dhttp::Endpoint::anonymous()
         .get(
             format!("https://{}/std/sys/listen", server.name())
                 .parse()
@@ -1148,7 +1148,7 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
     // Rules still govern the owner, as on existing management endpoints.
     server
         .access
-        .set_policy(
+        .set_rule(
             access_control::Method::Unspecified,
             "/std/sys",
             access_control::Effect::Deny,
@@ -1170,11 +1170,6 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "run alone; exercises the live run loop with OpenSSL/local HTTP+QUIC, process TLS/DNS/home and SIGTERM"]
 async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart() {
-    #[cfg(target_os = "linux")]
-    assert!(
-        !rustix::process::geteuid().is_root(),
-        "run this isolated user-home scenario as an ordinary user"
-    );
     let local = tokio::task::LocalSet::new();
     let scenario = async {
         let root = tempfile::tempdir().unwrap();
@@ -1188,17 +1183,26 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
                 ("broken", "broken.dhttp.net"),
             ],
         );
-        let old_home = std::env::var_os("HOME");
+        let old_home = std::env::var_os("DHTTP_HOME");
         unsafe {
-            std::env::set_var("HOME", root.path());
+            std::env::set_var("DHTTP_HOME", &identity_home);
         }
         let _environment = scopeguard::guard(old_home, |previous| unsafe {
             match previous {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
+                Some(value) => std::env::set_var("DHTTP_HOME", value),
+                None => std::env::remove_var("DHTTP_HOME"),
             }
         });
-        dhttp::DhttpNetwork::init().await.unwrap();
+        let signal = |signal: &str| {
+            assert!(
+                std::process::Command::new("/bin/kill")
+                    .args([signal, &std::process::id().to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        dhttp::init().await.unwrap();
         qtls::RootCerts::set([dhttp::CertificateDer::from(
             std::fs::read(identity_home.as_path().join("ca.der")).unwrap(),
         )])
@@ -1207,28 +1211,25 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
             .with_ansi(false)
             .with_env_filter("warn,pishoo=info")
             .try_init();
-        let bindings = qprotocol::AddressBook::global().inner_bindings();
-        let (address, _) = bindings
-            .iter()
-            .find(|(address, device)| {
-                address.is_ipv4() && (device.name() == "en0" || device.name() == "eth0")
-            })
-            .or_else(|| bindings.iter().find(|(address, _)| address.is_ipv4()))
-            .expect("a local internal IPv4 binding");
-        dhttp::resolve::Resolver::add(Arc::new(PeerResolver(EndpointAddr::direct(*address))));
+        let peer = qprotocol::Dock::global()
+            .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+            .unwrap();
+        qdns::NameService::add(Arc::new(PeerResolver(EndpointAddr::direct(
+            peer.socket().address(),
+        ))));
         let receiver_profile = profile(identity_home.as_path(), "receiver");
         let db = crate::setup::open_config(
             &receiver_profile,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )
         .unwrap();
-        db.execute("UPDATE settings SET listen='internal'", [])
+        db.execute("INSERT INTO setting(key,value) VALUES('listen','loopback') ON CONFLICT(key) DO UPDATE SET value='loopback'", [])
             .unwrap();
         for name in ["late", "broken"] {
             let identity = profile(identity_home.as_path(), name);
             crate::setup::open_config(&identity, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
                 .unwrap()
-                .execute("UPDATE settings SET listen='internal'", [])
+                .execute("INSERT INTO setting(key,value) VALUES('listen','loopback') ON CONFLICT(key) DO UPDATE SET value='loopback'", [])
                 .unwrap();
             std::fs::rename(
                 identity.path(),
@@ -1241,9 +1242,11 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
         }
         std::fs::create_dir_all(receiver_profile.join("file")).unwrap();
         std::fs::write(receiver_profile.join("file/keep.txt"), b"kept").unwrap();
-        let receiver = dhttp::Endpoint::load("receiver").await.unwrap();
+        let receiver = crate::test_support::identity::load("receiver")
+            .await
+            .unwrap();
         let mut running = scopeguard::guard(tokio::task::spawn_local(run()), |task| task.abort());
-        wait_live_body(&receiver, "/std/file/keep.txt", b"kept").await;
+        wait_live_body(&receiver, "/std/sys/file/keep.txt", b"kept").await;
 
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_address = upstream.local_addr().unwrap();
@@ -1275,79 +1278,51 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
         );
         // HTTP writes return the desired settings; the run loop applies them asynchronously.
         let request = Request::builder()
-            .method(Method::PATCH)
-            .uri("https://receiver.dhttp.net/std/sys/forward")
+            .method(Method::PUT)
+            .uri("https://receiver.dhttp.net/std/sys/mount")
             .header(http::header::CONTENT_TYPE, "application/json")
-            .body(dhttp::WndBuf::new(64 * 1024))
+            .body(())
             .unwrap();
-        let (mut writer, response) = receiver.from_request(request).await.unwrap();
+        let (mut writer, response) = crate::test_support::identity::open_stream(&receiver, request)
+            .await
+            .unwrap();
         use tokio::io::AsyncWriteExt;
         writer.write_all(serde_json::to_string(&serde_json::json!({"location":"/live", "proxy_pass":format!("http://{upstream_address}")})).unwrap().as_bytes()).await.unwrap();
         writer.shutdown().await.unwrap();
         assert_eq!(response.await.unwrap().status(), StatusCode::OK);
-        assert!(
-            std::process::Command::new("kill")
-                .args(["-HUP", &std::process::id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
         wait_live_body(&receiver, "/live", b"live /live").await;
-        // Scope changes unregister and re-register this same Server without worker reload.
-        crate::setup::config_database(
-            &receiver_profile,
-            &Method::PATCH,
-            &"/std/sys/listen".parse().unwrap(),
-            Some(serde_json::json!({"listen":"off"})),
-        )
-        .unwrap();
-        wait_live_rejection(&receiver, "/std/file/keep.txt").await;
-        assert!(
-            db.query_row("SELECT listen FROM settings", [], |row| row
-                .get::<_, String>(0))
-                .unwrap()
-                == "off"
-        );
-        crate::setup::config_database(
-            &receiver_profile,
-            &Method::PATCH,
-            &"/std/sys/listen".parse().unwrap(),
-            Some(serde_json::json!({"listen":"internal"})),
-        )
-        .unwrap();
-        wait_live_body(&receiver, "/live", b"live /live").await;
-        // Same Endpoint/connection pool before and after disable; persisted scope survives.
-        crate::setup::config_database(
-            &receiver_profile,
-            &Method::PATCH,
-            &"/std/sys/listen".parse().unwrap(),
-            Some(serde_json::json!({"listen":"off"})),
-        )
-        .unwrap();
-        wait_live_rejection(&receiver, "/std/file/keep.txt").await;
+
+        let request = Request::builder()
+            .method(Method::PATCH)
+            .uri("https://receiver.dhttp.net/std/sys/listen")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(http_body_util::Full::new(Bytes::from_static(
+                br#"{"listen":"off"}"#,
+            )))
+            .unwrap();
         assert_eq!(
-            db.query_row("SELECT listen FROM settings", [], |row| row
-                .get::<_, String>(0))
-                .unwrap(),
-            "off"
+            receiver.send(request).await.unwrap().status(),
+            StatusCode::OK
         );
-        crate::setup::config_database(
-            &receiver_profile,
-            &Method::PATCH,
-            &"/std/sys/listen".parse().unwrap(),
-            Some(serde_json::json!({"listen":"internal"})),
-        )
-        .unwrap();
-        wait_live_body(&receiver, "/std/file/keep.txt", b"kept").await;
+        wait_live_rejection(&receiver, "/std/sys/file/keep.txt").await;
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM setting WHERE key='listen'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        db.execute("INSERT INTO setting VALUES('listen','loopback')", [])
+            .unwrap();
+        signal("-HUP");
+        wait_live_body(&receiver, "/std/sys/file/keep.txt", b"kept").await;
         wait_live_body(&receiver, "/live", b"live /live").await;
 
         // A broken new profile is retried without preventing a later valid one from loading.
-        std::fs::create_dir_all(identity_home.as_path().join(".broken/lib/bad")).unwrap();
         std::fs::write(
-            root.path()
-                .join(".dhttp")
-                .as_path()
-                .join(".broken/lib/bad/.unused-payload"),
+            identity_home.as_path().join(".broken/ssl/fullchain.crt"),
             b"broken",
         )
         .unwrap();
@@ -1364,39 +1339,40 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
         let late_profile = IdentityProfile::try_from(identity_home.as_path().join("late")).unwrap();
         std::fs::create_dir_all(late_profile.join("file")).unwrap();
         std::fs::write(late_profile.join("file/late.txt"), b"discovered").unwrap();
-        let late = dhttp::Endpoint::load("late").await.unwrap();
-        wait_live_body(&late, "/std/file/late.txt", b"discovered").await;
+        let late = crate::test_support::identity::load("late").await.unwrap();
+        let response = receiver
+            .post("https://receiver.dhttp.net/sys/reload".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        axum::body::to_bytes(AxumBody::new(response.into_body()), 1024)
+            .await
+            .unwrap();
+        wait_live_body(&late, "/std/sys/file/late.txt", b"discovered").await;
         wait_live_body(&receiver, "/live", b"live /live").await;
-        std::fs::rename(late_profile.path(), identity_home.as_path().join(".late")).unwrap();
-        wait_live_rejection(&late, "/std/file/late.txt").await;
+        let request = Request::builder()
+            .method(Method::DELETE)
+            .uri("https://receiver.dhttp.net/sys/user/late")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        assert_eq!(
+            receiver.send(request).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(!late_profile.path().exists());
+        wait_live_rejection(&late, "/std/sys/file/late.txt").await;
         wait_live_body(&receiver, "/live", b"live /live").await;
 
-        assert!(
-            std::process::Command::new("/bin/kill")
-                .args(["-TERM", &std::process::id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
+        signal("-TERM");
         tokio::time::timeout(Duration::from_secs(20), &mut *running)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        // Shutdown releases the original listener registration as well.
-        let listener = receiver
-            .listen(
-                dhttp::Scope::Internal.into(),
-                tower::service_fn(|_: Request<Body>| async {
-                    Ok::<_, std::convert::Infallible>(http::Response::new(http_body_util::Empty::<
-                        Bytes,
-                    >::new(
-                    )))
-                }),
-            )
-            .await
-            .unwrap();
-        drop(listener);
+        assert!(
+            dhttp::active_bindings().is_err(),
+            "shutdown left DHTTP running"
+        );
     };
     local.run_until(scenario).await;
 }
@@ -1404,7 +1380,7 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
 async fn wait_live_body(endpoint: &dhttp::Endpoint, path: &str, expected: &[u8]) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let uri = format!("https://{}{path}", endpoint.name())
+        let uri = format!("https://{}{path}", endpoint.name().unwrap())
             .parse()
             .unwrap();
         if let Ok(Ok(response)) =
@@ -1430,7 +1406,7 @@ async fn wait_live_body(endpoint: &dhttp::Endpoint, path: &str, expected: &[u8])
 async fn wait_live_rejection(endpoint: &dhttp::Endpoint, path: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let uri = format!("https://{}{path}", endpoint.name())
+        let uri = format!("https://{}{path}", endpoint.name().unwrap())
             .parse()
             .unwrap();
         if let Ok(Err(_)) = tokio::time::timeout(Duration::from_secs(2), endpoint.get(uri)).await {
@@ -1443,3 +1419,226 @@ async fn wait_live_rejection(endpoint: &dhttp::Endpoint, path: &str) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run alone with OpenSSL and local UDP; changes process-wide DHTTP trust and resolution"]
+async fn contact_direct_delivery_over_quic_and_denial_leave_no_outbound_queue() {
+    let temp = tempfile::tempdir().unwrap();
+    credentials::generate(
+        temp.path(),
+        &[
+            ("alice", "alice.dhttp.net"),
+            ("bob", "bob.dhttp.net"),
+            ("receiver", "receiver.dhttp.net"),
+        ],
+    );
+    let old_home = std::env::var_os("DHTTP_HOME");
+    unsafe {
+        std::env::set_var("DHTTP_HOME", temp.path());
+    }
+    let _environment = scopeguard::guard(old_home, |old| unsafe {
+        match old {
+            Some(old) => std::env::set_var("DHTTP_HOME", old),
+            None => std::env::remove_var("DHTTP_HOME"),
+        }
+    });
+    dhttp::init().await.unwrap();
+    qtls::RootCerts::set([qtls::CertificateDer::from(
+        std::fs::read(temp.path().join("ca.der")).unwrap(),
+    )])
+    .unwrap();
+    let socket = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let address = EndpointAddr::direct(socket.socket().address());
+
+    qdns::NameService::add(Arc::new(PeerResolver(address)));
+    let runtime = Arc::new(WasmRuntime::new().unwrap());
+    let mut servers = Vec::new();
+    for name in ["alice", "bob", "receiver"] {
+        let profile = IdentityProfile::try_from(temp.path().join(name)).unwrap();
+        crate::configure(&profile, None, true).unwrap();
+        servers.push(load_server(profile, runtime.clone()).await.unwrap());
+    }
+    let alice = &servers[0];
+    let bob = &servers[1];
+    let slow = &servers[2];
+    let ready = bob.router.clone();
+    let received = bob
+        .endpoint
+        .listen(
+            dhttp::Scope::Loopback.into(),
+            tower::service_fn(move |request: http::Request<Body>| {
+                let ready = ready.clone();
+                async move { ready.oneshot(request.map(AxumBody::new)).await }
+            }),
+        )
+        .unwrap();
+    let timed_out = slow
+        .endpoint
+        .listen(
+            dhttp::Scope::Loopback.into(),
+            tower::service_fn(|_: http::Request<Body>| {
+                std::future::pending::<Result<http::Response<AxumBody>>>()
+            }),
+        )
+        .unwrap();
+    let _listeners = [received, timed_out];
+    let alice_owner = alice.endpoint.local_authority().unwrap().unwrap();
+    let bob_owner = bob.endpoint.local_authority().unwrap().unwrap();
+    let route = |name: &str| format!("/std/contact/{name}");
+    let contact = |method: Method,
+                   server: &Server,
+                   authority: dhttp::LocalAuthority,
+                   peer: &str,
+                   body: serde_json::Value| {
+        let router = server.router.clone();
+        let request = Request::builder()
+            .method(method)
+            .uri(route(peer))
+            .extension(authority)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(AxumBody::from(body.to_string()))
+            .unwrap();
+        async move { router.oneshot(request).await.unwrap() }
+    };
+
+    let response = contact(
+        Method::POST,
+        alice,
+        alice_owner.clone(),
+        "bob",
+        serde_json::json!({
+            "application_id":"4".repeat(64),"description":"connect","offers":{"/example":["GET"]},
+            "requested_access":{"/example":["POST"]}
+        }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap()
+        )
+    );
+    assert!(
+        crate::contact::bound_subject(&alice.profile, bob.endpoint.name().unwrap())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        crate::contact::bound_subject(&bob.profile, alice.endpoint.name().unwrap())
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        alice
+            .access
+            .list_rules_for_grantee(bob.endpoint.name().unwrap())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let approved = contact(
+        Method::PATCH,
+        bob,
+        bob_owner,
+        "alice",
+        serde_json::json!({"action":"approve"}),
+    )
+    .await;
+    assert_eq!(approved.status(), StatusCode::OK);
+    assert_eq!(
+        bob.access
+            .list_rules_for_grantee(alice.endpoint.name().unwrap())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let removed = contact(
+        Method::DELETE,
+        alice,
+        alice_owner.clone(),
+        "bob",
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    assert!(
+        alice
+            .access
+            .list_rules_for_grantee(bob.endpoint.name().unwrap())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    bob.access
+        .set_rule(
+            access_control::Method::Specified(Method::POST),
+            "/std/contact/alice",
+            access_control::Effect::Deny,
+            access_control::Grantee::Named,
+        )
+        .await
+        .unwrap();
+    let denied = contact(
+        Method::POST,
+        alice,
+        alice_owner.clone(),
+        "bob",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(
+        crate::contact::bound_subject(&alice.profile, bob.endpoint.name().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    let (offline, timeout) = tokio::join!(
+        contact(
+            Method::POST,
+            alice,
+            alice_owner.clone(),
+            "offline.contact",
+            serde_json::json!({})
+        ),
+        contact(
+            Method::POST,
+            alice,
+            alice_owner,
+            "receiver",
+            serde_json::json!({})
+        ),
+    );
+    assert!(matches!(
+        offline.status(),
+        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+    ));
+    assert_eq!(timeout.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        crate::contact::bound_subject(&alice.profile, "offline.contact.dhttp.net")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        crate::contact::bound_subject(&alice.profile, "receiver.dhttp.net")
+            .unwrap()
+            .is_none()
+    );
+    let db = crate::setup::open_config(&alice.profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    assert!(
+        db.prepare("SELECT * FROM outbound_contact_request")
+            .is_err()
+    );
+}
+
+#[path = "network/stage3.rs"]
+mod stage3;

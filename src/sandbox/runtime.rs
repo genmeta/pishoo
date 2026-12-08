@@ -26,8 +26,16 @@ use wasmtime_wasi_http::{
 };
 
 use super::{
-    Invocation, Lib, Outgoing, Sandbox, StoreData, WasmRuntime,
-    host::{call_context, execution, identity, identity_v2, sqlite},
+    Invocation, Lib, Outgoing, StoreData, WasmRuntime,
+    host::{
+        bindings::pishoo::host::{
+            db, fs,
+            identity::{self, Caller, Context, DelegatedCaller, Origin, Principal, ServiceCaller},
+            signatures,
+        },
+        db::Pool,
+        files::Storage,
+    },
 };
 use crate::{Body, Error, Result, package::valid_id};
 
@@ -101,11 +109,6 @@ impl WasmRuntime {
         }
         let engine = Engine::new(&config).map_err(Error::Guest)?;
         let mut linker = Linker::new(&engine);
-        execution::bindings::pishoo::execution::runtime::add_to_linker::<
-            _,
-            wasmtime::component::HasSelf<_>,
-        >(&mut linker, |state| state)
-        .map_err(Error::Guest)?;
         wasmtime_wasi_http::p2::add_to_linker_async(&mut linker).map_err(Error::Guest)?;
         // Rust's HashMap seed imports are outside the HTTP proxy world.
         // Use the invocation's existing WasiCtx random resources.
@@ -143,22 +146,13 @@ impl WasmRuntime {
             wasmtime_wasi::filesystem::WasiFilesystem,
         >(&mut linker, StoreData::filesystem)
         .map_err(Error::Guest)?;
-        sqlite::add_to_linker(&mut linker).map_err(Error::Guest)?;
-        identity::IdentityV1::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
-            &mut linker,
-            |state| state,
-        )
-        .map_err(Error::Guest)?;
-        identity_v2::IdentityV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
-            &mut linker,
-            |state| state,
-        )
-        .map_err(Error::Guest)?;
-        call_context::CallContext::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
-            &mut linker,
-            |state| state,
-        )
-        .map_err(Error::Guest)?;
+        use wasmtime::component::HasSelf;
+        identity::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(Error::Guest)?;
+        signatures::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(Error::Guest)?;
+        db::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(Error::Guest)?;
+        fs::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(Error::Guest)?;
         // The sender lives exactly as long as this runtime. The thread owns
         // only Engine, never Arc<WasmRuntime>, so there is no ownership cycle.
         let (shutdown, stopped) = std::sync::mpsc::channel();
@@ -193,46 +187,26 @@ impl WasmRuntime {
     }
 }
 
-impl Lib {
-    pub(crate) fn load(
-        runtime: Arc<WasmRuntime>,
-        id: String,
-        bytes: &[u8],
-        data_dir: &Path,
-    ) -> Result<Self> {
-        valid_id(&id).map_err(|_| Error::InvalidComponent("invalid Lib id".into()))?;
+pub(crate) struct CompiledLib {
+    component: Component,
+    openapi: oas3::OpenApiV3Spec,
+}
+
+impl WasmRuntime {
+    pub(crate) fn compile_lib(&self, id: &str, bytes: &[u8]) -> Result<CompiledLib> {
+        valid_id(id).map_err(|_| Error::InvalidComponent("invalid Lib id".into()))?;
         if bytes.len() > 64 * 1024 * 1024 {
             return Err(Error::InvalidComponent("component exceeds 64 MiB".into()));
         }
         // Installation already authenticated the component. Borrow its embedded
         // metadata directly; no container serialization, copy, or retained archive.
         let mut document = None;
-        let mut commands = std::collections::HashMap::new();
         let mut depth = 0;
         for payload in wasmparser::Parser::new(0).parse_all(bytes) {
             match payload.map_err(|error| Error::InvalidComponent(error.to_string()))? {
                 wasmparser::Payload::ModuleSection { .. }
                 | wasmparser::Payload::ComponentSection { .. } => depth += 1,
                 wasmparser::Payload::End(_) if depth > 0 => depth -= 1,
-                wasmparser::Payload::CustomSection(section)
-                    if section.name().starts_with("pishoo:command/") =>
-                {
-                    let name = &section.name()["pishoo:command/".len()..];
-                    if depth != 0 || !execution::valid_name(name) || commands.contains_key(name) {
-                        return Err(Error::InvalidComponent(
-                            "invalid or duplicate command section".into(),
-                        ));
-                    }
-                    let command = Component::from_binary(&runtime.engine, section.data())
-                        .map_err(Error::Guest)?;
-                    let mut linker = Linker::<StoreData>::new(&runtime.engine);
-                    wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(Error::Guest)?;
-                    wasmtime_wasi::p2::bindings::CommandPre::new(
-                        linker.instantiate_pre(&command).map_err(Error::Guest)?,
-                    )
-                    .map_err(Error::Guest)?;
-                    commands.insert(name.to_owned(), command);
-                }
                 wasmparser::Payload::CustomSection(section)
                     if section.name() == "pishoo:openapi" =>
                 {
@@ -251,7 +225,28 @@ impl Lib {
                 .ok_or_else(|| Error::InvalidComponent("missing pishoo:openapi section".into()))?,
         )
         .map_err(|error| Error::InvalidComponent(error.to_string()))?;
-        let component = runtime.compile(bytes)?;
+        let component = self.compile(bytes)?;
+        Ok(CompiledLib { component, openapi })
+    }
+}
+
+impl Lib {
+    pub(crate) fn load(
+        runtime: Arc<WasmRuntime>,
+        id: String,
+        bytes: &[u8],
+        data_dir: &Path,
+    ) -> Result<Self> {
+        let compiled = runtime.compile_lib(&id, bytes)?;
+        Self::load_precompiled(runtime, id, compiled, data_dir)
+    }
+
+    pub(crate) fn load_precompiled(
+        runtime: Arc<WasmRuntime>,
+        id: String,
+        CompiledLib { component, openapi }: CompiledLib,
+        data_dir: &Path,
+    ) -> Result<Self> {
         // Each Lib gets one private volume; the signed publisher selects std/.
         // Move legacy data only when its new destination does not exist.
         let parent = data_dir
@@ -273,56 +268,7 @@ impl Lib {
             );
             rustix::fs::flock(&locked, rustix::fs::FlockOperation::LockExclusive)
                 .map_err(std::io::Error::from)?;
-            let identity = volume.parent().unwrap();
-            // Preserve existing data while changing encoded names to directory levels.
-            let name = super::package_name(&id);
-            let standard = id
-                .split_once('/')
-                .is_some_and(|(author, _)| crate::package::is_standard_author(author));
-            let legacy_name = if standard {
-                name.strip_prefix("std/").unwrap_or(name)
-            } else {
-                name
-            };
-            let encoded = legacy_name.replace('/', "%2F");
-            let legacy_root = if standard {
-                volume.join("std")
-            } else {
-                volume.to_path_buf()
-            };
             ensure_data_parent(volume, parent)?;
-            if !data_dir.try_exists()? {
-                let mut legacy = vec![identity.join("db").join(&encoded)];
-                if let Some((author, _)) = id.split_once('/') {
-                    legacy.push(identity.join("db").join(author).join(&encoded));
-                }
-                let previous = legacy_root.join(&encoded);
-                if previous != data_dir {
-                    legacy.push(previous);
-                }
-                if standard && legacy_name == "comm/message" {
-                    legacy.push(volume.join("std/message"));
-                }
-                let existing = legacy
-                    .into_iter()
-                    .filter(|p| p.try_exists().unwrap_or(true))
-                    .collect::<Vec<_>>();
-                if existing.len() > 1 {
-                    return Err(Error::InvalidConfig(
-                        "multiple legacy Lib data directories require reconciliation".into(),
-                    ));
-                }
-                if let Some(source) = existing.first() {
-                    if !source.symlink_metadata()?.file_type().is_dir() {
-                        return Err(Error::InvalidConfig(
-                            "legacy Lib data must be a real directory".into(),
-                        ));
-                    }
-                    std::fs::rename(source, data_dir)?;
-                    std::fs::File::open(source.parent().unwrap())?.sync_all()?;
-                    std::fs::File::open(parent)?.sync_all()?;
-                }
-            }
             Some(locked)
         } else {
             None
@@ -403,58 +349,152 @@ impl Lib {
                 "Lib data resolves outside its directory".into(),
             ));
         }
-        let mut builder = WasiCtx::builder();
-        builder
-            .preopened_dir(&data, "/db", wasmtime_wasi::FsPerms::ReadWrite)
-            .map_err(Error::Guest)?;
-        let mut filesystem = builder.build().filesystem().clone();
-        use wasmtime_wasi::p2::bindings::filesystem::preopens::Host;
-        let mut table = ResourceTable::new();
-        let preopens = wasmtime_wasi::filesystem::WasiFilesystemCtxView {
-            ctx: &mut filesystem,
-            table: &mut table,
+        if super::package_name(&id) == "std/profile"
+            || (super::package_name(&id) == "profile"
+                && id
+                    .split_once('/')
+                    .is_some_and(|(author, _)| crate::package::is_standard_author(author)))
+        {
+            migrate_profile_database(&data)?;
         }
-        .get_directories()
-        .map_err(Error::Guest)?;
-        let (descriptor, _) = preopens
-            .into_iter()
-            .find(|(_, path)| path == "/db")
-            .ok_or_else(|| Error::InvalidComponent("missing private directory".into()))?;
-        let wasmtime_wasi::filesystem::Descriptor::Dir(directory) = table
-            .get(&descriptor)
-            .map_err(|error| Error::Guest(error.into()))?
-        else {
-            return Err(Error::InvalidComponent("invalid private directory".into()));
+        let mut builder = WasiCtx::builder();
+        let host_managed = component
+            .component_type()
+            .imports(&runtime.engine)
+            .any(|(name, _)| {
+                matches!(
+                    name.split('@').next(),
+                    Some("pishoo:host/db" | "pishoo:host/fs")
+                )
+            });
+        if !host_managed {
+            builder
+                .preopened_dir(&data, "/db", wasmtime_wasi::FsPerms::ReadWrite)
+                .map_err(Error::Guest)?;
+        }
+        let filesystem = builder.build().filesystem().clone();
+        let database = Arc::new(Pool::new(data.join("database")));
+        let files = if let Some(identity) = volume.and_then(Path::parent) {
+            let profile = crate::identity::IdentityProfile::try_from(identity.to_path_buf())
+                .map_err(|error| Error::InvalidIdentity(error.to_string()))?;
+            let storage = Storage::new(profile, super::package_name(&id).into(), &data)?;
+            Some(Arc::new(storage))
+        } else {
+            None
         };
-        let volume_access = directory.dir.try_clone()?;
         Ok(Self {
             id,
             author_owner_hash: None,
             dependencies: std::collections::HashMap::new(),
-            commands: Arc::new(commands),
             stream_retired: tokio_util::sync::CancellationToken::new(),
             openapi,
+            fingerprint: None,
             component,
             runtime,
             filesystem,
-            volume_access,
+            database,
+            files,
         })
     }
 }
 
+fn migrate_profile_database(data: &Path) -> Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, open, renameat_with, statat};
+
+    let directory = std::fs::File::from(
+        open(
+            data,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?,
+    );
+    match statat(&directory, "database", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => return Ok(()),
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(std::io::Error::from(error).into()),
+    }
+    match statat(&directory, "profile.db", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {}
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(std::io::Error::from(error).into()),
+        Ok(_) => {
+            return Err(Error::InvalidConfig(
+                "profile.db must be a regular file".into(),
+            ));
+        }
+    }
+    match statat(&directory, "profile.db-wal", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
+            use rusqlite::{Connection, OpenFlags};
+
+            let db = Connection::open_with_flags(
+                data.join("profile.db"),
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            db.busy_timeout(Duration::from_secs(3))?;
+            let busy: bool =
+                db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+            if busy {
+                return Err(Error::InvalidConfig("profile.db WAL is in use".into()));
+            }
+        }
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(std::io::Error::from(error).into()),
+        Ok(_) => {
+            return Err(Error::InvalidConfig(
+                "profile.db-wal must be a regular file".into(),
+            ));
+        }
+    }
+    renameat_with(
+        &directory,
+        "profile.db",
+        &directory,
+        "database",
+        RenameFlags::NOREPLACE,
+    )
+    .map_err(std::io::Error::from)?;
+    crate::fs::secure_database_files(&directory)?;
+    directory.sync_all()?;
+    Ok(())
+}
+
+fn principal(name: &str, certificates: &[qtls::CertificateDer<'_>]) -> Result<Principal> {
+    let name =
+        crate::identity::normalize_name(name).ok_or_else(|| Error::InvalidIdentity(name.into()))?;
+    let ski = dhttp_identity::identity::extract_dhttp_subject_key_identifier(certificates)
+        .map_err(|error| Error::InvalidIdentity(error.to_string()))?;
+    Ok(Principal {
+        name,
+        subject: ski.owner_hash().as_str().into(),
+    })
+}
+
 impl StoreData {
-    fn for_lib(
+    pub(super) fn for_lib(
         lib: &Lib,
         outgoing: Outgoing,
         local: dhttp::LocalAuthority,
         remote: Option<dhttp::RemoteAuthority>,
-        caller_service: Option<(String, String, String)>,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut wasi = WasiCtx::builder().build();
         *wasi.filesystem() = lib.filesystem.clone();
-        Self {
-            caller_service,
-            commands: lib.commands.clone(),
+        let local_principal = principal(local.name(), local.certificates())?;
+        let caller = remote
+            .as_ref()
+            .map(|remote| principal(remote.name(), remote.certificates()))
+            .transpose()?;
+        Ok(Self {
+            identity: Context {
+                local: local_principal,
+                caller: caller.map_or(Caller::Anonymous, Caller::Direct),
+            },
+            namespace: super::package_name(&lib.id).to_owned(),
+            database: Some(lib.database.clone()),
+            transactions: Arc::new(tokio::sync::Semaphore::new(4)),
+            files: lib.files.clone(),
+            file_handles: Arc::new(tokio::sync::Semaphore::new(16)),
             table: ResourceTable::new(),
             wasi,
             http: WasiHttpCtx::new(),
@@ -462,8 +502,7 @@ impl StoreData {
             outgoing,
             local,
             remote,
-            sqlite_locks: Default::default(),
-        }
+        })
     }
 }
 
@@ -505,13 +544,11 @@ impl Outgoing {
         };
         check_endpoint(endpoint, granted)?;
         *source = Some(Arc::clone(lib));
-        let files = crate::file::router(
-            cap_std::fs::Dir::from_std_file(lib.volume_access.try_clone()?),
-            api.clone(),
-        );
-        *api = axum::Router::new()
-            .fallback_service(api.clone().merge(files))
-            .layer(axum::middleware::from_fn(crate::routes::normalize_method));
+        let native = api.clone();
+        *api = native
+            .clone()
+            .layer(axum::Extension(super::InternalApi(native)))
+            .layer(axum::middleware::from_fn(crate::routes::normalize_uri));
         Ok(Some(api))
     }
 }
@@ -527,18 +564,19 @@ impl Invocation {
         mut outgoing: Outgoing,
     ) -> Result<Self> {
         let local = handshake.local.as_ref().ok_or(Error::MissingHandshake)?;
-        if local.name() != endpoint.name() {
+        if Some(local.name()) != endpoint.name() {
             return Err(Error::IdentityMismatch);
         }
         if let Some(api) = outgoing.bind_lib(&endpoint, &lib)? {
-            let actual = endpoint.local_authority()?;
-            let actual = dhttp_home::certificate::extract_dhttp_subject_key_identifier(
+            let actual = endpoint.local_authority()?.ok_or(Error::MissingHandshake)?;
+            let actual = dhttp_identity::identity::extract_dhttp_subject_key_identifier(
                 actual.certificates(),
             )
             .map_err(|_| Error::InvalidIdentity("invalid execution owner".into()))?;
-            let invoked =
-                dhttp_home::certificate::extract_dhttp_subject_key_identifier(local.certificates())
-                    .map_err(|_| Error::InvalidIdentity("invalid invocation owner".into()))?;
+            let invoked = dhttp_identity::identity::extract_dhttp_subject_key_identifier(
+                local.certificates(),
+            )
+            .map_err(|_| Error::InvalidIdentity("invalid invocation owner".into()))?;
             if actual.owner_hash() != invoked.owner_hash() {
                 return Err(Error::IdentityMismatch);
             }
@@ -568,32 +606,16 @@ impl Invocation {
     }
 
     pub(crate) async fn execute(self, mut request: Request<Body>) -> Result<Response<Body>> {
-        let caller_service = if let Some(source) = request.extensions().get::<Arc<Lib>>() {
-            let owner = match &source.author_owner_hash {
-                Some(owner) => owner.clone(),
-                None => dhttp_home::certificate::extract_dhttp_subject_key_identifier(
-                    self.local.certificates(),
-                )
-                .map_err(|error| Error::InvalidIdentity(error.to_string()))?
-                .owner_hash()
-                .as_str()
-                .to_owned(),
-            };
-            Some((
-                source.id.clone(),
-                owner,
-                source.openapi.info.version.clone(),
-            ))
-        } else {
-            None
-        };
-        // Only the direct, same-identity WASI caller can supply this metadata.
+        let caller_service = request
+            .extensions()
+            .get::<Arc<Lib>>()
+            .map(|source| super::package_name(&source.id).to_owned());
+        let delegation = request
+            .extensions()
+            .get::<crate::routes::signatures::Verified>()
+            .filter(|proof| proof.0["appointment_id"].is_string())
+            .cloned();
         request.headers_mut().remove("pishoo-source-lib");
-        if let Some(source) = request.extensions().get::<Arc<Lib>>() {
-            let source = http::HeaderValue::from_str(&source.id)
-                .map_err(|error| Error::Guest(wasmtime::Error::new(error)))?;
-            request.headers_mut().insert("pishoo-source-lib", source);
-        }
         let Self {
             lib,
             local,
@@ -601,12 +623,45 @@ impl Invocation {
             tasks,
             outgoing,
         } = self;
+        let scheme = match request.uri().scheme_str() {
+            Some("http") => types::Scheme::Http,
+            Some("https") => types::Scheme::Https,
+            Some(other) => types::Scheme::Other(other.to_owned()),
+            None => return Err(Error::BadRequest("missing request scheme".into())),
+        };
+        let request: Request<wasmtime_wasi_http::WasiBody> = request.map(|body| {
+            body.map_err(|error| types::ErrorCode::InternalError(Some(error.to_string())).into())
+                .boxed_unsync()
+        });
         // All HTTP invocations share one budget and retire with their Lib version.
         let cancelled = lib.stream_retired.child_token();
         // Construct before spawning/awaiting; even an unpolled returned Body
         // must cancel. Transfer this guard from execute to its response body.
         let cancel_on_drop = cancelled.clone().drop_guard();
-        let store_data = StoreData::for_lib(&lib, outgoing, local, remote, caller_service);
+        let mut store_data = StoreData::for_lib(&lib, outgoing, local, remote)?;
+        if let Some(files) = &store_data.files {
+            files.migrate(&store_data.identity.local.subject).await?;
+        }
+        if let Some(verified) = delegation {
+            if let Caller::Direct(agent) = &store_data.identity.caller {
+                store_data.identity.caller = Caller::Delegated(DelegatedCaller {
+                    agent: agent.clone(),
+                    appointment_id: verified.0["appointment_id"].as_str().unwrap().to_owned(),
+                });
+            }
+            if let Outgoing::Granted { api, .. } = &mut store_data.outgoing {
+                *api = api.clone().layer(axum::Extension(verified));
+            }
+        }
+        if let Some(package) = caller_service {
+            let origin = match store_data.identity.caller {
+                Caller::Anonymous => Origin::Anonymous,
+                Caller::Direct(actor) => Origin::Direct(actor),
+                Caller::Delegated(agent) => Origin::Delegated(agent),
+                Caller::LocalService(_) => unreachable!("new invocation has no service caller"),
+            };
+            store_data.identity.caller = Caller::LocalService(ServiceCaller { package, origin });
+        }
         let (response_tx, response_rx) = oneshot::channel();
         let execution_task = tasks.spawn(async move {
             let _ownership = scopeguard::guard(lib.filesystem.clone(), |filesystem| {
@@ -620,13 +675,6 @@ impl Invocation {
                 configure_execution(&mut store, true).map_err(Error::Guest)?;
                 let proxy = Proxy::instantiate_async(&mut store, &lib.component, &lib.runtime.linker)
                     .await.map_err(Error::Guest)?;
-                let scheme = match request.uri().scheme_str().expect("dhttp requests have a :scheme") {
-                    "http" => types::Scheme::Http,
-                    "https" => types::Scheme::Https,
-                    other => types::Scheme::Other(other.to_owned()),
-                };
-                let request = request.map(|body| body.map_err(|error|
-                    types::ErrorCode::InternalError(Some(error.to_string()))));
                 let incoming = store.data_mut().http().new_incoming_request(scheme, request)
                     .map_err(Error::Guest)?;
                 let outparam = store.data_mut().http().new_response_outparam(response_tx)
@@ -659,6 +707,11 @@ impl Invocation {
             }
         }
         .map_err(Error::GuestRejectedResponse)?;
+        let mut response = response;
+        response
+            .headers_mut()
+            .entry(http::header::X_CONTENT_TYPE_OPTIONS)
+            .or_insert(http::HeaderValue::from_static("nosniff"));
         // Captures are owned before first poll; cancellation does not depend
         // on downstream ever polling the body. Frames/trailers stay unchanged.
         Ok(response.map(|mut body| {
@@ -676,13 +729,14 @@ impl Invocation {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) async fn run(
         lib: Arc<Lib>,
         endpoint: dhttp::Endpoint,
         tasks: TaskTracker,
         mut outgoing: Outgoing,
     ) -> Result<()> {
-        let local = endpoint.local_authority()?.clone();
+        let local = endpoint.local_authority()?.ok_or(Error::MissingHandshake)?;
         if let Some(api) = outgoing.bind_lib(&endpoint, &lib)? {
             let authority = local.clone();
             *api = api.clone().layer(axum::middleware::from_fn(
@@ -697,7 +751,7 @@ impl Invocation {
                 },
             ));
         }
-        let store_data = StoreData::for_lib(&lib, outgoing, local, None, None);
+        let store_data = StoreData::for_lib(&lib, outgoing, local, None)?;
         let mut task = scopeguard::guard(
             tasks.spawn(async move {
                 let _ownership = scopeguard::guard(lib.filesystem.clone(), |filesystem| {
@@ -763,52 +817,8 @@ pub(super) fn repair_guest_ownership(
             if directory.perms.write_not_permitted() {
                 continue;
             }
-            let directory = cap_std::fs::Dir::from_std_file(directory.dir.try_clone()?);
-            let owner = directory.try_clone()?.into_std_file().metadata()?;
-            repair_guest_directory(&directory, &owner)?;
-        }
-    }
-    Ok(())
-}
-
-fn repair_guest_directory(directory: &cap_std::fs::Dir, owner: &std::fs::Metadata) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-
-    use rustix::fs::{Mode, OFlags};
-    let mut directories = vec![directory.try_clone()?];
-    while let Some(directory) = directories.pop() {
-        for entry in directory.entries()? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() && !entry.file_type()?.is_file() {
-                continue;
-            }
-            let file = std::fs::File::from(
-                rustix::fs::openat(
-                    &directory,
-                    entry.file_name(),
-                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(std::io::Error::from)?,
-            );
-            let metadata = file.metadata()?;
-            if metadata.dev() != owner.dev()
-                || (!metadata.is_dir() && (!metadata.is_file() || metadata.nlink() != 1))
-            {
-                continue;
-            }
-            if metadata.uid() != owner.uid() || metadata.gid() != owner.gid() {
-                rustix::fs::fchown(
-                    &file,
-                    Some(rustix::fs::Uid::from_raw(owner.uid())),
-                    Some(rustix::fs::Gid::from_raw(owner.gid())),
-                )
-                .map_err(std::io::Error::from)?;
-                file.set_permissions(metadata.permissions())?;
-            }
-            if metadata.is_dir() {
-                directories.push(cap_std::fs::Dir::from_std_file(file));
-            }
+            let directory = directory.dir.try_clone()?;
+            crate::fs::repair_ownership(&directory, &directory.metadata()?)?;
         }
     }
     Ok(())
@@ -819,67 +829,18 @@ fn check_endpoint(actual: &dhttp::Endpoint, granted: &dhttp::Endpoint) -> Result
     if actual.name() != granted.name() {
         return Err(Error::IdentityMismatch);
     }
-    let actual = actual.local_authority()?;
-    let granted = granted.local_authority()?;
+    let actual = actual.local_authority()?.ok_or(Error::MissingHandshake)?;
+    let granted = granted.local_authority()?.ok_or(Error::MissingHandshake)?;
     let actual =
-        dhttp_home::certificate::extract_dhttp_subject_key_identifier(actual.certificates())
+        dhttp_identity::identity::extract_dhttp_subject_key_identifier(actual.certificates())
             .map_err(|_| Error::InvalidIdentity("invalid execution owner".into()))?;
     let granted =
-        dhttp_home::certificate::extract_dhttp_subject_key_identifier(granted.certificates())
+        dhttp_identity::identity::extract_dhttp_subject_key_identifier(granted.certificates())
             .map_err(|_| Error::InvalidIdentity("invalid outgoing owner".into()))?;
     if actual.owner_hash() != granted.owner_hash() {
         return Err(Error::IdentityMismatch);
     }
     Ok(())
-}
-
-impl Sandbox {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "manual CLI invocation contract; no periodic WASM scheduler"
-        )
-    )]
-    pub(crate) async fn run(
-        sandbox: Arc<std::sync::RwLock<Self>>,
-        endpoint: dhttp::Endpoint,
-        access: Arc<access_control::AccessService>,
-        api: axum::Router,
-    ) {
-        let (mut libs, tasks) = {
-            let sandbox = sandbox.read().unwrap();
-            if sandbox.tasks.is_closed() {
-                return;
-            }
-            let libs = sandbox
-                .libs
-                .iter()
-                .filter(|(_, lib)| {
-                    lib.component
-                        .component_type()
-                        .exports(&lib.runtime.engine)
-                        .any(|(name, _)| name.starts_with("wasi:cli/run@0.2."))
-                })
-                .map(|(id, lib)| (id.clone(), lib.clone()))
-                .collect::<Vec<_>>();
-            (libs, sandbox.tasks.clone())
-        };
-        libs.sort_by(|left, right| left.0.cmp(&right.0));
-        futures::future::join_all(libs.into_iter().map(|(id, lib)| {
-            let endpoint = endpoint.clone();
-            let access = access.clone();
-            let api = api.clone();
-            let tasks = tasks.clone();
-            async move {
-                if tasks.is_closed() { return; }
-                let outgoing = Outgoing::Granted { source: None, endpoint: endpoint.clone(), access, api };
-                if let Err(error) = Invocation::run(lib, endpoint.clone(), tasks, outgoing).await {
-                    tracing::warn!(identity=endpoint.name(),lib=%id,%error,"background WASI run failed");
-                }
-            }
-        })).await;
-    }
 }
 
 // Conservative starting limits, not process-wide memory accounting. Two

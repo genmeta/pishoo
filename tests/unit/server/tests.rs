@@ -1,14 +1,7 @@
 use std::collections::BTreeMap;
 
-use dhttp_home::DhttpHome;
-use tokio::time::Instant;
-
-use super::{
-    ocsp::renew_ocsp,
-    run::{discover_profiles, load_profile, ocsp_ticks, parse_account_homes},
-    *,
-};
-use crate::{Error, setup::load_server_config};
+use super::{local_profiles, ocsp::renew_ocsp, *};
+use crate::{Error, identity::IdentityHome, setup::load_server_config};
 
 #[path = "../../common/server_reconciliation.rs"]
 mod reconciliation;
@@ -44,7 +37,7 @@ async fn old_static_files_are_not_exposed_and_proxy_paths_stay_separate() {
         }
     });
     let root = tempfile::tempdir().unwrap();
-    let mut server = server(root.path()).await;
+    let server = server(root.path()).await;
     std::fs::create_dir_all(server.profile.join(".volume/sys/file/.file/content")).unwrap();
     for path in ["local.txt", "content/local.txt", "contentish"] {
         std::fs::write(
@@ -57,7 +50,7 @@ async fn old_static_files_are_not_exposed_and_proxy_paths_stay_separate() {
     }
     server
         .access
-        .set_policy(
+        .set_rule(
             access_control::Method::Unspecified,
             "/",
             access_control::Effect::Allow,
@@ -65,7 +58,7 @@ async fn old_static_files_are_not_exposed_and_proxy_paths_stay_separate() {
         )
         .await
         .unwrap();
-    let local = server.endpoint.local_authority().unwrap();
+    let local = server.endpoint.local_authority().unwrap().unwrap();
     for (location, path, expected_status, expected) in [
         (
             "/",
@@ -234,12 +227,12 @@ async fn old_static_files_are_not_exposed_and_proxy_paths_stay_separate() {
             .unwrap()
             .into_parts();
         parts.path_and_query = None;
-        server.config.proxy_locations = vec![crate::setup::ProxyLocation {
+        *server.proxy_locations.write().unwrap() = vec![crate::setup::ProxyLocation {
             location: location.into(),
             proxy_pass: parts,
         }];
         let mut request = Request::builder()
-            .uri(format!("https://{}{path}", server.endpoint.name()))
+            .uri(format!("https://{}{path}", server.endpoint.name().unwrap()))
             .body(AxumBody::empty())
             .unwrap();
         request.extensions_mut().insert(dhttp::HandshakeSummary {
@@ -247,13 +240,22 @@ async fn old_static_files_are_not_exposed_and_proxy_paths_stay_separate() {
             local: Some(local.clone()),
             remote: None,
         });
-        let response = current_router(&server).oneshot(request).await.unwrap();
+        let response = server.router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), expected_status, "{location}: {path}");
-        assert_eq!(
-            response.into_body().collect().await.unwrap().to_bytes(),
-            expected,
-            "{location}: {path}"
-        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        if expected_status.is_client_error() || expected_status.is_server_error() {
+            let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let reason = expected.to_ascii_lowercase().replace(' ', "_");
+            assert_eq!(error["error"], reason, "{location}: {path}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .is_some_and(|message| !message.is_empty()),
+                "{location}: {path}"
+            );
+        } else {
+            assert_eq!(bytes, expected, "{location}: {path}");
+        }
     }
     for path in [
         "/std/file",
@@ -273,7 +275,9 @@ async fn old_static_files_are_not_exposed_and_proxy_paths_stay_separate() {
             .body(AxumBody::empty())
             .unwrap();
         assert_eq!(
-            current_router(&server)
+            server
+                .router
+                .clone()
                 .oneshot(request)
                 .await
                 .unwrap()
@@ -289,39 +293,20 @@ async fn old_static_files_are_not_exposed_and_proxy_paths_stay_separate() {
     upstream.abort();
 }
 
-#[tokio::test(start_paused = true)]
-async fn ocsp_refresh_starts_after_three_days_and_skips_missed_ticks() {
-    use std::time::Duration;
-    let mut ticks = ocsp_ticks();
-    let started = Instant::now();
-    let period = Duration::from_secs(72 * 60 * 60);
-    assert!(
-        tokio::time::timeout(period - Duration::from_secs(1), ticks.tick())
-            .await
-            .is_err()
-    );
-    assert_eq!(ticks.tick().await, started + period);
-    tokio::time::advance(period * 4 + Duration::from_secs(1)).await;
-    ticks.tick().await;
-    // A delayed runtime performs one renewal rather than replaying every missed day.
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), ticks.tick())
-            .await
-            .is_err()
-    );
-    assert_eq!(ticks.tick().await, started + period * 6);
-}
-
 #[tokio::test]
 async fn failed_ocsp_refresh_preserves_loaded_credentials_and_cache() {
     let root = tempfile::tempdir().unwrap();
     let mut server = server(root.path()).await;
-    let before = server.endpoint.local_authority().unwrap();
+    let before = server.endpoint.local_authority().unwrap().unwrap();
     std::fs::write(server.profile.ocsp_path(), b"existing cache").unwrap();
     // This fixture has no responder URI; fetching must fail before changing any resource.
-    assert!(renew_ocsp(&server.profile, &server.endpoint).await.is_err());
+    assert!(
+        renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
+            .await
+            .is_err()
+    );
     assert_eq!(
-        server.endpoint.local_authority().unwrap().ocsp(),
+        server.endpoint.local_authority().unwrap().unwrap().ocsp(),
         before.ocsp()
     );
     assert_eq!(
@@ -428,7 +413,7 @@ fn component(version: &str) -> Vec<u8> {
         }
     }
     let document = format!(
-        r#"{{"openapi":"3.1.0","info":{{"title":"test","version":"{version}"}},"paths":{{"/upload":{{"post":{{"responses":{{"200":{{"description":"ok"}}}}}}}}}}}}"#
+        r#"{{"openapi":"3.1.0","info":{{"title":"test","version":"{version}"}},"x-pishoo":{{"name":"echo"}},"paths":{{"/upload":{{"post":{{"responses":{{"200":{{"description":"ok"}}}}}}}}}}}}"#
     );
     let mut section = Vec::new();
     leb(14, &mut section);
@@ -439,8 +424,29 @@ fn component(version: &str) -> Vec<u8> {
     bytes.extend(section);
     bytes
 }
+async fn load_profile(
+    profile: IdentityProfile,
+    runtime: Arc<WasmRuntime>,
+) -> Result<Option<Server>> {
+    let Some(config) = crate::setup::load_enabled_config(&profile)? else {
+        return Ok(None);
+    };
+    super::reconcile::load_profile(
+        profile,
+        config,
+        runtime,
+        Router::new(),
+        Arc::new(Notify::new()),
+    )
+    .await
+}
+
 async fn server(root: &std::path::Path) -> Server {
-    let profile = IdentityProfile::try_from(root.join("alice")).unwrap();
+    server_with_name(root, "alice").await
+}
+
+async fn server_with_name(root: &std::path::Path, name: &str) -> Server {
+    let profile = IdentityProfile::try_from(root.join(name)).unwrap();
     std::fs::create_dir_all(profile.join(".volume/sys/setting")).unwrap();
     std::fs::create_dir_all(profile.join("ssl")).unwrap();
     std::fs::create_dir_all(profile.join("log")).unwrap();
@@ -460,8 +466,8 @@ async fn server(root: &std::path::Path) -> Server {
         &runtime,
     )
     .unwrap();
-    let endpoint = crate::test_support::identity::endpoint(profile.name());
-    let certificates = endpoint.local_authority().unwrap();
+    let (endpoint, ocsp_key) = crate::test_support::identity::endpoint_with_key(profile.name());
+    let certificates = endpoint.local_authority().unwrap().unwrap();
     let pem = certificates
         .certificates()
         .iter()
@@ -476,50 +482,63 @@ async fn server(root: &std::path::Path) -> Server {
     std::fs::write(profile.cert_path(), pem).unwrap();
     let config = load_server_config(&profile).unwrap();
     let access = Arc::new(
-        access_control::AccessService::load_from_db(
+        crate::test_support::access(
             "sqlite::memory:",
-            endpoint.name(),
-            &access_control::SubjectId::new(b"owner").unwrap(),
+            endpoint.name().unwrap(),
+            &access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
         )
         .await
         .unwrap(),
     );
     let mut sandbox = Sandbox::new(runtime);
     sandbox.load_libs(&profile).unwrap();
-    let server = Server {
-        config_db: Mutex::new(
-            crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap(),
-        ),
-        contact_db: Arc::new(Mutex::new(crate::contact::database(&profile).unwrap())),
+    let mut server = Server {
         profile,
         endpoint,
+        ocsp_key: Arc::new(ocsp_key),
+        proxy_locations: Arc::new(RwLock::new(config.proxy_locations.clone())),
         config,
         access,
-        router: Arc::new(RwLock::new(Router::new())),
+        router: Router::new(),
         sandbox: Arc::new(RwLock::new(sandbox)),
-        publisher: None,
         listener: None,
-        system_router: Router::new(),
+        publisher: None,
+        renewal: None,
     };
-    *server.router.write().unwrap() = current_router(&server);
+    server.router = fixture_router(&server, Router::new());
     server
+}
+
+fn fixture_router(server: &Server, system: Router<Router>) -> Router {
+    server_router(
+        &server.profile,
+        &server.endpoint,
+        &server.access,
+        &server.sandbox,
+        server.proxy_locations.clone(),
+        system,
+        Arc::new(Notify::new()),
+    )
 }
 
 #[tokio::test]
 async fn device_administration_uses_device_authority_through_the_normal_server_router() {
     let root = tempfile::tempdir().unwrap();
     let mut server = server(root.path()).await;
-    let home = DhttpHome::new(root.path().into());
+    let home = IdentityHome::new(root.path().into());
     let database = crate::system::open(&home).unwrap();
     let (commands, _receiver) = tokio::sync::mpsc::channel(8);
-    server.system_router = crate::system::router(home, database.clone(), commands);
-    let local = server.endpoint.local_authority().unwrap();
-    let owner = dhttp_home::certificate::extract_dhttp_subject_key_identifier(local.certificates())
-        .unwrap();
+    server.router = fixture_router(
+        &server,
+        crate::system::router(home, database.clone(), commands, Arc::new(Notify::new())),
+    );
+    let local = server.endpoint.local_authority().unwrap().unwrap();
+    let owner =
+        dhttp_identity::identity::extract_dhttp_subject_key_identifier(local.certificates())
+            .unwrap();
     server
         .access
-        .set_policy(
+        .set_rule(
             access_control::Method::Unspecified,
             "/",
             access_control::Effect::Allow,
@@ -535,7 +554,9 @@ async fn device_administration_uses_device_authority_through_the_normal_server_r
             .unwrap()
     };
     assert_eq!(
-        current_router(&server)
+        server
+            .router
+            .clone()
             .oneshot(request())
             .await
             .unwrap()
@@ -547,11 +568,13 @@ async fn device_administration_uses_device_authority_through_the_normal_server_r
         .await
         .execute(
             "INSERT INTO administrator(name,subject_id) VALUES(?1,?2)",
-            rusqlite::params![server.name(), owner.owner_hash().as_str().as_bytes()],
+            rusqlite::params![server.name(), owner.owner_hash().as_str()],
         )
         .unwrap();
     assert_eq!(
-        current_router(&server)
+        server
+            .router
+            .clone()
             .oneshot(request())
             .await
             .unwrap()
@@ -566,25 +589,14 @@ async fn device_administration_uses_device_authority_through_the_normal_server_r
         .body(AxumBody::empty())
         .unwrap();
     assert_eq!(
-        current_router(&server)
+        server
+            .router
+            .clone()
             .oneshot(request)
             .await
             .unwrap()
             .status(),
-        http::StatusCode::OK
-    );
-    let request = Request::builder()
-        .uri("/sys/info")
-        .extension(local.clone())
-        .body(AxumBody::empty())
-        .unwrap();
-    assert_eq!(
-        native_router(&server)
-            .oneshot(request)
-            .await
-            .unwrap()
-            .status(),
-        http::StatusCode::FORBIDDEN
+        http::StatusCode::METHOD_NOT_ALLOWED
     );
     database
         .lock()
@@ -597,7 +609,9 @@ async fn device_administration_uses_device_authority_through_the_normal_server_r
         .body(AxumBody::empty())
         .unwrap();
     assert_eq!(
-        current_router(&server)
+        server
+            .router
+            .clone()
             .oneshot(request)
             .await
             .unwrap()
@@ -611,7 +625,7 @@ async fn dhttp_route_matches_target_root_with_or_without_slash_and_child_paths()
     let root = tempfile::tempdir().unwrap();
     let server = server(root.path()).await;
 
-    let name = server.endpoint.name();
+    let name = server.name();
     let cert = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
     let local = dhttp::LocalAuthority::new(
         &qtls::default_provider(),
@@ -629,7 +643,7 @@ async fn dhttp_route_matches_target_root_with_or_without_slash_and_child_paths()
     ] {
         server
             .access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Specified(http::Method::GET),
                 path,
                 access_control::Effect::Allow,
@@ -646,7 +660,7 @@ async fn dhttp_route_matches_target_root_with_or_without_slash_and_child_paths()
             local: Some(local.clone()),
             remote: None,
         });
-        let router = server.router.read().unwrap().clone();
+        let router = server.router.clone();
         let response = router.oneshot(request).await.unwrap();
         assert_eq!(response.status(), http::StatusCode::FORBIDDEN, "{path}");
     }
@@ -654,39 +668,36 @@ async fn dhttp_route_matches_target_root_with_or_without_slash_and_child_paths()
 
 #[tokio::test]
 async fn lib_routes_use_existing_access_rules() {
-    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TryGetable};
-
     let root = tempfile::tempdir().unwrap();
     let server = server(root.path()).await;
-
-    let rule = server
-        .access
-        .database()
-        .query_one_raw(Statement::from_string(
-            DatabaseBackend::Sqlite,
-            "SELECT effect, grantee FROM access_rules WHERE method = 'POST' AND api = '/api/echo/upload'",
-        ))
-        .await
-        .unwrap();
-    assert!(rule.is_none());
+    assert!(
+        server
+            .access
+            .list_rules_for_api("/api/echo/upload")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let headers = access_control::Headers {
         method: http::Method::POST,
         path: "/api/echo/upload".into(),
         fields: http::HeaderMap::new(),
     };
     assert!(matches!(
-        server
-            .access
-            .auth(headers.clone(), None, None)
-            .await
-            .unwrap(),
+        server.access.auth(headers.clone(), None).await.unwrap(),
         access_control::AuthResult::Denied
     ));
-    let owner = access_control::SubjectId::new(b"owner").unwrap();
+    let owner = access_control::SubjectId::parse(&"a".repeat(64)).unwrap();
     assert!(matches!(
         server
             .access
-            .auth(headers, Some(server.endpoint.name()), Some(&owner))
+            .auth(
+                headers,
+                Some(&access_control::Visitor::new(
+                    server.endpoint.name().unwrap(),
+                    owner
+                ))
+            )
             .await
             .unwrap(),
         access_control::AuthResult::Allowed
@@ -694,7 +705,7 @@ async fn lib_routes_use_existing_access_rules() {
 
     server
         .access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(http::Method::POST),
             "/api/echo/upload",
             access_control::Effect::Allow,
@@ -703,41 +714,27 @@ async fn lib_routes_use_existing_access_rules() {
         .await
         .unwrap();
 
-    let rule = server
+    let rules = server
         .access
-        .database()
-        .query_one_raw(Statement::from_string(
-            DatabaseBackend::Sqlite,
-            "SELECT effect, grantee FROM access_rules WHERE method = 'POST' AND api = '/api/echo/upload'",
-        ))
+        .list_rules_for_api("/api/echo/upload")
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(String::try_get(&rule, "", "effect").unwrap(), "allow");
-    assert_eq!(String::try_get(&rule, "", "grantee").unwrap(), "?");
+    assert_eq!(rules[0].effect, access_control::Effect::Allow);
+    assert_eq!(rules[0].grantee, "?");
 }
 
 #[tokio::test]
-async fn close_clears_router_and_execution_resources() {
+async fn close_releases_packages_and_execution_resources() {
     let root = tempfile::tempdir().unwrap();
     let mut server = server(root.path()).await;
     server.close().await.unwrap();
-    assert!(
-        server.sandbox.read().unwrap().libs.is_empty()
-            && server.sandbox.read().unwrap().tasks.is_closed()
-    );
-    let router = server.router.read().unwrap().clone();
-    let response = router
-        .oneshot(
-            Request::builder()
-                .uri("/api/echo/upload")
-                .body(AxumBody::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
-    server.close().await.unwrap();
+    let sandbox = server.sandbox.read().unwrap();
+    assert!(sandbox.libs.is_empty());
+    assert!(sandbox.apps.is_empty());
+    assert!(sandbox.tasks.is_closed());
+    assert!(server.listener.is_none());
+    assert!(server.publisher.is_none());
+    assert!(server.renewal.is_none());
 }
 
 #[cfg(unix)]
@@ -763,11 +760,7 @@ async fn disabled_listener_is_rejected_before_network_registration() {
     let root = tempfile::tempdir().unwrap();
     let mut server = server(root.path()).await;
     server.config.listen = "off".into();
-    assert!(matches!(
-        server.listen().await,
-        Err(Error::InvalidConfig(_))
-    ));
-    assert!(server.publisher.is_none());
+    assert!(matches!(server.listen(), Err(Error::InvalidConfig(_))));
 }
 
 #[tokio::test]
@@ -792,45 +785,29 @@ async fn disabled_profile_skips_credentials_libs_and_workers() {
 #[tokio::test]
 async fn unchanged_device_scan_keeps_the_published_router() {
     let root = tempfile::tempdir().unwrap();
-    let home = DhttpHome::new(root.path().into());
-    let database = crate::system::open(&home).unwrap();
-    let (commands, _) = tokio::sync::mpsc::channel(1);
+    let home = IdentityHome::new(root.path().into());
     let server = server(root.path()).await;
     let name = server.name().to_owned();
     let runtime = server.sandbox.read().unwrap().runtime.clone();
     let marker = Arc::new(());
     let published = Arc::downgrade(&marker);
-    *server.router.write().unwrap() = current_router(&server).layer(axum::Extension(marker));
+    let mut server = server;
+    server.router = server.router.layer(axum::Extension(marker));
     let mut servers = BTreeMap::from([(name.clone(), server)]);
-    let mdns = ddns::mdns::MdnsResolverSet::new("pishoo-test.local");
 
-    let changed = super::run::reconcile_device(
-        &mdns,
-        &home,
-        None,
-        &mut servers,
-        runtime,
-        &database,
-        &commands,
-    )
-    .await
-    .unwrap();
+    reconcile_profiles(&home, &mut servers, runtime)
+        .await
+        .unwrap();
 
-    assert!(!changed);
-    assert!(published.upgrade().is_some());
-
-    let server = servers.get_mut(&name).unwrap();
-    let endpoint = server.endpoint.clone();
-    super::run::apply_ocsp(server, endpoint).await.unwrap();
     assert!(published.upgrade().is_some());
 }
 
 #[tokio::test]
 async fn live_scan_updates_proxies_preserves_invalid_config_and_disables_server() {
     let root = tempfile::tempdir().unwrap();
-    dhttp::DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     let mut server = server(root.path()).await;
-    server.listener = Some(server.listen().await.unwrap());
+    server.listen().unwrap();
     let name = server.name().to_owned();
     let profile = server.profile.clone();
     let sandbox_lib = server
@@ -843,39 +820,54 @@ async fn live_scan_updates_proxies_preserves_invalid_config_and_disables_server(
         .unwrap()
         .clone();
     let runtime = server.sandbox.read().unwrap().runtime.clone();
-    let old_router = server.router.read().unwrap().clone();
-    let home = DhttpHome::new(root.path().to_path_buf());
+    let old_router = server.router.clone();
+    server
+        .access
+        .set_rule(
+            access_control::Method::Unspecified,
+            "/live",
+            access_control::Effect::Allow,
+            access_control::Grantee::Anony,
+        )
+        .await
+        .unwrap();
+    let local = server.endpoint.local_authority().unwrap().unwrap();
+    let request = || {
+        Request::builder()
+            .uri("/live")
+            .extension(dhttp::HandshakeSummary {
+                alpn: None,
+                local: Some(local.clone()),
+                remote: None,
+            })
+            .body(AxumBody::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        old_router
+            .clone()
+            .oneshot(request())
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::NOT_FOUND
+    );
+    let home = IdentityHome::new(root.path().to_path_buf());
     let mut servers = BTreeMap::from([(name.clone(), server)]);
     crate::setup::config_database(
         &profile,
-        &http::Method::PATCH,
+        &http::Method::PUT,
         &"/std/sys/mount".parse().unwrap(),
-        Some(serde_json::json!({"location":"/live", "proxy_pass":"127.0.0.1:8080"})),
+        Some(serde_json::json!({"location":"/live/", "proxy_pass":"127.0.0.1:8080"})),
     )
     .unwrap();
-    assert!(
-        reconcile_profiles(
-            &ddns::mdns::MdnsResolverSet::new("pishoo-test.local"),
-            &home,
-            None,
-            &mut servers,
-            runtime.clone()
-        )
+    reconcile_profiles(&home, &mut servers, runtime.clone())
         .await
-        .unwrap()
-    );
-    assert!(
-        !reconcile_profiles(
-            &ddns::mdns::MdnsResolverSet::new("pishoo-test.local"),
-            &home,
-            None,
-            &mut servers,
-            runtime.clone()
-        )
-        .await
-        .unwrap()
-    );
-    assert_eq!(servers[&name].config.proxy_locations[0].location, "/live");
+        .unwrap();
+    assert_eq!(servers[&name].config.proxy_locations[0].location, "/live/");
+    let response = old_router.oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), http::StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(response.headers()[http::header::LOCATION], "/live/");
     assert!(Arc::ptr_eq(
         &sandbox_lib,
         servers[&name]
@@ -887,62 +879,47 @@ async fn live_scan_updates_proxies_preserves_invalid_config_and_disables_server(
             .next()
             .unwrap()
     ));
+    let server = servers.get_mut(&name).unwrap();
+    let previous = server.config.clone();
+    let mut invalid = previous.clone();
+    invalid.listen = "invalid".into();
+    invalid.proxy_locations.clear();
+    assert!(super::reconcile::apply_config(server, invalid).is_err());
+    assert_eq!(server.config, previous);
+    assert_eq!(
+        *server.proxy_locations.read().unwrap(),
+        previous.proxy_locations
+    );
+    assert!(server.listener.is_some());
+    assert!(server.publisher.is_some());
+
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     db.execute("UPDATE setting SET value='invalid' WHERE key='listen'", [])
         .unwrap();
-    reconcile_profiles(
-        &ddns::mdns::MdnsResolverSet::new("pishoo-test.local"),
-        &home,
-        None,
-        &mut servers,
-        runtime.clone(),
-    )
-    .await
-    .unwrap();
+    reconcile_profiles(&home, &mut servers, runtime.clone())
+        .await
+        .unwrap();
     assert_eq!(servers[&name].config.listen, "loopback");
-    // Invalid SQL contents keep the loaded configuration; a repaired row is
-    // visible through the same long-lived connection on the next scan.
+    // Invalid SQL contents keep the loaded configuration on subsequent events.
     db.execute("UPDATE setting SET value='off' WHERE key='listen'", [])
         .unwrap();
-    assert!(
-        !reconcile_profiles(
-            &ddns::mdns::MdnsResolverSet::new("pishoo-test.local"),
-            &home,
-            None,
-            &mut servers,
-            runtime.clone(),
-        )
+    reconcile_profiles(&home, &mut servers, runtime.clone())
         .await
-        .unwrap()
-    );
+        .unwrap();
     assert!(servers.contains_key(&name));
     assert_ne!(servers[&name].config.listen, "off");
-    assert!(servers[&name].config_db.lock().unwrap().is_autocommit());
     db.execute("DELETE FROM setting WHERE key='listen'", [])
         .unwrap();
-    reconcile_profiles(
-        &ddns::mdns::MdnsResolverSet::new("pishoo-test.local"),
-        &home,
-        None,
-        &mut servers,
-        runtime.clone(),
-    )
-    .await
-    .unwrap();
+    reconcile_profiles(&home, &mut servers, runtime.clone())
+        .await
+        .unwrap();
     assert!(servers.is_empty());
     // Subsequent scans keep a disabled profile unloaded, even with unusable credentials.
-    reconcile_profiles(
-        &ddns::mdns::MdnsResolverSet::new("pishoo-test.local"),
-        &home,
-        None,
-        &mut servers,
-        runtime,
-    )
-    .await
-    .unwrap();
+    reconcile_profiles(&home, &mut servers, runtime)
+        .await
+        .unwrap();
     assert!(servers.is_empty());
-    drop(old_router);
 }
 
 #[tokio::test]
@@ -951,24 +928,16 @@ async fn discovery_failure_retains_servers_and_deleted_identity_is_removed() {
     let server = server(root.path()).await;
     let runtime = server.sandbox.read().unwrap().runtime.clone();
     let mut servers = BTreeMap::from([(server.name().to_owned(), server)]);
-    let missing_home = DhttpHome::new(root.path().join("missing"));
+    let missing_home = IdentityHome::new(root.path().join("missing"));
     assert!(
-        reconcile_profiles(
-            &ddns::mdns::MdnsResolverSet::new("pishoo-test.local"),
-            &missing_home,
-            None,
-            &mut servers,
-            runtime.clone()
-        )
-        .await
-        .is_err()
+        reconcile_profiles(&missing_home, &mut servers, runtime.clone())
+            .await
+            .is_err()
     );
     assert_eq!(servers.len(), 1);
     std::fs::rename(root.path().join("alice"), root.path().join(".removed")).unwrap();
     reconcile_profiles(
-        &ddns::mdns::MdnsResolverSet::new("pishoo-test.local"),
-        &DhttpHome::new(root.path().to_path_buf()),
-        None,
+        &IdentityHome::new(root.path().to_path_buf()),
         &mut servers,
         runtime,
     )
@@ -982,7 +951,12 @@ async fn empty_configuration_gets_disabled_defaults_without_loading_credentials(
     let root = tempfile::tempdir().unwrap();
     let profile = IdentityProfile::try_from(root.path().join("empty")).unwrap();
     std::fs::create_dir_all(profile.join(".volume/sys/setting")).unwrap();
-    std::fs::write(profile.join(".volume/sys/setting/database"), []).unwrap();
+    rusqlite::Connection::open(profile.join(crate::setup::LEGACY_SETTING))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE setting(key,value); CREATE TABLE proxy_location(location,proxy_pass);",
+        )
+        .unwrap();
     assert!(
         load_profile(profile.clone(), Arc::new(WasmRuntime::new().unwrap()))
             .await
@@ -993,7 +967,7 @@ async fn empty_configuration_gets_disabled_defaults_without_loading_credentials(
         crate::configure(&profile, None, false).unwrap(),
         serde_json::json!({"listen":"off"})
     );
-    assert!(profile.join(".volume/sys/access/database").exists());
+    assert!(profile.join(crate::setup::IDENTITY_DATABASE).exists());
 }
 
 #[tokio::test]
@@ -1004,11 +978,11 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
     let mut server = server(root.path()).await;
     server.access = load_access(
         &server.profile,
-        &access_control::SubjectId::new(b"owner").unwrap(),
+        &access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
     )
     .await
     .unwrap();
-    *server.router.write().unwrap() = current_router(&server);
+    server.router = fixture_router(&server, Router::new());
     let doc = json!({"openapi":"3.1.0","info":{"title":"Message","version":"1.0.0","description":"test","license":{"name":"MIT"}},
         "x-pishoo":{"kind":"lib","publisher":"alice.dhttp.net","name":"message","dependencies":[]},
         "x-access-groups":{"message":{"title":"1v1聊天","operations":["receive"]}},
@@ -1027,49 +1001,55 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
         &runtime,
     )
     .unwrap();
+    server
+        .sandbox
+        .write()
+        .unwrap()
+        .load_libs(&server.profile)
+        .unwrap();
     let request = || {
         let mut request = Request::builder()
-            .uri("/std/acl/permissions")
+            .uri("/std/acl/permission/list")
             .body(AxumBody::empty())
             .unwrap();
         request.extensions_mut().insert(dhttp::HandshakeSummary {
             alpn: None,
-            local: Some(server.endpoint.local_authority().unwrap()),
+            local: Some(server.endpoint.local_authority().unwrap().unwrap()),
             remote: None,
         });
         request
     };
-    let router = server.router.read().unwrap().clone();
+    let router = server.router.clone();
     assert_eq!(
         router.oneshot(request()).await.unwrap().status(),
         StatusCode::OK
     );
     server
         .access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(Method::GET),
-            "/std/acl/permissions",
+            "/std/acl/permission/list",
             access_control::Effect::Deny,
             access_control::Grantee::All,
         )
         .await
         .unwrap();
-    let router = server.router.read().unwrap().clone();
+    let router = server.router.clone();
     assert_eq!(
         router.oneshot(request()).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
     server
         .access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(Method::GET),
-            "/std/acl/permissions",
+            "/std/acl/permission/list",
             access_control::Effect::Allow,
             access_control::Grantee::All,
         )
         .await
         .unwrap();
-    let router = server.router.read().unwrap().clone();
+    let router = server.router.clone();
     let response = router.oneshot(request()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
@@ -1083,12 +1063,18 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
     let values: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         values,
-        json!({"alice.dhttp.net/message · 1v1聊天":{"/message/message":["POST"]}})
+        json!({"alice.dhttp.net/message · 1v1聊天":{"title":"1v1聊天","endpoints":{"/message/message":["POST"]}}})
     );
     // Builtin ACL, Contact and Package do not become WASM capabilities.
     assert_eq!(values.as_object().unwrap().len(), 1);
     crate::package::remove_lib(&server.profile, "alice.dhttp.net/message").unwrap();
-    let router = server.router.read().unwrap().clone();
+    server
+        .sandbox
+        .write()
+        .unwrap()
+        .load_libs(&server.profile)
+        .unwrap();
+    let router = server.router.clone();
     let response = router.oneshot(request()).await.unwrap();
     assert_eq!(
         axum::body::to_bytes(response.into_body(), 65536)
@@ -1096,160 +1082,19 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
             .unwrap(),
         "{}"
     );
-    let db =
-        crate::setup::open_config(&server.profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .unwrap();
-    db.execute_batch("DROP TABLE lib_capability_operation; DROP TABLE lib_capability;")
-        .unwrap();
-    let router = server.router.read().unwrap().clone();
-    let response = router.oneshot(request()).await.unwrap();
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    let bytes = axum::body::to_bytes(response.into_body(), 65536)
-        .await
-        .unwrap();
-    assert!(String::from_utf8_lossy(&bytes).contains("reinstall"));
 }
 
 #[test]
-fn discovery_combines_system_and_user_homes_and_rescans_new_users() {
+fn discovery_uses_only_the_selected_home_and_skips_symlinked_profiles() {
     let root = tempfile::tempdir().unwrap();
-    let home = DhttpHome::new(root.path().join("etc/.dhttp"));
-    let users = root.path().join("home");
-    assert!(
-        discover_profiles(
-            &home,
-            Some(&[users.join("alice"), users.join("bob"), users.join("late")])
-        )
-        .unwrap()
-        .is_empty()
-    );
-    for path in [
-        home.join("system/ssl"),
-        users.join("alice/.dhttp/alice/ssl"),
-        users.join("bob/.dhttp/bob/ssl"),
-        users.join("empty"),
-    ] {
-        std::fs::create_dir_all(path).unwrap();
-    }
-    let profiles = discover_profiles(
-        &home,
-        Some(&[users.join("alice"), users.join("bob"), users.join("late")]),
-    )
-    .unwrap();
-    assert_eq!(
-        profiles.iter().map(|p| p.name()).collect::<Vec<_>>(),
-        ["alice.dhttp.net", "bob.dhttp.net", "system.dhttp.net"]
-    );
-    assert_eq!(profiles[0].path(), users.join("alice/.dhttp/alice"));
-    assert_eq!(profiles[2].path(), home.join("system"));
-    std::fs::create_dir_all(users.join("late/.dhttp/late/ssl")).unwrap();
-    assert_eq!(
-        discover_profiles(
-            &home,
-            Some(&[users.join("alice"), users.join("bob"), users.join("late")])
-        )
-        .unwrap()
-        .len(),
-        4
-    );
-    std::fs::remove_dir_all(users.join("bob")).unwrap();
-    assert_eq!(
-        discover_profiles(
-            &home,
-            Some(&[users.join("alice"), users.join("bob"), users.join("late")])
-        )
-        .unwrap()
-        .len(),
-        3
-    );
-    // Ordinary user runs retain single-home behavior and discovery errors.
-    assert_eq!(discover_profiles(&home, None).unwrap().len(), 1);
-    assert!(discover_profiles(&DhttpHome::new(root.path().join("missing")), None).is_err());
-}
-
-#[test]
-fn duplicate_identity_across_homes_reports_both_paths() {
-    let root = tempfile::tempdir().unwrap();
-    let home = DhttpHome::new(root.path().join("etc/.dhttp"));
-    let users = root.path().join("home");
-    let system = home.join("alice");
-    let user = users.join("alice/.dhttp/alice");
-    std::fs::create_dir_all(system.join("ssl")).unwrap();
-    std::fs::create_dir_all(user.join("ssl")).unwrap();
-    let error = discover_profiles(&home, Some(&[users.join("alice")]))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("alice.dhttp.net"), "{error}");
-    assert!(error.contains(system.to_str().unwrap()), "{error}");
-    assert!(error.contains(user.to_str().unwrap()), "{error}");
-}
-
-#[cfg(unix)]
-#[test]
-fn multiuser_discovery_skips_symlinked_homes_and_profiles() {
-    use std::os::unix::fs::symlink;
-    let root = tempfile::tempdir().unwrap();
-    let home = DhttpHome::new(root.path().join("etc/.dhttp"));
-    let users = root.path().join("home");
+    let home = IdentityHome::new(root.path().join("selected"));
     let outside = root.path().join("outside");
-    std::fs::create_dir_all(outside.join(".dhttp/alice/ssl")).unwrap();
-    std::fs::create_dir_all(users.join("bob/.dhttp")).unwrap();
-    std::fs::create_dir_all(users.join("carol")).unwrap();
-    symlink(&outside, users.join("alice")).unwrap();
-    symlink(outside.join(".dhttp"), users.join("carol/.dhttp")).unwrap();
-    symlink(outside.join(".dhttp/alice"), users.join("bob/.dhttp/alice")).unwrap();
-    assert!(
-        discover_profiles(
-            &home,
-            Some(&[users.join("alice"), users.join("bob"), users.join("carol")])
-        )
-        .unwrap()
-        .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn multiuser_discovery_conflict_preserves_running_server() {
-    let root = tempfile::tempdir().unwrap();
-    let server = server(root.path()).await;
-    let runtime = server.sandbox.read().unwrap().runtime.clone();
-    let mut servers = BTreeMap::from([(server.name().to_owned(), server)]);
-    let users = root.path().join("home");
-    std::fs::create_dir_all(users.join("other/.dhttp/alice/ssl")).unwrap();
-    assert!(
-        reconcile_profiles(
-            &ddns::mdns::MdnsResolverSet::new("pishoo-test.local"),
-            &DhttpHome::new(root.path().to_path_buf()),
-            Some(&[users.join("other")]),
-            &mut servers,
-            runtime
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(servers.len(), 1);
-    assert_eq!(
-        servers["alice.dhttp.net"].profile.path(),
-        root.path().join("alice")
-    );
-    servers
-        .get_mut("alice.dhttp.net")
-        .unwrap()
-        .close()
-        .await
-        .unwrap();
-}
-
-#[test]
-fn account_database_uses_actual_homes_across_distributions() {
-    let homes = parse_account_homes(
-        "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\nbob:x:1001:1001::/var/home/bob:/bin/sh\ncustom:x:1002:1002::/srv/users/custom:/bin/sh\nshared:x:1003:1003::/srv/users/custom:/bin/sh\ninvalid:x:1004:1004::relative:/bin/sh\n",
-    );
-    assert_eq!(
-        homes,
-        ["/home/alice", "/root", "/srv/users/custom", "/var/home/bob"]
-            .map(std::path::PathBuf::from)
-    );
+    std::fs::create_dir_all(outside.join("alice/ssl")).unwrap();
+    std::fs::create_dir_all(home.join("bob/ssl")).unwrap();
+    std::os::unix::fs::symlink(outside.join("alice"), home.join("alice")).unwrap();
+    let profiles = local_profiles(&home).unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].path(), home.join("bob"));
 }
 
 #[tokio::test]
@@ -1262,7 +1107,7 @@ async fn introduction_static_reads_require_explicit_grant_without_management_acc
     let mut server = server(root.path()).await;
     server.access = load_access(
         &server.profile,
-        &access_control::SubjectId::new(b"owner").unwrap(),
+        &access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
     )
     .await
     .unwrap();
@@ -1281,9 +1126,13 @@ async fn introduction_static_reads_require_explicit_grant_without_management_acc
         &crate::package::tests::publisher("std.dhttp.net", 'a'),
     );
     crate::package::install_app(&server.profile, "std.dhttp.net/introduction", &package).unwrap();
-    server.sandbox.write().unwrap().apps =
-        crate::package::installed_apps(&server.profile, None).unwrap();
-    *server.router.write().unwrap() = current_router(&server);
+    server
+        .sandbox
+        .write()
+        .unwrap()
+        .load_libs(&server.profile)
+        .unwrap();
+    server.router = fixture_router(&server, Router::new());
     let request = |method: Method, path: &str| {
         let mut request = Request::builder()
             .method(method)
@@ -1292,7 +1141,7 @@ async fn introduction_static_reads_require_explicit_grant_without_management_acc
             .unwrap();
         request.extensions_mut().insert(dhttp::HandshakeSummary {
             alpn: None,
-            local: Some(server.endpoint.local_authority().unwrap()),
+            local: Some(server.endpoint.local_authority().unwrap().unwrap()),
             remote: None,
         });
         request
@@ -1303,14 +1152,14 @@ async fn introduction_static_reads_require_explicit_grant_without_management_acc
             "/app/introduction/assets/app.js",
             "/app/introduction/deep/link?view=card",
         ] {
-            let router = server.router.read().unwrap().clone();
+            let router = server.router.clone();
             let response = router.oneshot(request(method.clone(), path)).await.unwrap();
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
         }
     }
     server
         .access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(Method::GET),
             "/app/introduction",
             access_control::Effect::Allow,
@@ -1327,7 +1176,7 @@ async fn introduction_static_reads_require_explicit_grant_without_management_acc
                 b"public introduction".as_slice(),
             ),
         ] {
-            let router = server.router.read().unwrap().clone();
+            let router = server.router.clone();
             let response = router.oneshot(request(method.clone(), path)).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{method} {path}");
             let body = axum::body::to_bytes(response.into_body(), 1024)
@@ -1351,7 +1200,7 @@ async fn introduction_static_reads_require_explicit_grant_without_management_acc
         (Method::GET, "/std/sys/listen"),
         (Method::PUT, "/std/profile/nickname"),
     ] {
-        let router = server.router.read().unwrap().clone();
+        let router = server.router.clone();
         let response = router.oneshot(request(method, path)).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
     }
@@ -1359,225 +1208,89 @@ async fn introduction_static_reads_require_explicit_grant_without_management_acc
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
-#[ignore = "run alone; requires local multicast on loopback and an IPv4 network interface"]
+#[ignore = "run alone; requires an internal network interface and local multicast"]
 async fn stopping_identity_removes_all_mdns_records_before_waiting_for_tasks() {
-    use ddns::mdns::{MdnsBinding, MdnsResolverSet};
-    use dhttp::resolve::Resolve;
+    use std::time::Duration;
+
+    use dhttp::resolve::{EndpointAddr, Resolve, Source};
     use futures::StreamExt;
+    use tokio::time::timeout;
 
-    dhttp::DhttpNetwork::init().await.unwrap();
-    let mdns = MdnsResolverSet::new(format!("pishoo-retire-{}.local", std::process::id()));
-    let device = if cfg!(target_os = "linux") {
-        "lo"
-    } else {
-        "lo0"
-    };
-    mdns.upsert(MdnsBinding::new(device, "127.0.0.1".parse().unwrap()))
-        .await
-        .unwrap();
-    for (bound, device) in qprotocol::AddressBook::global().inner_bindings() {
-        if bound.is_ipv4() && !bound.ip().is_loopback() {
-            mdns.upsert(MdnsBinding::new(device.name(), bound.ip()))
-                .await
-                .unwrap();
-        }
-    }
-    let instances = mdns.snapshot();
+    dhttp::init().await.unwrap();
     assert!(
-        instances.len() >= 2,
-        "test requires at least two mDNS instances"
+        dhttp::active_bindings().unwrap().iter().any(|binding| {
+            EndpointAddr::direct(binding.address).scope() == Some(dhttp::Scope::Internal)
+        }),
+        "mDNS withdrawal requires an active DHTTP binding in the internal scope"
     );
+    let scopes = dhttp::Scope::Internal.into();
+    let resolver = ddns::Resolver::new(scopes).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut server = server(root.path()).await;
+    server.config.listen = "internal".into();
+    server.listen().unwrap();
+    assert!(server.publisher.is_some());
+    let name = server.name().to_owned();
     let kept = crate::test_support::identity::endpoint("kept.dhttp.net");
-    let address: dhttp::resolve::EndpointAddr = "192.168.80.7:4433"
-        .parse::<std::net::SocketAddr>()
-        .unwrap()
-        .into();
+    let kept_publisher = ddns::Publisher::new(&kept, scopes).unwrap();
+    let kept_name = kept.name().unwrap();
 
-    for operation in ["disable", "remove", "off", "external"] {
-        let root = tempfile::tempdir().unwrap();
-        let mut server = server(root.path()).await;
-        server.config.listen = "internal".into();
-        let runtime = server.sandbox.read().unwrap().runtime.clone();
-        let name = server.name().to_owned();
-        for instance in &instances {
-            instance
-                .publish_endpoints(
-                    &server.endpoint.local_authority().unwrap(),
-                    &name,
-                    [address],
-                )
-                .unwrap();
-            instance
-                .publish_endpoints(&kept.local_authority().unwrap(), kept.name(), [address])
-                .unwrap();
-            assert!(
-                instance
-                    .lookup(&name, "", None)
-                    .await
-                    .unwrap()
-                    .next()
-                    .await
-                    .is_some()
-            );
-        }
-        // A blocked guest must not keep stale addresses advertised while close waits.
-        let (release, pending) = tokio::sync::oneshot::channel::<()>();
-        if matches!(operation, "disable" | "remove") {
-            server.sandbox.read().unwrap().tasks.spawn(async {
-                let _ = pending.await;
-            });
-        }
-        match operation {
-            "remove" => {
-                std::fs::rename(server.profile.path(), root.path().join(".removed")).unwrap()
-            }
-            operation => {
-                let sql = match operation {
-                    "disable" => "DELETE FROM setting WHERE key='listen'",
-                    "off" => "DELETE FROM setting WHERE key='listen'",
-                    "external" => "UPDATE settings SET listen='external'",
-                    _ => unreachable!(),
-                };
-                rusqlite::Connection::open(server.profile.join(".volume/sys/setting/database"))
-                    .unwrap()
-                    .execute_batch(sql)
-                    .unwrap();
+    let has_mdns = async |name: &str| {
+        let Ok(mut records) = resolver.lookup(name, "443", None).await else {
+            return false;
+        };
+        while let Some((source, _)) = records.next().await {
+            if matches!(source, Source::Mdns { .. }) {
+                return true;
             }
         }
-        let home = DhttpHome::new(root.path().to_path_buf());
-        let mut servers = BTreeMap::from([(name.clone(), server)]);
-        let mut reconcile = Box::pin(reconcile_profiles(
-            &mdns,
-            &home,
-            None,
-            &mut servers,
-            runtime,
-        ));
-        if matches!(operation, "disable" | "remove") {
-            tokio::select! {
-                result = &mut reconcile => panic!("cleanup must wait for the guest: {result:?}"),
-                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {},
+        false
+    };
+    for name in [name.as_str(), kept_name] {
+        timeout(Duration::from_secs(10), async {
+            while !has_mdns(name).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        } else {
-            assert!(reconcile.as_mut().await.unwrap());
-        }
-        for instance in &instances {
-            assert!(
-                instance.lookup(&name, "", None).await.is_err(),
-                "{operation}: stale record on {}",
-                instance.bound_device()
-            );
-            assert!(
-                instance
-                    .lookup(kept.name(), "", None)
-                    .await
-                    .unwrap()
-                    .next()
-                    .await
-                    .is_some(),
-                "unrelated identity must remain published"
-            );
-        }
-        if matches!(operation, "disable" | "remove") {
-            release.send(()).unwrap();
-            assert!(reconcile.as_mut().await.unwrap());
-        }
-        drop(reconcile);
-        assert_eq!(
-            mdns.snapshot().len(),
-            instances.len(),
-            "shared mDNS query resources must remain"
-        );
-        for server in servers.values_mut() {
-            if operation == "external" {
-                assert!(server.publisher.is_some());
-            }
-            server.close().await.unwrap();
-        }
+        })
+        .await
+        .expect("initial mDNS records");
     }
-    mdns.shutdown().await.unwrap();
-}
 
-#[tokio::test]
-async fn permission_catalog_qualifies_group_titles_and_preserves_legacy_registration() {
-    for legacy in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-        std::fs::create_dir_all(profile.join(".volume/sys/setting")).unwrap();
-        crate::setup::load_server_config(&profile).unwrap();
-        let db = crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .unwrap();
-        if legacy {
-            db.execute_batch("DROP TABLE acl.lib_capability_operation; DROP TABLE acl.lib_capability; DROP VIEW temp.lib; DROP TABLE pkg_registry.package_dependency; DROP TABLE pkg_registry.package;").unwrap();
-            db.execute_batch("CREATE TABLE lib (id TEXT PRIMARY KEY, name TEXT, version TEXT);
-                CREATE TABLE lib_capability (lib_id TEXT, capability_id TEXT, title TEXT);
-                CREATE TABLE lib_capability_operation (lib_id TEXT, capability_id TEXT, path TEXT, method TEXT);
-                INSERT INTO lib VALUES ('dev.dhttp.net/message', 'message', '1.0.0');
-                INSERT INTO lib_capability VALUES ('dev.dhttp.net/message', 'read', 'read message'), ('dev.dhttp.net/message', 'details', 'read message'), ('dev.dhttp.net/message', 'empty', 'empty');
-                INSERT INTO lib_capability_operation VALUES ('dev.dhttp.net/message', 'read', '/std/message', 'GET'), ('dev.dhttp.net/message', 'read', '/std/message', 'HEAD'), ('dev.dhttp.net/message', 'details', '/std/message', 'GET'), ('dev.dhttp.net/message', 'details', '/std/message/history', 'GET');").unwrap();
-        } else {
-            db.execute_batch(include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/package/v3/schema.sql"
-            )))
-            .unwrap();
-            db.execute_batch("INSERT INTO package (has_lib,has_app,name, author, version) VALUES (1,0,'message', 'dev.dhttp.net', '1.0.0');
-                INSERT INTO lib_capability VALUES ('message', 'read', 'read message'), ('message', 'details', 'read message'), ('message', 'empty', 'empty');
-                INSERT INTO lib_capability_operation VALUES ('message', 'read', 'GET', '/std/message'), ('message', 'read', 'HEAD', '/std/message'), ('message', 'details', 'GET', '/std/message/history');").unwrap();
+    let (release, pending) = tokio::sync::oneshot::channel::<()>();
+    server.sandbox.read().unwrap().tasks.spawn(async {
+        let _ = pending.await;
+    });
+    {
+        let mut close = std::pin::pin!(server.close());
+        tokio::select! {
+            biased;
+            result = &mut close => panic!("cleanup must wait for the guest: {result:?}"),
+            result = timeout(Duration::from_secs(10), async {
+                assert!(!has_mdns(&name).await, "stopped identity still advertised");
+                assert!(has_mdns(kept_name).await, "active identity lost its records");
+            }) => result.expect("withdrawal while the guest is blocked"),
         }
-        if legacy {
-            db.execute_batch("INSERT INTO lib VALUES ('other.dhttp.net/archive', 'archive', '1.0.0');
-                INSERT INTO lib_capability VALUES ('other.dhttp.net/archive', 'read', 'read message');
-                INSERT INTO lib_capability_operation VALUES ('other.dhttp.net/archive', 'read', '/archive/entries', 'GET');").unwrap();
-        } else {
-            db.execute_batch("INSERT INTO package (has_lib,has_app,name, author, version) VALUES (1,0,'archive', 'other.dhttp.net', '1.0.0');
-                INSERT INTO lib_capability VALUES ('archive', 'read', 'read message');
-                INSERT INTO lib_capability_operation VALUES ('archive', 'read', 'GET', '/archive/entries');").unwrap();
-        }
-        let router = capabilities_router(profile.clone());
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/std/acl/permissions")
-                    .body(AxumBody::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), http::StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 65536)
-            .await
-            .unwrap();
-        let expected = serde_json::json!({"dev.dhttp.net/message · read message":{"/message/message":["GET","HEAD"],"/message/message/history":["GET"]},"dev.dhttp.net/message · empty":{},"other.dhttp.net/archive · read message":{"/archive/entries":["GET"]}});
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-            expected
-        );
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/std/acl/capabilities")
-                    .body(AxumBody::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+        release.send(()).unwrap();
+        close.await.unwrap();
     }
+    assert!(server.listener.is_none());
+    assert!(server.publisher.is_none());
+    drop(kept_publisher);
+    resolver.shutdown().await.unwrap();
+    dhttp::shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn reconciliation_isolates_bad_profiles_and_preserves_current_with_legacy_residue() {
     let root = tempfile::tempdir().unwrap();
-    dhttp::DhttpNetwork::init().await.unwrap();
-    let mut prepared = server(root.path()).await;
+    dhttp::init().await.unwrap();
+    let mut prepared = server_with_name(root.path(), "current").await;
     let profile = prepared.profile.clone();
     let name = prepared.name().to_owned();
     let runtime = prepared.sandbox.read().unwrap().runtime.clone();
-    prepared.listener = Some(prepared.listen().await.unwrap());
+    prepared.listen().unwrap();
     std::fs::create_dir_all(profile.join("db")).unwrap();
-    let legacy = profile.config_db_path();
+    let legacy = profile.join("db/config.db");
     std::fs::write(&legacy, b"old residue").unwrap();
     let old = root.path().join("aaa.old/db");
     std::fs::create_dir_all(&old).unwrap();
@@ -1587,22 +1300,18 @@ async fn reconciliation_isolates_bad_profiles_and_preserves_current_with_legacy_
     std::fs::write(broken.join("database"), b"broken database").unwrap();
     std::fs::create_dir_all(root.path().join("aaa.old/ssl")).unwrap();
     std::fs::create_dir_all(root.path().join("bbb.broken/ssl")).unwrap();
-    let home = DhttpHome::new(root.path().to_path_buf());
+    let home = IdentityHome::new(root.path().to_path_buf());
     assert_eq!(home.discover_identity_profiles().unwrap().len(), 3);
-    let mdns = ddns::mdns::MdnsResolverSet::new("pishoo-test.local");
     let mut servers = BTreeMap::from([(name.clone(), prepared)]);
-    assert!(
-        !reconcile_profiles(&mdns, &home, None, &mut servers, runtime.clone())
-            .await
-            .unwrap()
-    );
+    reconcile_profiles(&home, &mut servers, runtime.clone())
+        .await
+        .unwrap();
     assert_eq!(servers.len(), 1);
     assert!(servers[&name].listener.is_some());
-    assert!(
-        !reconcile_profiles(&mdns, &home, None, &mut servers, runtime)
-            .await
-            .unwrap()
-    );
+    assert!(servers[&name].publisher.is_some());
+    reconcile_profiles(&home, &mut servers, runtime)
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(&legacy).unwrap(), b"old residue");
     assert_eq!(
         std::fs::read(old.join("config.db")).unwrap(),
@@ -1614,7 +1323,8 @@ async fn reconciliation_isolates_bad_profiles_and_preserves_current_with_legacy_
     );
     assert!(
         root.path()
-            .join("aaa.old/.volume/sys/setting/database")
+            .join("aaa.old")
+            .join(crate::setup::IDENTITY_DATABASE)
             .is_file()
     );
     servers.get_mut(&name).unwrap().close().await.unwrap();
@@ -1630,5 +1340,101 @@ mod logging;
 mod management_permissions;
 #[path = "tests/network.rs"]
 mod network;
-#[path = "tests/review.rs"]
-mod review;
+
+#[tokio::test]
+async fn singular_host_resources_route_acl_and_personal_files_through_the_normal_server_router() {
+    use http::{Method, StatusCode, header};
+    use serde_json::Value;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut server = server(root.path()).await;
+    let owner = server.endpoint.local_authority().unwrap().unwrap();
+    let subject = crate::routes::agents::subject(&owner).unwrap();
+    server.access = load_access(
+        &server.profile,
+        &access_control::SubjectId::parse(&subject).unwrap(),
+    )
+    .await
+    .unwrap();
+    let app = server.router.clone();
+    let call = |method: Method, path: &str, body: &'static str| {
+        let app = app.clone();
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(owner.clone())
+            .body(AxumBody::from(body))
+            .unwrap();
+        async move { app.oneshot(request).await.unwrap() }
+    };
+
+    for path in [
+        "/std/sys/package/list",
+        "/std/sys/identity/agent/list",
+        "/std/sys/listen",
+        "/std/sys/mount/list",
+        "/std/acl/rule/list",
+        "/std/acl/review/list",
+        "/std/acl/permission/list",
+        "/std/contact/list",
+        "/std/sys/file/list",
+    ] {
+        let response = call(Method::GET, path, "").await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert!(!response.headers().contains_key("pishoo-http-signatures"));
+        assert!(!response.headers().contains_key("pishoo-contact-resources"));
+    }
+
+    let rule = "/std/acl/rule/bob.dhttp.net/GET/notes/entry/list";
+    let created = call(Method::PUT, rule, r#"{"effect":"allow"}"#).await;
+    assert_eq!(created.status(), StatusCode::NO_CONTENT);
+    let lookup = call(Method::GET, "/std/acl/rule/bob.dhttp.net", "").await;
+    let rules: Value = serde_json::from_slice(
+        &axum::body::to_bytes(lookup.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rules["items"][0]["path"], "/notes/entry/list");
+    assert!(rules["items"][0].get("api").is_none());
+    assert_eq!(rules["items"][0]["effect"], "allow");
+    for attempt in 1..=2 {
+        assert_eq!(
+            call(Method::DELETE, rule, "").await.status(),
+            StatusCode::NO_CONTENT,
+            "DELETE attempt {attempt}"
+        );
+    }
+    assert!(
+        server
+            .access
+            .list_rules_for_grantee("bob.dhttp.net")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let file = "/std/sys/file/fixture.txt";
+    assert_eq!(
+        call(Method::PUT, file, "personal contents").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let read = call(Method::GET, file, "").await;
+    assert_eq!(read.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(read.into_body(), 8192).await.unwrap(),
+        "personal contents"
+    );
+    let head = call(Method::HEAD, file, "").await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], "17");
+    assert_eq!(
+        call(Method::DELETE, file, "").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(Method::GET, file, "").await.status(),
+        StatusCode::NOT_FOUND
+    );
+}

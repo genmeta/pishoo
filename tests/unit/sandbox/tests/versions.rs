@@ -88,7 +88,7 @@ async fn exact_http_versions_and_trusted_dependency_context_select_distinct_libr
     let mut exact = request(Some("1.0.0"));
     exact.extensions_mut().insert(dhttp::HandshakeSummary {
         alpn: None,
-        local: Some(endpoint.local_authority().unwrap()),
+        local: Some(endpoint.local_authority().unwrap().unwrap()),
         remote: None,
     });
     let response = router.oneshot(exact).await.unwrap();

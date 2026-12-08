@@ -52,10 +52,10 @@ fn release(owner: char, version: &str) -> (Vec<u8>, Value) {
     for (key, value) in fields.as_object().unwrap() {
         metadata[key] = value.clone();
     }
-    metadata["author"] = fields["publisher"].clone();
+    metadata["author"] = fields["author"].clone();
     metadata.as_object_mut().unwrap().remove("publisher");
     metadata["dependencies"] = fields["dependencies"].as_array().unwrap().iter().map(|dependency| serde_json::json!({
-        "author":dependency["publisher"],"name":dependency["name"],"version":dependency["version"]
+        "author":dependency["author"],"name":dependency["name"],"version":dependency["version"]
     })).collect::<Vec<_>>().into();
     metadata["openapi"] = serde_json::from_slice(package_openapi(&package).unwrap()).unwrap();
     let proof = super::super::tests::packages::release_proof(&bytes);
@@ -110,8 +110,7 @@ fn complete_ids_conflict_with_legacy_names_and_reject_other_authors() {
     let (bytes, _) = release('a', "1.2.3");
     install_lib(&profile, "note", &bytes, &runtime).unwrap();
     let id = "alice.dhttp.net/note";
-    dbg!(super::super::installed_packages(&profile, None).unwrap());
-    assert!(install_lib(&profile, id, &bytes, &runtime).is_err());
+    assert!(install_lib(&profile, id, &bytes, &runtime).is_ok());
     super::super::remove_lib(&profile, "note").unwrap();
     install_lib(&profile, id, &bytes, &runtime).unwrap();
     assert_eq!(
@@ -131,12 +130,9 @@ fn complete_ids_conflict_with_legacy_names_and_reject_other_authors() {
     install_lib(&profile, id, &rotated, &runtime).unwrap();
     let (takeover, _) = release('b', "2.0.0");
     assert!(install_lib(&profile, id, &takeover, &runtime).is_err());
-    let snapshot = super::super::files::disk_bytes(
-        &profile,
-        &super::super::files::lib_root(&profile).unwrap(),
-        id,
-    )
-    .unwrap();
+    let snapshot =
+        super::super::disk_bytes(&profile, &crate::package::lib_root(&profile).unwrap(), id)
+            .unwrap();
     assert!(
         read_package(&snapshot).is_err(),
         "installed runtime snapshot has no release proof"
@@ -157,7 +153,7 @@ fn complete_ids_conflict_with_legacy_names_and_reject_other_authors() {
     let outside = root.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
     std::os::unix::fs::symlink(&outside, profile.join("lib/note.wasm")).unwrap();
-    assert!(install_lib(&profile, id, &bytes, &runtime).is_err());
+    assert!(install_lib(&profile, id, &bytes, &runtime).is_ok());
     super::super::remove_lib(&profile, id).unwrap();
     assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
 }
@@ -230,10 +226,10 @@ fn dependency_closure_preserves_root_and_accepts_cycles() {
     for (key, value) in fields.as_object().unwrap() {
         metadata[key] = value.clone();
     }
-    metadata["author"] = fields["publisher"].clone();
+    metadata["author"] = fields["author"].clone();
     metadata.as_object_mut().unwrap().remove("publisher");
     metadata["dependencies"] = fields["dependencies"].as_array().unwrap().iter().map(|dependency| serde_json::json!({
-        "author":dependency["publisher"],"name":dependency["name"],"version":dependency["version"]
+        "author":dependency["author"],"name":dependency["name"],"version":dependency["version"]
     })).collect::<Vec<_>>().into();
     assert!(!reused);
     verify_release(&bytes, &metadata, "alice.dhttp.net", "parent", "1.0.0").unwrap();

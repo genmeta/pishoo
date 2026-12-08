@@ -10,7 +10,7 @@ async fn static_cache_validation_and_ranges_never_skip_current_authorization() {
     let directory = Arc::new(std::fs::File::open(root.path()).unwrap());
     let (access, _) = authorization_app(Effect::Deny).await;
     access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(Method::GET),
             "/app/workspace",
             Effect::Allow,
@@ -57,6 +57,7 @@ async fn static_cache_validation_and_ranges_never_skip_current_authorization() {
             request.extensions_mut().insert(
                 crate::test_support::identity::endpoint(caller)
                     .local_authority()
+                    .unwrap()
                     .unwrap(),
             );
         }
@@ -78,7 +79,7 @@ async fn static_cache_validation_and_ranges_never_skip_current_authorization() {
     }
     for effect in [Effect::Allow, Effect::Deny] {
         access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Specified(Method::GET),
                 "/app/workspace",
                 effect,
@@ -127,7 +128,7 @@ async fn app_head_exposes_verified_viewer_without_a_new_endpoint() {
 
     let (access, _) = authorization_app(Effect::Deny).await;
     access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(Method::GET),
             "/app/workspace",
             Effect::Allow,
@@ -141,6 +142,7 @@ async fn app_head_exposes_verified_viewer_without_a_new_endpoint() {
             (
                 [
                     ("pishoo-viewer-name", "stale.dhttp.net"),
+                    ("pishoo-owner-subject", "forged"),
                     ("cache-control", "public, max-age=3600"),
                 ],
                 "page",
@@ -163,6 +165,7 @@ async fn app_head_exposes_verified_viewer_without_a_new_endpoint() {
             request.extensions_mut().insert(
                 crate::test_support::identity::endpoint(name)
                     .local_authority()
+                    .unwrap()
                     .unwrap(),
             );
         }
@@ -172,10 +175,17 @@ async fn app_head_exposes_verified_viewer_without_a_new_endpoint() {
             response.headers()["pishoo-viewer-name"],
             caller.unwrap_or("")
         );
+        assert_eq!(
+            response
+                .headers()
+                .get("pishoo-owner-subject")
+                .map(|v| v.as_bytes().len()),
+            caller.map(|_| 64)
+        );
         assert_eq!(response.headers()["cache-control"], "no-store");
     }
     access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(Method::GET),
             "/app/workspace",
             Effect::Deny,
@@ -209,7 +219,7 @@ async fn frontend_pages_assets_and_head_share_the_root_get_rule_without_opening_
             authorize,
         ));
     access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(Method::GET),
             "/app/workspace/assets",
             Effect::Deny,
@@ -218,7 +228,7 @@ async fn frontend_pages_assets_and_head_share_the_root_get_rule_without_opening_
         .await
         .unwrap();
     access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(Method::HEAD),
             "/app/workspace",
             Effect::Deny,
@@ -231,7 +241,7 @@ async fn frontend_pages_assets_and_head_share_the_root_get_rule_without_opening_
         (Effect::Deny, StatusCode::FORBIDDEN),
     ] {
         access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Specified(Method::GET),
                 "/app/workspace",
                 effect,
@@ -272,7 +282,7 @@ async fn frontend_pages_assets_and_head_share_the_root_get_rule_without_opening_
         }
     }
     access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(Method::GET),
             "/journal/entries",
             Effect::Allow,
@@ -301,7 +311,7 @@ async fn authorization_uses_current_library_allow_and_deny_results() {
             let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), expected);
         }
-        assert_eq!(access.pending_persistent_reviews(0, 10).await.unwrap().0, 0);
+        assert!(access.list_pending_reviews().await.unwrap().is_empty());
     }
 }
 
@@ -323,7 +333,7 @@ async fn anonymous_reviews_are_denied_without_creating_a_record() {
         app.oneshot(anonymous_request()).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
-    assert_eq!(access.pending_persistent_reviews(0, 10).await.unwrap().0, 0);
+    assert!(access.list_pending_reviews().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -332,7 +342,7 @@ async fn persistent_reviews_are_scoped_to_the_subject_and_write_durable_acl() {
     use tower::ServiceExt;
     let (access, _) = authorization_app(Effect::Deny).await;
     access
-        .set_policy(
+        .set_rule(
             access_control::Method::Unspecified,
             "/protected",
             Effect::Review,
@@ -340,20 +350,16 @@ async fn persistent_reviews_are_scoped_to_the_subject_and_write_durable_acl() {
         )
         .await
         .unwrap();
-    let visitor = Visitor::new("alice.dhttp.net", SubjectId::new(b"alice-owner").unwrap());
+    let visitor = Visitor::new(
+        "alice.dhttp.net",
+        SubjectId::parse(&"a".repeat(64)).unwrap(),
+    );
     let headers = Headers {
         method: Method::GET,
         path: "/protected?x=1".into(),
         fields: http::HeaderMap::new(),
     };
-    let AuthResult::Reviewing(review) = access
-        .auth(
-            headers.clone(),
-            Some(visitor.name()),
-            Some(visitor.subject_id()),
-        )
-        .await
-        .unwrap()
+    let AuthResult::Reviewing(review) = access.auth(headers.clone(), Some(&visitor)).await.unwrap()
     else {
         panic!("expected a persistent review")
     };
@@ -364,7 +370,7 @@ async fn persistent_reviews_are_scoped_to_the_subject_and_write_durable_acl() {
     for (subject, expected) in [
         (visitor.subject_id().clone(), StatusCode::OK),
         (
-            SubjectId::new(b"different-owner").unwrap(),
+            SubjectId::parse(&"b".repeat(64)).unwrap(),
             StatusCode::NOT_FOUND,
         ),
     ] {
@@ -380,86 +386,18 @@ async fn persistent_reviews_are_scoped_to_the_subject_and_write_durable_acl() {
             expected
         );
     }
-    access.decide_review(id, Action::Allow, true).await.unwrap();
+    access
+        .decide_persistent_review(id, Action::Allow, true)
+        .await
+        .unwrap();
     assert!(matches!(
-        access
-            .auth(
-                headers.clone(),
-                Some(visitor.name()),
-                Some(visitor.subject_id())
-            )
-            .await
-            .unwrap(),
+        access.auth(headers.clone(), Some(&visitor)).await.unwrap(),
         AuthResult::Allowed
     ));
     assert!(matches!(
-        access
-            .auth(headers, Some(visitor.name()), Some(visitor.subject_id()))
-            .await
-            .unwrap(),
+        access.auth(headers, Some(&visitor)).await.unwrap(),
         AuthResult::Allowed
     ));
-}
-
-#[tokio::test]
-async fn contact_approval_is_local_and_the_applicant_reads_its_relationship() {
-    use tower::ServiceExt;
-    let (access, _) = authorization_app(access_control::Effect::Deny).await;
-    let app = access_router(access.clone());
-    let visitor = Visitor::new("peer.dhttp.net", SubjectId::new(b"peer-owner").unwrap());
-    let application_id = "a".repeat(64);
-    let mut application = Request::builder()
-        .method(Method::POST)
-        .uri("/std/contact")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(AxumBody::from(
-            serde_json::json!({
-                "from":"peer.dhttp.net", "to":"owner.dhttp.net",
-                "application_id": application_id, "description": "Chat",
-                "requested_access": {"/std/comm/message": ["POST"]}, "offers": {},
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    application.extensions_mut().insert(visitor.clone());
-    assert_eq!(
-        app.clone().oneshot(application).await.unwrap().status(),
-        StatusCode::CREATED
-    );
-    let mut approval = Request::builder()
-        .method(Method::PATCH)
-        .uri("/std/contact?name=peer.dhttp.net")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(AxumBody::from(r#"{"status":"active"}"#))
-        .unwrap();
-    approval.extensions_mut().insert(Visitor::new(
-        "owner.dhttp.net",
-        SubjectId::new([1]).unwrap(),
-    ));
-    assert_eq!(
-        app.clone().oneshot(approval).await.unwrap().status(),
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(
-        access
-            .find_contact_by_name(visitor.name())
-            .await
-            .unwrap()
-            .status,
-        2
-    );
-    let mut status = Request::builder()
-        .uri("/std/contact?name=peer.dhttp.net")
-        .body(AxumBody::empty())
-        .unwrap();
-    status.extensions_mut().insert(visitor);
-    let response = app.oneshot(status).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["status"],
-        "active"
-    );
 }
 
 #[tokio::test]
@@ -469,7 +407,7 @@ async fn status_routes_reject_a_forged_visitor_on_an_anonymous_connection() {
     let app = access_router(access.clone())
         .layer(axum::middleware::from_fn_with_state(access, authorize));
     for (path, expected) in [
-        ("/std/acl/status?id=1", StatusCode::FORBIDDEN),
+        ("/std/acl/review/1", StatusCode::FORBIDDEN),
         ("/std/contact/status", StatusCode::FORBIDDEN),
     ] {
         let mut request = anonymous_request();
@@ -517,7 +455,7 @@ async fn business_requests_trigger_break_and_waiting_reviews_without_a_permissio
     use tower::ServiceExt;
     let (access, _) = authorization_app(access_control::Effect::Deny).await;
     access
-        .set_policy(
+        .set_rule(
             access_control::Method::Unspecified,
             "/protected",
             access_control::Effect::Review,
@@ -545,11 +483,11 @@ async fn business_requests_trigger_break_and_waiting_reviews_without_a_permissio
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(pending["status"], "pending_review");
     assert!(pending.get("error").is_none());
-    assert_eq!(access.pending_persistent_reviews(0, 10).await.unwrap().0, 1);
+    assert_eq!(access.list_pending_reviews().await.unwrap().len(), 1);
     let management = access_router(access.clone());
     for action in ["allow", "deny", "cancel"] {
         access
-            .remove_policy(
+            .remove_rule(
                 access_control::Method::Specified(Method::GET),
                 "/protected",
                 access_control::Grantee::One("alice.dhttp.net".into()),
@@ -573,8 +511,13 @@ async fn business_requests_trigger_break_and_waiting_reviews_without_a_permissio
                     &response.into_body().collect().await.unwrap().to_bytes(),
                 )
                 .unwrap();
-                if body["total"] == 1 {
-                    break body["items"][0].clone();
+                if let Some(live) = body["pending"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["kind"] == "live")
+                {
+                    break live.clone();
                 }
                 tokio::task::yield_now().await;
             }
@@ -592,10 +535,10 @@ async fn business_requests_trigger_break_and_waiting_reviews_without_a_permissio
                 .oneshot(
                     Request::builder()
                         .method("PATCH")
-                        .uri("/std/acl/review")
+                        .uri(format!("/std/acl/review/{}", live["id"]))
                         .header("content-type", "application/json")
                         .body(AxumBody::from(
-                            serde_json::json!({"kind":"live","id":live["id"],"action":action,"remember":true})
+                            serde_json::json!({"live":true,"action":action,"remember":true})
                                 .to_string(),
                         ))
                         .unwrap(),
@@ -631,9 +574,14 @@ async fn business_requests_trigger_break_and_waiting_reviews_without_a_permissio
         let body: serde_json::Value =
             serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        assert_eq!(body["total"], 0);
+        assert!(
+            body["pending"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["kind"] != "live")
+        );
     }
-    assert_eq!(access.pending_persistent_reviews(0, 10).await.unwrap().0, 0);
     assert_eq!(
         app.oneshot(reviewed_request("invalid"))
             .await
@@ -645,11 +593,10 @@ async fn business_requests_trigger_break_and_waiting_reviews_without_a_permissio
 
 #[tokio::test]
 async fn waiting_timeout_cleans_up_without_granting_acl() {
-    use sea_orm::ConnectionTrait;
     use tower::ServiceExt;
     let (access, _) = authorization_app(access_control::Effect::Deny).await;
     access
-        .set_policy(
+        .set_rule(
             access_control::Method::Unspecified,
             "/protected",
             access_control::Effect::Review,
@@ -683,7 +630,10 @@ async fn waiting_timeout_cleans_up_without_granting_acl() {
         let body: serde_json::Value =
             serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        if body["total"] == 1 {
+        if body["pending"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+        {
             break;
         }
         tokio::task::yield_now().await;
@@ -705,19 +655,16 @@ async fn waiting_timeout_cleans_up_without_granting_acl() {
         .unwrap();
     let body: serde_json::Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["total"], 0);
+    assert_eq!(body["pending"], serde_json::json!([]));
     tokio::time::resume();
-    assert_eq!(access.pending_persistent_reviews(0, 10).await.unwrap().0, 0);
-    let row = access
-        .database()
-        .query_one_raw(sea_orm::Statement::from_string(
-            sea_orm::DatabaseBackend::Sqlite,
-            "SELECT count(*) AS n FROM access_rules WHERE grantee='alice.dhttp.net'",
-        ))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.try_get::<i64>("", "n").unwrap(), 0);
+    assert!(access.list_pending_reviews().await.unwrap().is_empty());
+    assert!(
+        access
+            .list_rules_for_grantee("alice.dhttp.net")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -725,7 +672,7 @@ async fn hierarchical_app_pages_and_head_use_the_complete_registered_root_permis
     use tower::ServiceExt;
     let (access, _) = authorization_app(access_control::Effect::Deny).await;
     access
-        .set_policy(
+        .set_rule(
             access_control::Method::Specified(Method::GET),
             "/app/live/dashboard",
             access_control::Effect::Allow,
@@ -768,4 +715,194 @@ async fn hierarchical_app_pages_and_head_use_the_complete_registered_root_permis
         app.oneshot(request).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
+}
+
+#[test]
+fn communication_resources_share_canonical_path_spelling() {
+    use crate::routes::resource::canonical;
+    for (raw, expected) in [
+        (
+            "/std/comm/message/ZERO.ai.dhttp.net/",
+            "/std/comm/message/zero.ai",
+        ),
+        (
+            "/std/comm/message/histor%79.dhttp.net",
+            "/std/comm/message/history",
+        ),
+        (
+            "/std/comm/group/usopp.li.dhttp.net~%23dev/member/%7Aero.ai.dhttp.net/",
+            "/std/comm/group/usopp.li~%23dev/member/zero.ai",
+        ),
+        ("/std/contact/list.dhttp.net", "/std/contact/list.dhttp.net"),
+        ("/std/contact/li%73t", "/std/contact/list"),
+        (
+            "/std/forward/BOB~/std/contact/Alice.dhttp.net",
+            "/std/forward/bob.dhttp.net/std/contact/alice",
+        ),
+        (
+            "/std/forward/BOB:007/std/forward/Alice~/std/contact/li%73t",
+            "/std/forward/bob.dhttp.net:7/std/forward/alice.dhttp.net/std/contact/list",
+        ),
+    ] {
+        assert_eq!(canonical(raw).unwrap(), expected);
+    }
+    for tail in [
+        "usopp.li%2Fdev",
+        "usopp.li%252Fdev",
+        "%2e%2e",
+        "zero.ai//file",
+        "usopp.li~%2523dev",
+        "zero%5cai",
+        "%Z1",
+        "%00",
+    ] {
+        assert!(
+            canonical(&format!("/std/comm/message/{tail}")).is_err(),
+            "{tail}"
+        );
+    }
+}
+
+#[cfg(feature = "compat-wire")]
+#[tokio::test]
+async fn legacy_and_named_private_messages_use_one_effective_policy() {
+    use access_control::{Effect, Grantee};
+    use tower::ServiceExt;
+    let (access, _) = authorization_app(Effect::Deny).await;
+    let peer = crate::test_support::identity::endpoint("zero.ai.dhttp.net");
+    let endpoint = crate::test_support::identity::endpoint("usopp.li.dhttp.net");
+    let rule = access_control::Method::Specified(Method::POST);
+    access
+        .set_rule(
+            rule.clone(),
+            "/std/comm/message/zero.ai",
+            Effect::Allow,
+            Grantee::Named,
+        )
+        .await
+        .unwrap();
+    let app = Router::new()
+        .fallback(axum::routing::any(|| async { StatusCode::NO_CONTENT }))
+        .layer(axum::middleware::from_fn_with_state(
+            access.clone(),
+            authorize,
+        ))
+        .layer(axum::Extension(endpoint))
+        .layer(axum::middleware::from_fn(normalize_uri));
+    let send = |path: &str| {
+        Request::post(path)
+            .extension(peer.local_authority().unwrap().unwrap().clone())
+            .header("content-type", "application/json")
+            .body(AxumBody::from(
+                r#"{"type":"text","to":"usopp.li","content":"hi","client_message_id":"1"}"#,
+            ))
+            .unwrap()
+    };
+    for (effect, expected) in [
+        (Effect::Allow, 204),
+        (Effect::Deny, 403),
+        (Effect::Review, 202),
+    ] {
+        access
+            .set_rule(
+                rule.clone(),
+                "/std/comm/message/zero.ai",
+                effect,
+                Grantee::Named,
+            )
+            .await
+            .unwrap();
+        let legacy = app
+            .clone()
+            .oneshot(send("/std/comm/message"))
+            .await
+            .unwrap();
+        let resource = app
+            .clone()
+            .oneshot(send("/std/comm/message/zero.ai.dhttp.net/"))
+            .await
+            .unwrap();
+        assert_eq!(legacy.status(), expected);
+        assert_eq!(resource.status(), expected);
+        if expected == 202 {
+            assert_eq!(
+                legacy.headers()[header::LOCATION],
+                resource.headers()[header::LOCATION]
+            );
+            assert!(
+                legacy.headers()[header::LOCATION]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("/std/acl/review/")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn revoking_event_access_closes_an_open_workspace_stream_before_the_next_frame() {
+    check_stream_revocation("/std/comm/message/list", "/std/comm/message/list").await;
+}
+
+#[tokio::test]
+async fn revoking_forward_access_closes_the_remote_event_stream_before_the_next_frame() {
+    check_stream_revocation(
+        "/std/forward/host.dhttp.net/std/comm/message/history",
+        "/std/forward",
+    )
+    .await;
+}
+
+async fn check_stream_revocation(path: &'static str, grant: &str) {
+    use access_control::{Effect, Grantee};
+    use tower::ServiceExt;
+    let (access, _) = authorization_app(Effect::Deny).await;
+    let method = access_control::Method::Unspecified;
+    access
+        .set_rule(method.clone(), grant, Effect::Allow, Grantee::Named)
+        .await
+        .unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let resume = release.clone();
+    let handler = axum::routing::get(move || {
+        let resume = resume.clone();
+        async move {
+            let frames = async_stream::stream! {
+                yield Ok::<_,std::convert::Infallible>(bytes::Bytes::from_static(b"data: first\n\n"));
+                resume.notified().await;
+                yield Ok(bytes::Bytes::from_static(b"data: private\n\n"));
+            };
+            http::Response::builder()
+                .header(header::CONTENT_TYPE, "Text/Event-Stream; charset=utf-8")
+                .body(AxumBody::from_stream(frames))
+                .unwrap()
+        }
+    });
+    let app = Router::new()
+        .route(path, handler)
+        .layer(axum::middleware::from_fn_with_state(
+            access.clone(),
+            authorize,
+        ));
+    let peer = crate::test_support::identity::endpoint("zero.ai.dhttp.net");
+    let request = || {
+        Request::get(path)
+            .extension(peer.local_authority().unwrap().unwrap())
+            .body(AxumBody::empty())
+            .unwrap()
+    };
+    let response = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_body();
+    assert_eq!(
+        body.frame().await.unwrap().unwrap().into_data().unwrap(),
+        bytes::Bytes::from_static(b"data: first\n\n")
+    );
+    access
+        .remove_rule(method, grant, Grantee::Named)
+        .await
+        .unwrap();
+    release.notify_one();
+    assert!(body.frame().await.is_none());
+    assert_eq!(app.oneshot(request()).await.unwrap().status(), 403);
 }

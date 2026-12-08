@@ -6,12 +6,11 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use dhttp_home::identity::IdentityProfile;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{Sandbox, installed_packages, package_metadata};
-use crate::{Error, Result};
+use crate::{Error, Result, identity::IdentityProfile};
 
 // Sandbox pins are a debug-build facility. Fail closed if a release build
 // inherits either override, including an empty value, from its build environment.
@@ -133,38 +132,48 @@ pub(crate) async fn install_store_package(
     version: &str,
     sandbox: &Arc<RwLock<Sandbox>>,
 ) -> Result<Value> {
-    let installed_versions = super::files::installed_package_versions(profile, None)?;
-    let has_predecessor = installed_versions.iter().any(|entry| {
-        let author = entry["author"].as_str().unwrap_or("");
-        let old = entry["name"].as_str().unwrap_or("");
-        (publisher.is_empty() || author == publisher)
-            && old != name
-            && super::renames::canonical_name(author, old) == name
-    });
-    if let Some(installed) =
-        installed_versions
-            .iter()
-            .filter(|_| !has_predecessor)
-            .find(|installed| {
-                installed["name"] == name
-                    && installed["version"] == version
-                    && installed["author"].is_string()
-                    && (publisher.is_empty() || installed["author"] == publisher)
-            })
+    super::valid_id(name)?;
+    if !super::release_version(version) {
+        return Err(Error::BadRequest("invalid package version".into()));
+    }
     {
-        let id = installed["id"]
-            .as_str()
-            .ok_or_else(|| Error::InvalidConfig("missing installed identity".into()))?
-            .to_owned();
-        let activated = tokio::task::block_in_place(|| {
-            let mut sandbox = sandbox.write().unwrap();
-            if sandbox.tasks.is_closed() {
-                return Err(Error::Denied);
+        let guard = sandbox.read().unwrap();
+        if guard.tasks.is_closed() {
+            return Err(Error::Denied);
+        }
+        let mut db =
+            crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let package = match super::registry::package_document(&tx, name) {
+            Ok(package) => Some(package),
+            Err(Error::RouteNotFound) => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(mut package) = package
+            && package["version"] == version
+            && package["author"]
+                .as_str()
+                .is_some_and(|author| publisher.is_empty() || author == publisher)
+            && package["package_sha256"].is_string()
+        {
+            let id = package["id"].as_str().unwrap();
+            let lib = guard
+                .libs
+                .get(id)
+                .filter(|lib| lib.openapi.info.version == version);
+            let app = guard.apps.get(id).filter(|(current, _)| current == version);
+            if (package["has_lib"] != true || lib.is_some())
+                && (package["has_app"] != true || app.is_some())
+            {
+                if let Some(lib) = lib {
+                    package["openapi"] =
+                        serde_json::to_value(&lib.openapi).expect("OpenAPI is serializable");
+                }
+                tx.execute("UPDATE package SET is_root=1 WHERE name=?1", [name])?;
+                tx.commit()?;
+                package["is_root"] = true.into();
+                return Ok(package);
             }
-            super::files::activate_installed_version(profile, &id, version, &mut sandbox)
-        })?;
-        if let Some(activated) = activated {
-            return Ok(activated);
         }
     }
     let result = install_store_packages(
@@ -199,14 +208,13 @@ pub(super) async fn install_store_packages(
         };
         let id = format!("{author}/{name}");
         super::valid_id(&id)?;
-        let logical = format!("{author}/{}", super::renames::canonical_name(&author, name));
-        if !unique.insert(logical) {
+        if !unique.insert(name) {
             return Err(Error::BadRequest("duplicate installation root".into()));
         }
         roots.push((id, author, name.clone(), version.clone()));
     }
     let installed = installed_packages(profile, None)?;
-    let installed_versions = super::files::installed_package_versions(profile, None)?;
+    let installed_versions = installed.as_array().unwrap();
     let mut pending = roots
         .iter()
         .rev()
@@ -328,12 +336,12 @@ pub(super) async fn install_store_packages(
         }
         resources.push((id, bytes, proof));
     }
-    let ordered = order_packages(resources, &installed_versions)?;
-    tokio::task::block_in_place(|| {
-        let mut sandbox = sandbox.write().unwrap();
-        if sandbox.tasks.is_closed() {
-            return Err(Error::Denied);
-        }
+    let ordered = order_packages(resources, installed_versions)?;
+    let runtime = sandbox.read().unwrap().runtime.clone();
+    let profile = profile.clone();
+    let sandbox = sandbox.clone();
+    tokio::task::spawn_blocking(move || {
+        let compiled = super::install::compile_releases(&runtime, &ordered)?;
         // Build the complete response before switching durable/runtime state.
         let result = roots
             .iter()
@@ -351,9 +359,14 @@ pub(super) async fn install_store_packages(
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        super::files::install_packages(profile, &ordered, &mut sandbox)?;
+        let mut sandbox = sandbox.write().unwrap();
+        if sandbox.tasks.is_closed() {
+            return Err(Error::Denied);
+        }
+        super::install::install_precompiled(&profile, &ordered, compiled, &mut sandbox)?;
         Ok(Value::Array(result))
     })
+    .await?
 }
 
 fn order_packages(
@@ -398,7 +411,7 @@ async fn store_get(endpoint: &dhttp::Endpoint, path: &str, limit: usize) -> Resu
         let uri = format!("https://{STORE_NAME}{path}")
             .parse()
             .map_err(|_| Error::BadRequest("invalid store URI".into()))?;
-        let owner = dhttp_home::certificate::OwnerHash::try_from(STORE_OWNER)
+        let owner = dhttp_identity::certificate::OwnerHash::try_from(STORE_OWNER)
             .map_err(|_| Error::InvalidIdentity("invalid pinned store identity".into()))?;
         let content_type = if path.ends_with(".waz") {
             "application/zip"
@@ -407,7 +420,7 @@ async fn store_get(endpoint: &dhttp::Endpoint, path: &str, limit: usize) -> Resu
         };
         let response = endpoint
             .get(uri)
-            .expect_remote_owner_hash(owner)
+            .owner(owner)
             .header(
                 http::header::ACCEPT,
                 http::HeaderValue::from_static(content_type),
@@ -419,7 +432,7 @@ async fn store_get(endpoint: &dhttp::Endpoint, path: &str, limit: usize) -> Resu
             .get::<dhttp::RemoteAuthority>()
             .ok_or(Error::MissingHandshake)?;
         let ski =
-            dhttp_home::certificate::extract_dhttp_subject_key_identifier(remote.certificates())
+            dhttp_identity::identity::extract_dhttp_subject_key_identifier(remote.certificates())
                 .map_err(|_| Error::InvalidIdentity("invalid store identity".into()))?;
         if remote.name() != STORE_NAME || ski.owner_hash().as_str() != STORE_OWNER {
             return Err(Error::InvalidIdentity(
@@ -525,27 +538,14 @@ pub(super) fn verify_release(
     let document = package_metadata(&package)?;
     let envelope = super::format::waz_signature(&package)
         .map_err(|_| invalid("invalid signature envelope"))?;
-    let dependencies = document["dependencies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|dependency| {
-            let mut item =
-                serde_json::json!({"name":dependency["name"],"version":dependency["version"]});
-            if let Some(author) = dependency.get("publisher") {
-                item["author"] = author.clone();
-            }
-            item
-        })
-        .collect::<Vec<_>>();
     if metadata["id"] != format!("{publisher}/{name}")
         || metadata["name"] != name
         || metadata["version"] != version
-        || document["publisher"] != publisher
+        || document["author"] != publisher
         || metadata["author"] != publisher
         || document["name"] != name
         || document["version"] != version
-        || metadata["dependencies"] != serde_json::json!(dependencies)
+        || metadata["dependencies"] != document["dependencies"]
         || ["title", "description", "changelog"]
             .iter()
             .any(|key| metadata[*key] != document[*key])
@@ -580,7 +580,7 @@ pub(super) fn verify_release(
                 .map_err(|_| invalid("invalid signer certificate encoding"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let ski = dhttp_home::certificate::extract_dhttp_subject_key_identifier(&certificates)
+    let ski = dhttp_identity::identity::extract_dhttp_subject_key_identifier(&certificates)
         .map_err(|_| invalid("invalid publisher owner_hash"))?;
     if metadata["author_owner_hash"] != ski.owner_hash().as_str() {
         return Err(invalid(

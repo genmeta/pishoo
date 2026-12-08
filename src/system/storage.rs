@@ -2,32 +2,34 @@
 use std::{path::Path, sync::Arc};
 
 use access_control::Visitor;
-use dhttp_home::DhttpHome;
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::Mutex;
 
-use crate::{Error, Result};
+use crate::{Error, Result, identity::IdentityHome};
 
-pub(crate) fn open(home: &DhttpHome) -> Result<Arc<Mutex<Connection>>> {
+pub(crate) fn open(home: &IdentityHome) -> Result<Arc<Mutex<Connection>>> {
     private_directory(&home.join(".system"))?;
-    let path = home.join(".system/database");
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = home.join(".system").canonicalize()?.join("database");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
     }
-    let file = options.open(&path)?;
-    if !file.metadata()?.is_file() {
-        return Err(Error::InvalidConfig(
-            "system database must be a regular file".into(),
-        ));
-    }
-    let mut db = Connection::open(path)?;
+    crate::fs::secure_database_files(&std::fs::File::open(path.parent().unwrap())?)?;
+    let mut db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version == 0 {
@@ -36,12 +38,17 @@ pub(crate) fn open(home: &DhttpHome) -> Result<Arc<Mutex<Connection>>> {
             return Err(Error::InvalidConfig("unrecognized system database".into()));
         }
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if version == 1 {
-        tx.execute_batch(include_str!("migrations/v2_unify_administrators.sql"))?;
-    } else if version != 2 {
-        return Err(Error::InvalidConfig(format!(
-            "unsupported system database version {version}"
-        )));
+    } else {
+        if version == 1 {
+            tx.execute_batch(include_str!("migrations/v2_unify_administrators.sql"))?;
+        }
+        if matches!(version, 1 | 2) {
+            tx.execute_batch(include_str!("migrations/v3_text_subject_id.sql"))?;
+        } else if version != 3 {
+            return Err(Error::InvalidConfig(format!(
+                "unsupported system database version {version}"
+            )));
+        }
     }
     tx.prepare("SELECT name,subject_id FROM administrator LIMIT 0")?;
     tx.prepare("SELECT name,subject_id,phase FROM managed_user LIMIT 0")?;
@@ -51,6 +58,7 @@ pub(crate) fn open(home: &DhttpHome) -> Result<Arc<Mutex<Connection>>> {
         return Err(Error::InvalidConfig(integrity));
     }
     tx.commit()?;
+    crate::fs::secure_database_files(&std::fs::File::open(home.join(".system"))?)?;
     Ok(Arc::new(Mutex::new(db)))
 }
 
@@ -79,17 +87,17 @@ pub(super) fn conflict(code: &'static str) -> Error {
 }
 
 pub(super) fn canonical(name: &str) -> Result<String> {
-    dhttp_home::normalize_name(name)
+    crate::identity::normalize_name(name)
         .ok_or_else(|| Error::BadRequest("invalid identity name".into()))
 }
 
 /// Callers commit the insertion and binding check in their write transaction.
-pub(super) fn put_admin(db: &Connection, name: &str, subject: &[u8]) -> Result<()> {
+pub(super) fn put_admin(db: &Connection, name: &str, subject: &str) -> Result<()> {
     db.execute(
         "INSERT INTO administrator(name,subject_id) VALUES(?1,?2) ON CONFLICT(name) DO NOTHING",
         params![name, subject],
     )?;
-    let bound: Vec<u8> = db.query_row(
+    let bound: String = db.query_row(
         "SELECT subject_id FROM administrator WHERE name=?1",
         [name],
         |row| row.get(0),
@@ -123,7 +131,7 @@ pub(super) fn register_first_administrator(db: &Connection, owner: &Visitor) -> 
     let first = if let Some(name) = existing {
         name
     } else {
-        put_admin(db, owner.name(), owner.subject_id().as_bytes())?;
+        put_admin(db, owner.name(), owner.subject_id().as_str())?;
         owner.name().to_owned()
     };
     db.execute(
@@ -136,7 +144,7 @@ pub(super) fn register_first_administrator(db: &Connection, owner: &Visitor) -> 
 pub(super) fn administrator(db: &Connection, visitor: &Visitor) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM administrator WHERE name=?1 AND subject_id=?2)",
-        params![visitor.name(), visitor.subject_id().as_bytes()],
+        params![visitor.name(), visitor.subject_id().as_str()],
         |r| r.get(0),
     )?)
 }

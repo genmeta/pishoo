@@ -16,6 +16,26 @@ use super::*;
 const MIB: usize = 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 
+fn transport_fixtures(server: &Server) {
+    let mut sandbox = server.sandbox.write().unwrap();
+    let id = format!("{}/echo", server.name());
+    let echo = crate::sandbox::Lib::load(
+        sandbox.runtime.clone(),
+        id.clone(),
+        include_bytes!("../../../../fixtures/tcp-demo/echo.wasm"),
+        &server.profile.join(".volume/echo"),
+    )
+    .unwrap();
+    sandbox.libs.insert(id, Arc::new(echo));
+    sandbox.apps.insert(
+        format!("{}/transfer", server.name()),
+        (
+            "1.0.0".into(),
+            Arc::new(std::fs::File::open(server.profile.join("file")).unwrap()),
+        ),
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "run alone; isolated real QUIC/TLS/H3 and process-global roots, resolver and home"]
 async fn transport_static_ranges_and_conditionals() {
@@ -37,34 +57,30 @@ async fn transport_static_ranges_and_conditionals() {
             None => std::env::remove_var("DHTTP_HOME"),
         }
     });
-    dhttp::DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     qtls::RootCerts::set([dhttp::CertificateDer::from(
         std::fs::read(root.path().join("ca.der")).unwrap(),
     )])
     .unwrap();
-    let peer = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(peer.local_addr().unwrap());
-    qprotocol::Dock::global()
-        .add(peer.clone())
-        .unwrap()
+    let peer = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
         .unwrap();
-    let _socket = scopeguard::guard(peer, |peer| {
-        qprotocol::Dock::global().remove(&peer);
-    });
-    dhttp::resolve::Resolver::add(Arc::new(PeerResolver(address)));
+    let address = EndpointAddr::direct(peer.socket().address());
+
+    qdns::NameService::add(Arc::new(PeerResolver(address)));
     let profile = profile(root.path(), "receiver");
-    let directory = profile.join(".volume/sys/file/.file");
+    let directory = profile.join("file");
     std::fs::create_dir_all(&directory).unwrap();
     let content = payload(0, 256 * 1024, 17);
     std::fs::write(directory.join("example.bin"), &content).unwrap();
-    let mut server = Server::load(profile, Arc::new(WasmRuntime::new().unwrap()))
+    let mut server = load_server(profile, Arc::new(WasmRuntime::new().unwrap()))
         .await
         .unwrap();
     server
         .access
-        .set_policy(
+        .set_rule(
             access_control::Method::Unspecified,
-            "/std/file",
+            "/std/sys/file",
             access_control::Effect::Allow,
             access_control::Grantee::Named,
         )
@@ -76,15 +92,14 @@ async fn transport_static_ranges_and_conditionals() {
         .listen(
             dhttp::Scope::Loopback | dhttp::Scope::Internal,
             tower::service_fn(move |request: Request<Body>| {
-                let app = app.read().unwrap().clone();
+                let app = app.clone();
                 async move { app.oneshot(request.map(AxumBody::new)).await }
             }),
         )
-        .await
         .unwrap();
-    let _listener = scopeguard::guard(tokio::spawn(listener), |task| task.abort());
-    let client = dhttp::Endpoint::load("alice").await.unwrap();
-    let uri: http::Uri = "https://receiver.dhttp.net/std/file/example.bin"
+    let _listener = listener;
+    let client = server.endpoint.clone();
+    let uri: http::Uri = "https://receiver.dhttp.net/std/sys/file/example.bin"
         .parse()
         .unwrap();
     timeout(Duration::from_secs(60), async {
@@ -203,15 +218,16 @@ async fn transport_static_ranges_and_conditionals() {
 
         server
             .access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Unspecified,
-                "/std/file",
+                "/std/sys/file",
                 access_control::Effect::Deny,
                 access_control::Grantee::Named,
             )
             .await
             .unwrap();
-        let response = client
+        let alice = crate::test_support::identity::load("alice").await.unwrap();
+        let response = alice
             .get(uri)
             .header(http::header::IF_NONE_MATCH, etag)
             .await
@@ -254,12 +270,6 @@ async fn transport_public_peer() {
         .try_init();
     let profile = profile(&home, &role);
     std::fs::create_dir_all(profile.join("file")).unwrap();
-    std::fs::create_dir_all(profile.join("lib/echo")).unwrap();
-    std::fs::write(
-        profile.join("lib/echo/lib/component.wasm"),
-        include_bytes!("../../../../fixtures/tcp-demo/echo.wasm"),
-    )
-    .unwrap();
     let lengths = if role == "receiver" {
         vec![MIB, 100 * MIB, 1024 * MIB]
     } else {
@@ -298,18 +308,19 @@ async fn transport_public_peer() {
             [format!("http://{address}/")],
         )
         .unwrap();
-    dhttp::DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     qtls::RootCerts::set([dhttp::CertificateDer::from(
         std::fs::read(home.join("ca.der")).unwrap(),
     )])
     .unwrap();
-    let mut server = Server::load(profile, Arc::new(WasmRuntime::new().unwrap()))
+    let mut server = load_server(profile, Arc::new(WasmRuntime::new().unwrap()))
         .await
         .unwrap();
-    for path in ["/std/file", "/api/echo", "/transport"] {
+    transport_fixtures(&server);
+    for path in ["/app/transfer", "/echo", "/transport"] {
         server
             .access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Unspecified,
                 path,
                 access_control::Effect::Allow,
@@ -324,15 +335,13 @@ async fn transport_public_peer() {
         .listen(
             dhttp::Scopes::ALL,
             tower::service_fn(move |request: Request<Body>| {
-                let app = app.read().unwrap().clone();
+                let app = app.clone();
                 async move { app.oneshot(request.map(AxumBody::new)).await }
             }),
         )
-        .await
         .unwrap();
-    let _listener = scopeguard::guard(tokio::spawn(listener), |task| task.abort());
-    let addresses = dhttp::AddressBook::global();
-    let mut published = addresses.subscribe_ddns();
+    let _listener = listener;
+    let mut published = dhttp::watch_addresses(dhttp::Scope::External.into()).unwrap();
     timeout(Duration::from_secs(90), async {
         while published.borrow_and_update().is_empty() {
             published.changed().await.unwrap();
@@ -362,7 +371,7 @@ async fn transport_public_peer() {
                     serde_json::from_slice(&std::fs::read(home.join("alice-ready.json")).unwrap())
                         .unwrap();
                 for address in peer["endpoints"].as_array().unwrap() {
-                    dhttp::resolve::Resolver::add(Arc::new(PeerResolver(
+                    qdns::NameService::add(Arc::new(PeerResolver(
                         address.as_str().unwrap().parse().unwrap(),
                     )));
                 }
@@ -376,7 +385,7 @@ async fn transport_public_peer() {
                 let result = bounded(download(
                     &server.endpoint,
                     &format!(
-                        "https://alice.dhttp.net/std/file/{}",
+                        "https://alice.dhttp.net/app/transfer/{}",
                         file["name"].as_str().unwrap()
                     ),
                     100 * MIB,
@@ -398,7 +407,7 @@ async fn transport_public_peer() {
             serde_json::from_slice(&std::fs::read(home.join("receiver-ready.json")).unwrap())
                 .unwrap();
         for address in peer["endpoints"].as_array().unwrap() {
-            dhttp::resolve::Resolver::add(Arc::new(PeerResolver(
+            qdns::NameService::add(Arc::new(PeerResolver(
                 address.as_str().unwrap().parse().unwrap(),
             )));
         }
@@ -408,7 +417,7 @@ async fn transport_public_peer() {
             let result = bounded(download(
                 &server.endpoint,
                 &format!(
-                    "https://receiver.dhttp.net/std/file/{}",
+                    "https://receiver.dhttp.net/app/transfer/{}",
                     file["name"].as_str().unwrap()
                 ),
                 length,
@@ -426,7 +435,7 @@ async fn transport_public_peer() {
             }
         }
         for (kind, uri) in [
-            ("wasm", "https://receiver.dhttp.net/api/echo/echo"),
+            ("wasm", "https://receiver.dhttp.net/echo/echo"),
             ("proxy", "https://receiver.dhttp.net/transport/echo"),
         ] {
             let started = Instant::now();
@@ -493,11 +502,13 @@ async fn transport_existing_remote_connectivity() {
         .with_ansi(false)
         .with_env_filter("warn,dhttp=trace,qconnection=debug,qtls=debug")
         .try_init();
-    dhttp::DhttpNetwork::init().await.unwrap();
-    dhttp::resolve::Resolver::add(Arc::new(PeerResolver(EndpointAddr::direct(
+    dhttp::init().await.unwrap();
+    qdns::NameService::add(Arc::new(PeerResolver(EndpointAddr::direct(
         "119.28.45.191:443".parse().unwrap(),
     ))));
-    let endpoint = dhttp::Endpoint::load("alice.smith").await.unwrap();
+    let endpoint = crate::test_support::identity::load("alice.smith")
+        .await
+        .unwrap();
     let response = timeout(Duration::from_secs(45), async {
         endpoint
             .get("https://usopp.li.dhttp.net/std/profile".parse().unwrap())
@@ -626,17 +637,12 @@ async fn echo(
     read_delay: Duration,
 ) -> std::result::Result<serde_json::Value, dhttp::BoxError> {
     let started = Instant::now();
-    let (mut writer, response) = endpoint
-        .post(uri.parse()?)
-        .header(
-            http::header::CONTENT_TYPE,
-            "application/octet-stream".parse()?,
-        )
-        .header(
-            http::HeaderName::from_static("x-transport-case"),
-            seed.to_string().parse()?,
-        )
-        .await?;
+    let request = Request::post(uri)
+        .header(http::header::CONTENT_TYPE, "application/octet-stream")
+        .header("x-transport-case", seed.to_string())
+        .body(())?;
+    let (mut writer, response) =
+        crate::test_support::identity::open_stream(endpoint, request).await?;
     let upload = async move {
         let mut digest = Sha256::new();
         for offset in (0..length).step_by(CHUNK) {
@@ -666,7 +672,8 @@ async fn duplex(
     uri: &str,
     idle: Duration,
 ) -> std::result::Result<serde_json::Value, dhttp::BoxError> {
-    let (mut writer, response) = endpoint.post(uri.parse()?).await?;
+    let (mut writer, response) =
+        crate::test_support::identity::open_stream(endpoint, Request::post(uri).body(())?).await?;
     let mut response = response.await?;
     check_response(&response)?;
     let mut maximum = 0.0_f64;
@@ -761,24 +768,24 @@ async fn transport_multithread_connectivity() {
     unsafe {
         std::env::set_var("DHTTP_HOME", root.path());
     }
-    dhttp::DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     qtls::RootCerts::set([dhttp::CertificateDer::from(
         std::fs::read(root.path().join("ca.der")).unwrap(),
     )])
     .unwrap();
-    let peer = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    qprotocol::Dock::global()
-        .add(peer.clone())
-        .unwrap()
+    let peer = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
         .unwrap();
-    dhttp::resolve::Resolver::add(Arc::new(PeerResolver(EndpointAddr::direct(
-        peer.local_addr().unwrap(),
+    qdns::NameService::add(Arc::new(PeerResolver(EndpointAddr::direct(
+        peer.socket().address(),
     ))));
-    let receiver = dhttp::Endpoint::load("receiver").await.unwrap();
-    let alice = dhttp::Endpoint::load("alice").await.unwrap();
+    let receiver = crate::test_support::identity::load("receiver")
+        .await
+        .unwrap();
+    let alice = crate::test_support::identity::load("alice").await.unwrap();
     let mut listeners = Vec::new();
     for endpoint in [&receiver, &alice] {
-        listeners.push(tokio::spawn(
+        listeners.push(
             endpoint
                 .listen(
                     dhttp::Scope::Loopback | dhttp::Scope::Internal,
@@ -786,15 +793,9 @@ async fn transport_multithread_connectivity() {
                         Ok::<_, Infallible>(http::Response::new(AxumBody::from("probe")))
                     }),
                 )
-                .await
                 .unwrap(),
-        ));
+        );
     }
-    let _listeners = scopeguard::guard(listeners, |tasks| {
-        for task in tasks {
-            task.abort();
-        }
-    });
     let response = timeout(
         Duration::from_secs(30),
         alice
@@ -826,51 +827,23 @@ async fn transport_cross_process_acceptance() {
             .with_env_filter("warn,dhttp=trace,qconnection=debug,qtls=debug")
             .try_init();
         let home = std::path::PathBuf::from(std::env::var_os("DHTTP_HOME").unwrap());
-        dhttp::DhttpNetwork::init().await.unwrap();
+        dhttp::init().await.unwrap();
         qtls::RootCerts::set([dhttp::CertificateDer::from(
             std::fs::read(home.join("ca.der")).unwrap(),
         )])
         .unwrap();
-        let mdns = if discovery == "mdns" {
-            let bindings = dhttp::AddressBook::global().inner_bindings();
-            let (bound, device) = bindings
-                .iter()
-                .find(|(bound, device)| bound.is_ipv4() && matches!(device.name(), "en0" | "eth0"))
-                .expect("LAN IPv4 interface");
-            Some(Arc::new(
-                ddns::mdns::MdnsResolver::bind(
-                    ddns::resolvers::DHTTP_MDNS_SERVICE_DOMAIN,
-                    device.name(),
-                    bound.ip(),
-                )
-                .await
-                .unwrap(),
-            ))
-        } else {
-            None
-        };
+        let resolver = (discovery == "mdns")
+            .then(|| ddns::Resolver::new(dhttp::Scope::Internal.into()).unwrap());
         if role == "server" {
-            let bind = mdns
-                .as_ref()
-                .map_or("127.0.0.1:0".parse().unwrap(), |resolver| {
-                    std::net::SocketAddr::new(resolver.bound_ip(), 0)
-                });
-            let peer = Arc::new(qprotocol::UdpSocket::bind(bind).unwrap());
-            qprotocol::Dock::global()
-                .add(peer.clone())
-                .unwrap()
-                .unwrap();
-            let _socket = scopeguard::guard(peer.clone(), |peer| {
-                qprotocol::Dock::global().remove(&peer);
-            });
             let profile = IdentityProfile::try_from(home.join("receiver")).unwrap();
-            let mut server = Server::load(profile, Arc::new(WasmRuntime::new().unwrap()))
+            let mut server = load_server(profile, Arc::new(WasmRuntime::new().unwrap()))
                 .await
                 .unwrap();
-            for path in ["/std/file", "/api/echo"] {
+            transport_fixtures(&server);
+            for path in ["/app/transfer", "/echo"] {
                 server
                     .access
-                    .set_policy(
+                    .set_rule(
                         access_control::Method::Unspecified,
                         path,
                         access_control::Effect::Allow,
@@ -879,50 +852,57 @@ async fn transport_cross_process_acceptance() {
                     .await
                     .unwrap();
             }
-            let app = server.router.clone();
-            let listener = server
-                .endpoint
-                .listen(
-                    dhttp::Scope::Loopback | dhttp::Scope::Internal,
-                    tower::service_fn(move |request: Request<Body>| {
-                        let app = app.read().unwrap().clone();
-                        async move { app.oneshot(request.map(AxumBody::new)).await }
-                    }),
-                )
-                .await
-                .unwrap();
-            let _listener = scopeguard::guard(tokio::spawn(listener), |task| task.abort());
-            if let Some(mdns) = &mdns {
-                mdns.publish_endpoints(
-                    &server.endpoint.local_authority().unwrap(),
-                    server.name(),
-                    [EndpointAddr::direct(peer.local_addr().unwrap())],
-                )
-                .unwrap();
+            let peer = resolver.is_none().then(|| {
+                qprotocol::Dock::global()
+                    .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+                    .unwrap()
+            });
+            server.config.listen = if resolver.is_some() {
+                "internal"
+            } else {
+                "loopback"
             }
-            std::fs::write(home.join("ready"), peer.local_addr().unwrap().to_string()).unwrap();
+            .into();
+            server.listen().unwrap();
+            let ready = if let Some(resolver) = &resolver {
+                timeout(Duration::from_secs(20), async {
+                    loop {
+                        if let Ok(records) = resolver.lookup(server.name(), "443", None).await
+                            && records
+                                .any(|(source, _)| {
+                                    std::future::ready(matches!(source, Source::Mdns { .. }))
+                                })
+                                .await
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("mDNS publication before starting clients");
+                String::new()
+            } else {
+                peer.as_ref().unwrap().socket().address().to_string()
+            };
+            std::fs::write(home.join("ready"), ready).unwrap();
             while !home.join("stop").exists() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             server.close().await.unwrap();
-            if let Some(mdns) = &mdns {
-                mdns.shutdown().await.unwrap();
-            }
         } else {
             assert_eq!(role, "client");
-            let address = std::fs::read_to_string(home.join("ready"))
-                .unwrap()
-                .parse()
-                .unwrap();
-            if let Some(mdns) = &mdns {
-                dhttp::resolve::Resolver::add(mdns.clone());
-            } else {
-                dhttp::resolve::Resolver::add(Arc::new(PeerResolver(EndpointAddr::direct(
-                    address,
-                ))));
+            if resolver.is_none() {
+                let address = std::fs::read_to_string(home.join("ready"))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                qdns::NameService::add(Arc::new(PeerResolver(EndpointAddr::direct(address))));
             }
             let identity = std::env::var("PISHOO_TRANSPORT_PROCESS_IDENTITY").unwrap();
-            let client = dhttp::Endpoint::load(&identity).await.unwrap();
+            let client = crate::test_support::identity::load(&identity)
+                .await
+                .unwrap();
             let digest = std::fs::read_to_string(home.join("file.sha256")).unwrap();
             let mut results = Vec::new();
             let started = Instant::now();
@@ -931,7 +911,7 @@ async fn transport_cross_process_acceptance() {
                 &format!("process_{identity}_download_{file_length}_bytes"),
                 bounded(download(
                     &client,
-                    "https://receiver.dhttp.net/std/file/process.bin",
+                    "https://receiver.dhttp.net/app/transfer/process.bin",
                     file_length,
                     &digest,
                 ))
@@ -939,11 +919,15 @@ async fn transport_cross_process_acceptance() {
                 started,
             );
             if cold_probe {
-                if let Some(mdns) = &mdns {
+                if let Some(resolver) = &resolver {
                     let records = timeout(Duration::from_secs(5), async {
-                        mdns.lookup("receiver.dhttp.net", "", None)
+                        resolver
+                            .lookup("receiver.dhttp.net", "443", None)
                             .await
                             .unwrap()
+                            .filter(|(source, _)| {
+                                std::future::ready(matches!(source, Source::Mdns { .. }))
+                            })
                             .collect::<Vec<_>>()
                             .await
                     })
@@ -951,23 +935,7 @@ async fn transport_cross_process_acceptance() {
                     .unwrap();
                     assert!(!records.is_empty());
                     for (source, peer) in records {
-                        assert_eq!(
-                            source,
-                            Source::Mdns {
-                                nic: mdns.bound_device().into(),
-                                family: Family::V4
-                            }
-                        );
-                        let paths = dhttp::AddressBook::global().pathways_to(peer, &source);
-                        assert!(!paths.is_empty());
-                        assert!(
-                            paths
-                                .iter()
-                                .all(|path| path.local().addr().ip() == mdns.bound_ip())
-                        );
-                        println!(
-                            "COLD_SOURCE source={source:?} peer={peer:?} candidates={paths:?}"
-                        );
+                        println!("COLD_SOURCE source={source:?} peer={peer:?}");
                     }
                 }
                 for attempt in 2..=3 {
@@ -977,7 +945,7 @@ async fn transport_cross_process_acceptance() {
                         &format!("process_{identity}_request_{attempt}"),
                         bounded(download(
                             &client,
-                            "https://receiver.dhttp.net/std/file/process.bin",
+                            "https://receiver.dhttp.net/app/transfer/process.bin",
                             file_length,
                             &digest,
                         ))
@@ -989,6 +957,10 @@ async fn transport_cross_process_acceptance() {
                     results.iter().all(|value| value["status"] == "passed"),
                     "{results:#?}"
                 );
+                if let Some(resolver) = resolver {
+                    resolver.shutdown().await.unwrap();
+                }
+                dhttp::shutdown().await.unwrap();
                 return;
             }
             let started = Instant::now();
@@ -996,7 +968,7 @@ async fn transport_cross_process_acceptance() {
                 let values = try_join_all((0..8).map(|index| {
                     echo(
                         &client,
-                        "https://receiver.dhttp.net/api/echo/echo",
+                        "https://receiver.dhttp.net/echo/echo",
                         MIB,
                         index + if identity == "alice" { 600 } else { 700 },
                         Duration::ZERO,
@@ -1021,7 +993,7 @@ async fn transport_cross_process_acceptance() {
                 &format!("process_{identity}_duplex_no_idle"),
                 bounded(duplex(
                     &client,
-                    "https://receiver.dhttp.net/api/echo/echo",
+                    "https://receiver.dhttp.net/echo/echo",
                     Duration::ZERO,
                 ))
                 .await,
@@ -1033,7 +1005,7 @@ async fn transport_cross_process_acceptance() {
                 &format!("process_{identity}_slow_reader_1ms"),
                 bounded(echo(
                     &client,
-                    "https://receiver.dhttp.net/api/echo/echo",
+                    "https://receiver.dhttp.net/echo/echo",
                     2 * MIB,
                     800,
                     Duration::ZERO,
@@ -1058,7 +1030,7 @@ async fn transport_cross_process_acceptance() {
                 &format!("process_{identity}_warm_download_100_mib"),
                 bounded(download(
                     &client,
-                    "https://receiver.dhttp.net/std/file/process.bin",
+                    "https://receiver.dhttp.net/app/transfer/process.bin",
                     100 * MIB,
                     &digest,
                 ))
@@ -1070,6 +1042,10 @@ async fn transport_cross_process_acceptance() {
                 "{results:#?}"
             );
         }
+        if let Some(resolver) = resolver {
+            resolver.shutdown().await.unwrap();
+        }
+        dhttp::shutdown().await.unwrap();
         return;
     }
 
@@ -1084,12 +1060,6 @@ async fn transport_cross_process_acceptance() {
     );
     let receiver = profile(root.path(), "receiver");
     std::fs::create_dir_all(receiver.join("file")).unwrap();
-    std::fs::create_dir_all(receiver.join("lib/echo")).unwrap();
-    std::fs::write(
-        receiver.join("lib/echo/lib/component.wasm"),
-        include_bytes!("../../../../fixtures/tcp-demo/echo.wasm"),
-    )
-    .unwrap();
     let digest = fixture(&receiver.join("file/process.bin"), file_length);
     std::fs::write(root.path().join("file.sha256"), digest).unwrap();
     let evidence = std::env::var_os("PISHOO_TRANSPORT_PROCESS_EVIDENCE")
@@ -1239,30 +1209,20 @@ async fn transport_large_duplex_concurrency_acceptance() {
             None => std::env::remove_var("DHTTP_HOME"),
         }
     });
-    dhttp::DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     qtls::RootCerts::set([dhttp::CertificateDer::from(
         std::fs::read(root.path().join("ca.der")).unwrap(),
     )])
     .unwrap();
-    let peer = Arc::new(qprotocol::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(peer.local_addr().unwrap());
-    qprotocol::Dock::global()
-        .add(peer.clone())
-        .unwrap()
+    let peer = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
         .unwrap();
-    let _socket = scopeguard::guard(peer, |peer| {
-        qprotocol::Dock::global().remove(&peer);
-    });
-    dhttp::resolve::Resolver::add(Arc::new(PeerResolver(address)));
+    let address = EndpointAddr::direct(peer.socket().address());
+
+    qdns::NameService::add(Arc::new(PeerResolver(address)));
 
     let receiver_profile = profile(root.path(), "receiver");
     std::fs::create_dir_all(receiver_profile.join("file")).unwrap();
-    std::fs::create_dir_all(receiver_profile.join("lib/echo")).unwrap();
-    std::fs::write(
-        receiver_profile.join("lib/echo/lib/component.wasm"),
-        include_bytes!("../../../../fixtures/tcp-demo/echo.wasm"),
-    )
-    .unwrap();
     let mut files = Vec::new();
     println!("TRANSPORT_SETUP generating_file_fixtures");
     for length in [
@@ -1338,20 +1298,21 @@ async fn transport_large_duplex_concurrency_acceptance() {
     drop(db);
     let runtime = Arc::new(WasmRuntime::new().unwrap());
     println!("TRANSPORT_SETUP loading_servers");
-    let mut receiver = Server::load(receiver_profile, runtime.clone())
+    let mut receiver = load_server(receiver_profile, runtime.clone())
         .await
         .unwrap();
     let alice_profile = profile(root.path(), "alice");
     std::fs::create_dir_all(alice_profile.join("file")).unwrap();
     let reverse_digest = fixture(&alice_profile.join("file/reverse.bin"), 100 * MIB);
-    let mut alice = Server::load(alice_profile, runtime).await.unwrap();
-    let bob = dhttp::Endpoint::load("bob").await.unwrap();
+    let mut alice = load_server(alice_profile, runtime).await.unwrap();
+    let bob = crate::test_support::identity::load("bob").await.unwrap();
     let mut listeners = Vec::new();
     for server in [&receiver, &alice] {
-        for path in ["/std/file", "/api/echo", "/transport"] {
+        transport_fixtures(server);
+        for path in ["/app/transfer", "/echo", "/transport"] {
             server
                 .access
-                .set_policy(
+                .set_rule(
                     access_control::Method::Unspecified,
                     path,
                     access_control::Effect::Allow,
@@ -1368,30 +1329,24 @@ async fn transport_large_duplex_concurrency_acceptance() {
                 // the peer destination is 127.0.0.1. Permit that actual path.
                 dhttp::Scope::Loopback | dhttp::Scope::Internal,
                 tower::service_fn(move |request: Request<Body>| {
-                    let app = app.read().unwrap().clone();
+                    let app = app.clone();
                     async move { app.oneshot(request.map(AxumBody::new)).await }
                 }),
             )
-            .await
             .unwrap();
-        listeners.push(tokio::spawn(listener));
+        listeners.push(listener);
     }
-    let _listeners = scopeguard::guard(listeners, |tasks| {
-        for task in tasks {
-            task.abort();
-        }
-    });
     let mut results = Vec::new();
     println!("TRANSPORT_SETUP ready");
     let client = &alice.endpoint;
-    let wasm_uri = "https://receiver.dhttp.net/api/echo/echo";
+    let wasm_uri = "https://receiver.dhttp.net/echo/echo";
     let proxy_uri = "https://receiver.dhttp.net/transport/echo";
     let small = &files[7];
-    let small_uri = format!("https://receiver.dhttp.net/std/file/{}", small.0);
+    let small_uri = format!("https://receiver.dhttp.net/app/transfer/{}", small.0);
 
     for (name, length, digest) in &files {
         let started = Instant::now();
-        let uri = format!("https://receiver.dhttp.net/std/file/{name}");
+        let uri = format!("https://receiver.dhttp.net/app/transfer/{name}");
         record(
             &mut results,
             &format!("static_{length}_bytes"),
@@ -1402,7 +1357,7 @@ async fn transport_large_duplex_concurrency_acceptance() {
     let started = Instant::now();
     let head = async {
         let response = client
-            .head(format!("https://receiver.dhttp.net/std/file/{}", files[9].0).parse()?)
+            .head(format!("https://receiver.dhttp.net/app/transfer/{}", files[9].0).parse()?)
             .await?;
         check_response(&response)?;
         if response.headers()[http::header::CONTENT_LENGTH] != (1024 * MIB).to_string() {
@@ -1524,12 +1479,12 @@ async fn transport_large_duplex_concurrency_acceptance() {
     }
     let started = Instant::now();
     let reverse = async {
-        let forward_uri = format!("https://receiver.dhttp.net/std/file/{}", files[8].0);
+        let forward_uri = format!("https://receiver.dhttp.net/app/transfer/{}", files[8].0);
         let (forward, reverse) = tokio::try_join!(
             download(client, &forward_uri, files[8].1, &files[8].2),
             download(
                 &receiver.endpoint,
-                "https://alice.dhttp.net/std/file/reverse.bin",
+                "https://alice.dhttp.net/app/transfer/reverse.bin",
                 100 * MIB,
                 &reverse_digest
             )
@@ -1568,7 +1523,7 @@ async fn transport_large_duplex_concurrency_acceptance() {
     );
     let started = Instant::now();
     let mixed = async {
-        let large_uri = format!("https://receiver.dhttp.net/std/file/{}", files[9].0);
+        let large_uri = format!("https://receiver.dhttp.net/app/transfer/{}", files[9].0);
         let large = download(client, &large_uri, files[9].1, &files[9].2);
         let probes = async {
             let mut values = Vec::new();
@@ -1598,7 +1553,11 @@ async fn transport_large_duplex_concurrency_acceptance() {
         let started = Instant::now();
         let cancel = async {
             for index in 0..16 {
-                let (mut writer, response) = client.post(uri.parse()?).await?;
+                let (mut writer, response) = crate::test_support::identity::open_stream(
+                    client,
+                    Request::post(uri).body(())?,
+                )
+                .await?;
                 let mut response = response.await?;
                 check_response(&response)?;
                 writer.write_all(&payload(0, 4096, index)).await?;
@@ -1633,7 +1592,7 @@ async fn transport_large_duplex_concurrency_acceptance() {
     let dropped = async {
         for _ in 0..16 {
             let response = client
-                .get(format!("https://receiver.dhttp.net/std/file/{}", files[9].0).parse()?)
+                .get(format!("https://receiver.dhttp.net/app/transfer/{}", files[9].0).parse()?)
                 .await?;
             check_response(&response)?;
             drop(response);
@@ -1660,7 +1619,7 @@ async fn transport_large_duplex_concurrency_acceptance() {
         }));
         let cancel = async {
             let response = client
-                .get(format!("https://receiver.dhttp.net/std/file/{}", files[9].0).parse()?)
+                .get(format!("https://receiver.dhttp.net/app/transfer/{}", files[9].0).parse()?)
                 .await?;
             check_response(&response)?;
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1683,7 +1642,7 @@ async fn transport_large_duplex_concurrency_acceptance() {
         let request = Request::builder()
             .uri(&small_uri)
             .body(http_body_util::Empty::<Bytes>::new())?;
-        let response = dhttp::Request::new(request).await?;
+        let response = dhttp::Endpoint::anonymous().send(request).await?;
         if response.status() != StatusCode::FORBIDDEN {
             return Err(io::Error::other("anonymous test file access allowed").into());
         }

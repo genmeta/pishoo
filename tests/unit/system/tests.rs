@@ -8,16 +8,50 @@ use super::*;
 mod common;
 use common::*;
 
+fn assert_clean_system(home: &IdentityHome) {
+    let system = std::fs::read_dir(home.join(".system"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert!(system.iter().any(|name| name == "database"));
+    assert!(system.iter().all(|name| matches!(
+        name.to_str(),
+        Some("database" | "database-wal" | "database-shm")
+    )));
+    assert!(std::fs::read_dir(home.as_path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".pishoo-user-")
+    }));
+}
+
+async fn create_user(
+    home: &IdentityHome,
+    db: &mut Connection,
+    body: Value,
+    root: &[u8],
+) -> Result<Value> {
+    let user = users::NewUser::parse(home, &body, root)?;
+    if user.existing(home, db)? {
+        return Ok(user.result(false));
+    }
+    let staged = user.stage(home, root).await?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    user.publish(home, tx, staged)
+}
+
 #[tokio::test]
 async fn names_are_canonical_and_owner_changes_cannot_replace_an_administrator() {
     let (_root, _home, db) = database();
     let db = db.lock().await;
     let name = storage::canonical(" ADMIN.Name~ ").unwrap();
-    storage::put_admin(&db, &name, &[b'a'; 64]).unwrap();
+    storage::put_admin(&db, &name, &"a".repeat(64)).unwrap();
     storage::put_admin(
         &db,
         &storage::canonical("admin.name.dhttp.net").unwrap(),
-        &[b'a'; 64],
+        &"a".repeat(64),
     )
     .unwrap();
     assert_eq!(
@@ -26,24 +60,24 @@ async fn names_are_canonical_and_owner_changes_cannot_replace_an_administrator()
             .unwrap(),
         1
     );
-    assert!(storage::put_admin(&db, &name, &[b'b'; 64]).is_err());
+    assert!(storage::put_admin(&db, &name, &"b".repeat(64)).is_err());
 }
 
 #[tokio::test]
 async fn administrator_authorization_uses_only_identity_bindings() {
     let (_root, _home, db) = database();
-    let local = visitor("local.name", b'l');
+    let local = visitor("local.name", b'a');
     let remote = visitor("external.name", b'e');
-    let stranger = visitor("stranger.name", b's');
+    let stranger = visitor("stranger.name", b'b');
     let db = db.lock().await;
-    storage::put_admin(&db, local.name(), local.subject_id().as_bytes()).unwrap();
-    storage::put_admin(&db, remote.name(), remote.subject_id().as_bytes()).unwrap();
+    storage::put_admin(&db, local.name(), local.subject_id().as_str()).unwrap();
+    storage::put_admin(&db, remote.name(), remote.subject_id().as_str()).unwrap();
     storage::authorize(&db, &local, &remote).unwrap();
     storage::authorize(&db, &remote, &local).unwrap();
     for (target, caller) in [
         (&stranger, &remote),
         (&local, &stranger),
-        (&local, &visitor("external.name", b'x')),
+        (&local, &visitor("external.name", b'c')),
     ] {
         assert!(matches!(
             storage::authorize(&db, target, caller),
@@ -62,10 +96,12 @@ async fn administrator_authorization_uses_only_identity_bindings() {
 async fn http_routes_require_a_registered_administrator_and_validate_native_requests() {
     let (_root, home, db) = database();
     let endpoint = crate::test_support::identity::endpoint("owner.name");
-    let local = endpoint.local_authority().unwrap();
+    let local = endpoint.local_authority().unwrap().unwrap();
     let owner = identity(local.name(), local.certificates()).unwrap();
     let (commands, mut receiver) = mpsc::channel(8);
-    let app = router(home.clone(), db.clone(), commands).layer(axum::Extension(endpoint.clone()));
+    let app = router(home.clone(), db.clone(), commands, Arc::new(Notify::new()))
+        .with_state(axum::Router::new())
+        .layer(axum::Extension(endpoint.clone()));
     for anonymous in [true, false] {
         assert_eq!(
             app.clone()
@@ -90,9 +126,13 @@ async fn http_routes_require_a_registered_administrator_and_validate_native_requ
             .unwrap(),
         0
     );
-    register_host(&db, &users::profile(&home, endpoint.name()), &endpoint)
-        .await
-        .unwrap();
+    register_host(
+        &db,
+        &users::profile(&home, endpoint.name().unwrap()),
+        &endpoint,
+    )
+    .await
+    .unwrap();
     for (method, path, anonymous, status) in [
         (Method::GET, "/sys/info", false, StatusCode::OK),
         (Method::GET, "/sys", false, StatusCode::NOT_FOUND),
@@ -117,7 +157,7 @@ async fn http_routes_require_a_registered_administrator_and_validate_native_requ
             Method::DELETE,
             "/sys/admin?name=a&name=b",
             false,
-            StatusCode::BAD_REQUEST,
+            StatusCode::NOT_FOUND,
         ),
     ] {
         let response = app
@@ -138,28 +178,34 @@ async fn http_routes_require_a_registered_administrator_and_validate_native_requ
         app.clone().oneshot(forged).await.unwrap().status(),
         StatusCode::INTERNAL_SERVER_ERROR
     );
-    let response = app
-        .clone()
-        .oneshot(request(
-            &endpoint,
-            Method::POST,
-            "/sys/reload",
-            Body::empty(),
-            false,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    assert!(receiver.try_recv().is_err());
-    response.into_body().collect().await.unwrap();
-    assert_eq!(receiver.recv().await, Some("reload"));
+    for command in ["reload", "restart"] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                &endpoint,
+                Method::POST,
+                &format!("/sys/{command}"),
+                Body::empty(),
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert!(receiver.try_recv().is_err());
+        response.into_body().collect().await.unwrap();
+        assert_eq!(receiver.recv().await, Some(command));
+    }
     db.lock()
         .await
         .execute("DELETE FROM administrator", [])
         .unwrap();
-    register_host(&db, &users::profile(&home, endpoint.name()), &endpoint)
-        .await
-        .unwrap();
+    register_host(
+        &db,
+        &users::profile(&home, endpoint.name().unwrap()),
+        &endpoint,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         app.oneshot(request(
             &endpoint,
@@ -189,9 +235,9 @@ async fn imported_users_keep_device_administration_separate_from_identity_access
     let trust = std::fs::read(fixtures.path().join("ca.der")).unwrap();
     let remote = visitor("remote.name", b'a');
     let mut db = database.lock().await;
-    storage::put_admin(&db, "support.name.dhttp.net", &[b'i'; 64]).unwrap();
-    storage::put_admin(&db, remote.name(), remote.subject_id().as_bytes()).unwrap();
-    let result = users::create(
+    storage::put_admin(&db, "support.name.dhttp.net", &"f".repeat(64)).unwrap();
+    storage::put_admin(&db, remote.name(), remote.subject_id().as_str()).unwrap();
+    let result = create_user(
         &home,
         &mut db,
         imported_body(fixtures.path(), "first.name"),
@@ -201,21 +247,28 @@ async fn imported_users_keep_device_administration_separate_from_identity_access
     .unwrap();
     assert_eq!(result["created"], true);
     let first = users::profile(&home, "first.name.dhttp.net");
-    let certs = first.load_certs().await.unwrap();
+    let certs = first.load_certificates().await.unwrap();
     let owner = identity(first.name(), &certs).unwrap();
     assert!(!storage::administrator(&db, &owner).unwrap());
-    storage::put_admin(&db, owner.name(), owner.subject_id().as_bytes()).unwrap();
+    storage::put_admin(&db, owner.name(), owner.subject_id().as_str()).unwrap();
     let access = crate::server::access_for_system(&first, owner.subject_id())
         .await
         .unwrap();
-    assert!(access.find_contact_by_name(remote.name()).await.is_err());
     assert!(
-        access
-            .find_contact_by_name("support.name.dhttp.net")
-            .await
-            .is_err()
+        crate::contact::bound_subject(&first, remote.name())
+            .unwrap()
+            .is_none()
     );
-    assert!(access.find_contact_by_name(owner.name()).await.is_err());
+    assert!(
+        crate::contact::bound_subject(&first, "support.name.dhttp.net")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        crate::contact::bound_subject(&first, owner.name())
+            .unwrap()
+            .is_none()
+    );
     let authorization = access
         .auth(
             access_control::Headers {
@@ -223,8 +276,7 @@ async fn imported_users_keep_device_administration_separate_from_identity_access
                 path: "/anything".into(),
                 fields: Default::default(),
             },
-            Some(remote.name()),
-            Some(remote.subject_id()),
+            Some(&remote),
         )
         .await
         .unwrap();
@@ -237,15 +289,14 @@ async fn imported_users_keep_device_administration_separate_from_identity_access
                     path: "/anything".into(),
                     fields: Default::default(),
                 },
-                Some(owner.name()),
-                Some(owner.subject_id()),
+                Some(&owner),
             )
             .await
             .unwrap(),
         access_control::AuthResult::Allowed
     ));
     let second_body = imported_body(fixtures.path(), "second.name");
-    users::create(&home, &mut db, second_body.clone(), &trust)
+    create_user(&home, &mut db, second_body.clone(), &trust)
         .await
         .unwrap();
     assert_eq!(
@@ -255,25 +306,21 @@ async fn imported_users_keep_device_administration_separate_from_identity_access
         3
     );
     let second = users::profile(&home, "second.name.dhttp.net");
-    let second_subject = identity(second.name(), &second.load_certs().await.unwrap()).unwrap();
-    let second_access = crate::server::access_for_system(&second, second_subject.subject_id())
-        .await
-        .unwrap();
+    let second_subject =
+        identity(second.name(), &second.load_certificates().await.unwrap()).unwrap();
     assert!(
-        second_access
-            .find_contact_by_name(owner.name())
-            .await
-            .is_err()
+        crate::contact::bound_subject(&second, owner.name())
+            .unwrap()
+            .is_none()
     );
     assert!(
-        second_access
-            .find_contact_by_name(remote.name())
-            .await
-            .is_err()
+        crate::contact::bound_subject(&second, remote.name())
+            .unwrap()
+            .is_none()
     );
     assert!(!storage::administrator(&db, &second_subject).unwrap());
     let key_before = std::fs::read(second.key_path()).unwrap();
-    let retry = users::create(&home, &mut db, second_body, &trust)
+    let retry = create_user(&home, &mut db, second_body, &trust)
         .await
         .unwrap();
     assert_eq!(retry["created"], false);
@@ -282,6 +329,7 @@ async fn imported_users_keep_device_administration_separate_from_identity_access
     assert!(!second.path().exists());
     assert!(first.path().exists());
     assert!(root.path().join(".system/database").exists());
+    assert_clean_system(&home);
 }
 
 #[tokio::test]
@@ -294,13 +342,17 @@ async fn importing_an_existing_administrator_preserves_membership_without_creati
     );
     let trust = std::fs::read(fixtures.path().join("ca.der")).unwrap();
     let original = users::profile(
-        &DhttpHome::new(fixtures.path().into()),
+        &IdentityHome::new(fixtures.path().into()),
         "admin.name.dhttp.net",
     );
-    let owner = identity(original.name(), &original.load_certs().await.unwrap()).unwrap();
+    let owner = identity(
+        original.name(),
+        &original.load_certificates().await.unwrap(),
+    )
+    .unwrap();
     let mut db = database.lock().await;
-    storage::put_admin(&db, owner.name(), owner.subject_id().as_bytes()).unwrap();
-    users::create(
+    storage::put_admin(&db, owner.name(), owner.subject_id().as_str()).unwrap();
+    create_user(
         &home,
         &mut db,
         imported_body(fixtures.path(), "admin.name"),
@@ -315,10 +367,11 @@ async fn importing_an_existing_administrator_preserves_membership_without_creati
         1
     );
     let profile = users::profile(&home, owner.name());
-    let access = crate::server::access_for_system(&profile, owner.subject_id())
-        .await
-        .unwrap();
-    assert!(access.find_contact_by_name(owner.name()).await.is_err());
+    assert!(
+        crate::contact::bound_subject(&profile, owner.name())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -343,15 +396,40 @@ async fn invalid_imports_preserve_device_authority_and_existing_material() {
             "invalid".into()
         };
         assert!(
-            users::create(&home, &mut db, invalid, &trust)
-                .await
-                .is_err(),
+            create_user(&home, &mut db, invalid, &trust).await.is_err(),
             "{field}"
         );
         assert!(!home.join("first.name").exists());
     }
+    std::fs::create_dir(home.join("first.name")).unwrap();
+    std::fs::write(home.join("first.name/marker"), "untouched").unwrap();
+    assert!(matches!(
+        create_user(&home, &mut db, body.clone(), &trust).await,
+        Err(Error::PackagePolicy {
+            code: "identity_path_already_exists",
+            ..
+        })
+    ));
+    assert_eq!(
+        std::fs::read_to_string(home.join("first.name/marker")).unwrap(),
+        "untouched"
+    );
+    assert_clean_system(&home);
+    std::fs::remove_dir_all(home.join("first.name")).unwrap();
+    db.execute_batch(
+        "CREATE TEMP TRIGGER reject_import BEFORE INSERT ON managed_user
+         BEGIN SELECT RAISE(ABORT, 'test import failure'); END;",
+    )
+    .unwrap();
     assert!(
-        users::create(&home, &mut db, body, dhttp::trust::DHTTP_ROOT_CA_DER)
+        create_user(&home, &mut db, body.clone(), &trust)
+            .await
+            .is_err()
+    );
+    assert!(!home.join("first.name").exists());
+    assert_clean_system(&home);
+    assert!(
+        create_user(&home, &mut db, body, dhttp::DHTTP_ROOT_CA_DER)
             .await
             .is_err()
     );
@@ -364,13 +442,13 @@ async fn invalid_imports_preserve_device_authority_and_existing_material() {
 }
 
 #[tokio::test]
-async fn committed_filesystem_operations_recover_without_overwriting_identities() {
+async fn historical_phases_reconcile_without_opening_pending_or_trash_directories() {
     let (_root, home, database) = database();
     let mut db = database.lock().await;
-    let pending = home.join(".system/pending/alice.name");
+    let pending = home.join("alice.name");
     std::fs::create_dir_all(pending.join("ssl")).unwrap();
     let endpoint = crate::test_support::identity::endpoint("alice.name");
-    let local = endpoint.local_authority().unwrap();
+    let local = endpoint.local_authority().unwrap().unwrap();
     let pem = local
         .certificates()
         .iter()
@@ -385,26 +463,25 @@ async fn committed_filesystem_operations_recover_without_overwriting_identities(
     std::fs::write(pending.join("marker"), "original").unwrap();
     db.execute(
         "INSERT INTO managed_user(name,subject_id,profile_path,phase) VALUES('alice.name.dhttp.net',?1,?2,'pending')",
-        rusqlite::params![vec![b'a'; 64],home.join("alice.name").to_string_lossy()],
+        rusqlite::params!["a".repeat(64),home.join("alice.name").to_string_lossy()],
     )
     .unwrap();
-    users::recover(&home, &mut db).unwrap();
-    users::recover(&home, &mut db).unwrap();
+    users::recover(&mut db).unwrap();
+    users::recover(&mut db).unwrap();
     assert_eq!(
         std::fs::read_to_string(home.join("alice.name/marker")).unwrap(),
         "original"
     );
     db.execute("UPDATE managed_user SET phase='deleting'", [])
         .unwrap();
-    std::fs::create_dir_all(home.join(".system/trash")).unwrap();
-    std::fs::rename(
-        home.join("alice.name"),
-        home.join(".system/trash/alice.name"),
-    )
-    .unwrap();
-    users::recover(&home, &mut db).unwrap();
-    users::recover(&home, &mut db).unwrap();
-    assert!(!home.join(".system/trash/alice.name").exists());
+    users::recover(&mut db).unwrap();
+    users::recover(&mut db).unwrap();
+    assert!(!pending.exists());
+    db.execute(
+        "INSERT INTO managed_user(name,subject_id,profile_path,phase) VALUES('alice.name.dhttp.net',?1,?2,'pending')",
+        rusqlite::params!["a".repeat(64),pending.to_string_lossy()],
+    ).unwrap();
+    users::recover(&mut db).unwrap();
     assert_eq!(
         db.query_row("SELECT count(*) FROM managed_user", [], |r| r
             .get::<_, i64>(0))
@@ -415,17 +492,18 @@ async fn committed_filesystem_operations_recover_without_overwriting_identities(
     std::fs::write(home.join("alice.name/replacement"), "keep").unwrap();
     db.execute(
         "INSERT INTO managed_user(name,subject_id,profile_path,phase) VALUES('alice.name.dhttp.net',?1,?2,'removed')",
-        rusqlite::params![vec![b'a'; 64],home.join("alice.name").to_string_lossy()],
+        rusqlite::params!["a".repeat(64),home.join("alice.name").to_string_lossy()],
     )
     .unwrap();
-    users::recover(&home, &mut db).unwrap();
+    users::recover(&mut db).unwrap();
     assert!(home.join("alice.name/replacement").exists());
+    assert_clean_system(&home);
 }
 
 #[test]
 fn corrupted_system_database_is_preserved() {
     let root = tempfile::tempdir().unwrap();
-    let home = DhttpHome::new(root.path().into());
+    let home = IdentityHome::new(root.path().into());
     std::fs::create_dir(home.join(".system")).unwrap();
     std::fs::write(home.join(".system/database"), b"invalid sqlite").unwrap();
     assert!(open(&home).is_err());
@@ -445,7 +523,7 @@ async fn administrator_membership_survives_credential_directory_deletion() {
         let profile = users::profile(&home, &storage::canonical(name).unwrap());
         std::fs::create_dir_all(profile.ssl_dir()).unwrap();
         let endpoint = crate::test_support::identity::endpoint(name);
-        let local = endpoint.local_authority().unwrap();
+        let local = endpoint.local_authority().unwrap().unwrap();
         let pem = local
             .certificates()
             .iter()
@@ -458,7 +536,12 @@ async fn administrator_membership_survives_credential_directory_deletion() {
             .collect::<String>();
         std::fs::write(profile.cert_path(), pem).unwrap();
     }
-    storage::put_admin(&*database.lock().await, "admin.name.dhttp.net", &[b'a'; 64]).unwrap();
+    storage::put_admin(
+        &*database.lock().await,
+        "admin.name.dhttp.net",
+        &"a".repeat(64),
+    )
+    .unwrap();
     let count: i64 = database
         .lock()
         .await
@@ -478,25 +561,31 @@ async fn administrator_membership_survives_credential_directory_deletion() {
 async fn native_system_api_uses_only_builtin_routes() {
     let (_root, home, database) = database();
     let endpoint = crate::test_support::identity::endpoint("device.name");
-    let authority = endpoint.local_authority().unwrap();
+    let authority = endpoint.local_authority().unwrap().unwrap();
     let owner = identity(authority.name(), authority.certificates()).unwrap();
     storage::put_admin(
         &*database.lock().await,
         owner.name(),
-        owner.subject_id().as_bytes(),
+        owner.subject_id().as_str(),
     )
     .unwrap();
     std::fs::create_dir_all(home.join("lib/sys")).unwrap();
     std::fs::write(home.join("lib/sys/version.wasm"), b"invalid component").unwrap();
     std::fs::write(home.join("lib/sys/extra.wasm"), b"invalid component").unwrap();
     let (commands, _receiver) = mpsc::channel(8);
-    let app =
-        router(home.clone(), database.clone(), commands).layer(axum::Extension(endpoint.clone()));
+    let app = router(
+        home.clone(),
+        database.clone(),
+        commands,
+        Arc::new(Notify::new()),
+    )
+    .with_state(axum::Router::new())
+    .layer(axum::Extension(endpoint.clone()));
     for (path, status) in [
         ("/sys/version", StatusCode::OK),
         ("/sys/info", StatusCode::OK),
-        ("/sys/admin", StatusCode::OK),
-        ("/sys/user", StatusCode::OK),
+        ("/sys/admin/list", StatusCode::OK),
+        ("/sys/user/list", StatusCode::OK),
         ("/sys/extra", StatusCode::NOT_FOUND),
     ] {
         let response = app
@@ -522,22 +611,30 @@ async fn first_enabled_host_is_registered_once_and_revocation_survives_reopening
     let (_root, home, database) = database();
     let first = crate::test_support::identity::endpoint("first.name");
     let second = crate::test_support::identity::endpoint("second.name");
-    register_host(&database, &users::profile(&home, first.name()), &first)
-        .await
-        .unwrap();
-    register_host(&database, &users::profile(&home, second.name()), &second)
-        .await
-        .unwrap();
+    register_host(
+        &database,
+        &users::profile(&home, first.name().unwrap()),
+        &first,
+    )
+    .await
+    .unwrap();
+    register_host(
+        &database,
+        &users::profile(&home, second.name().unwrap()),
+        &second,
+    )
+    .await
+    .unwrap();
     {
         let db = database.lock().await;
         let first_owner = identity(
-            first.name(),
-            first.local_authority().unwrap().certificates(),
+            first.name().unwrap(),
+            first.local_authority().unwrap().unwrap().certificates(),
         )
         .unwrap();
         let second_owner = identity(
-            second.name(),
-            second.local_authority().unwrap().certificates(),
+            second.name().unwrap(),
+            second.local_authority().unwrap().unwrap().certificates(),
         )
         .unwrap();
         assert!(storage::administrator(&db, &first_owner).unwrap());
@@ -548,17 +645,25 @@ async fn first_enabled_host_is_registered_once_and_revocation_survives_reopening
                 0
             ))
             .unwrap(),
-            first.name()
+            first.name().unwrap()
         );
         db.execute("DELETE FROM administrator", []).unwrap();
     }
     let reopened = open(&home).unwrap();
-    register_host(&reopened, &users::profile(&home, first.name()), &first)
-        .await
-        .unwrap();
-    register_host(&reopened, &users::profile(&home, second.name()), &second)
-        .await
-        .unwrap();
+    register_host(
+        &reopened,
+        &users::profile(&home, first.name().unwrap()),
+        &first,
+    )
+    .await
+    .unwrap();
+    register_host(
+        &reopened,
+        &users::profile(&home, second.name().unwrap()),
+        &second,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         reopened
             .lock()
@@ -576,13 +681,13 @@ async fn first_host_registration_preserves_existing_administrators() {
     storage::put_admin(
         &*database.lock().await,
         "configured.name.dhttp.net",
-        &[b'a'; 64],
+        &"a".repeat(64),
     )
     .unwrap();
     let candidate = crate::test_support::identity::endpoint("ordinary.name");
     register_host(
         &database,
-        &users::profile(&home, candidate.name()),
+        &users::profile(&home, candidate.name().unwrap()),
         &candidate,
     )
     .await
@@ -610,14 +715,32 @@ async fn administrator_api_uses_only_name_and_subject_id() {
     let endpoint = crate::test_support::identity::endpoint("owner.name");
     register_host(
         &database,
-        &users::profile(&home, endpoint.name()),
+        &users::profile(&home, endpoint.name().unwrap()),
         &endpoint,
     )
     .await
     .unwrap();
     let (commands, _receiver) = mpsc::channel(8);
-    let app = router(home, database.clone(), commands).layer(axum::Extension(endpoint.clone()));
-    let body = json!({"name":"member.name","subject_id":"b".repeat(64)});
+    let app = router(home, database.clone(), commands, Arc::new(Notify::new()))
+        .with_state(axum::Router::new())
+        .layer(axum::Extension(endpoint.clone()));
+    let final_delete = app
+        .clone()
+        .oneshot(request(
+            &endpoint,
+            Method::DELETE,
+            "/sys/admin/owner.name",
+            Body::empty(),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(final_delete.status(), StatusCode::CONFLICT);
+    let error: Value =
+        serde_json::from_slice(&final_delete.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(error["error"], "last_administrator_required");
+    let body = json!({"subject_id":"b".repeat(64)});
     for field in ["kind", "location", "local_path"] {
         let mut invalid = body.clone();
         invalid[field] = "unused".into();
@@ -625,8 +748,8 @@ async fn administrator_api_uses_only_name_and_subject_id() {
             .clone()
             .oneshot(request(
                 &endpoint,
-                Method::POST,
-                "/sys/admin",
+                Method::PUT,
+                "/sys/admin/member.name",
                 Body::from(invalid.to_string()),
                 false,
             ))
@@ -635,14 +758,13 @@ async fn administrator_api_uses_only_name_and_subject_id() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
     }
     for name in ["member.name", "member.name~", "member.name.dhttp.net"] {
-        let mut body = body.clone();
-        body["name"] = name.into();
+        let path = format!("/sys/admin/{name}");
         let response = app
             .clone()
             .oneshot(request(
                 &endpoint,
-                Method::POST,
-                "/sys/admin",
+                Method::PUT,
+                &path,
                 Body::from(body.to_string()),
                 false,
             ))
@@ -654,7 +776,7 @@ async fn administrator_api_uses_only_name_and_subject_id() {
         .oneshot(request(
             &endpoint,
             Method::GET,
-            "/sys/admin",
+            "/sys/admin/list",
             Body::empty(),
             false,
         ))
@@ -662,8 +784,8 @@ async fn administrator_api_uses_only_name_and_subject_id() {
         .unwrap();
     let administrators: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(administrators.as_array().unwrap().len(), 2);
-    for administrator in administrators.as_array().unwrap() {
+    assert_eq!(administrators["items"].as_array().unwrap().len(), 2);
+    for administrator in administrators["items"].as_array().unwrap() {
         let fields = administrator.as_object().unwrap();
         assert_eq!(fields.len(), 2);
         assert!(fields.contains_key("name"));
@@ -688,7 +810,7 @@ async fn administrator_schema_contains_only_identity_bindings() {
 #[tokio::test]
 async fn database_upgrade_preserves_all_administrators_and_first_registration() {
     let root = tempfile::tempdir().unwrap();
-    let home = DhttpHome::new(root.path().into());
+    let home = IdentityHome::new(root.path().into());
     std::fs::create_dir(home.join(".system")).unwrap();
     let db = Connection::open(home.join(".system/database")).unwrap();
     db.execute_batch(include_str!("../../fixtures/system/v1/schema.sql"))
@@ -703,7 +825,7 @@ async fn database_upgrade_preserves_all_administrators_and_first_registration() 
         .unwrap();
     db.execute(
         "INSERT INTO managed_user VALUES('child.name.dhttp.net',?1,'/device/child.name','pending')",
-        [vec![b'c'; 64]],
+        [vec![0xab; 32]],
     )
     .unwrap();
     drop(db);
@@ -714,7 +836,7 @@ async fn database_upgrade_preserves_all_administrators_and_first_registration() 
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     assert_eq!(
         db.query_row("SELECT first_administrator FROM device", [], |row| row
@@ -730,7 +852,13 @@ async fn database_upgrade_preserves_all_administrators_and_first_registration() 
             .unwrap(),
         "pending"
     );
-    storage::put_admin(&db, "third.name.dhttp.net", &[b'c'; 64]).unwrap();
+    assert_eq!(
+        db.query_row("SELECT subject_id FROM managed_user", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "ab".repeat(32)
+    );
+    storage::put_admin(&db, "third.name.dhttp.net", &"c".repeat(64)).unwrap();
     assert_eq!(
         db.query_row("SELECT count(*) FROM administrator", [], |row| row
             .get::<_, i64>(0))

@@ -1,5 +1,60 @@
 use http::StatusCode;
 
+pub(crate) fn public_message(status: StatusCode, error: impl std::fmt::Display) -> String {
+    if status.is_server_error() {
+        tracing::error!(%error, %status, "request failed");
+        return status.canonical_reason().unwrap_or("request failed").into();
+    }
+    error.to_string()
+}
+
+pub(crate) fn failure(
+    status: StatusCode,
+    code: &str,
+    message: impl std::fmt::Display,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        status,
+        axum::Json(serde_json::json!({"error":code,"message":message.to_string()})),
+    )
+        .into_response()
+}
+
+pub(crate) fn status_failure(
+    status: StatusCode,
+    message: impl std::fmt::Display,
+) -> axum::response::Response {
+    let code = status
+        .canonical_reason()
+        .unwrap_or("Request failed")
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+        .to_ascii_lowercase();
+    failure(status, &code, message)
+}
+
+pub(crate) fn respond(error: Error) -> axum::response::Response {
+    respond_status(error.status(), error)
+}
+
+pub(crate) fn respond_status(status: StatusCode, error: Error) -> axum::response::Response {
+    let code = match &error {
+        Error::PackagePolicy { code, .. } => Some(*code),
+        Error::PackageInUse(_) => Some("package_in_use"),
+        Error::SigningStatusUnavailable => Some("signing_status_unavailable"),
+        _ => None,
+    };
+    let message = public_message(status, error);
+    if let Some(code) = code {
+        failure(status, code, message)
+    } else {
+        status_failure(status, message)
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     BadRequest(String),
@@ -22,7 +77,7 @@ pub enum Error {
     GuestRejectedResponse(wasmtime_wasi_http::p2::bindings::http::types::ErrorCode),
     Guest(wasmtime::Error),
     Io(std::io::Error),
-    Database(sea_orm::DbErr),
+    Database(access_control::Error),
     ConfigDatabase(rusqlite::Error),
     Http(http::Error),
     Dhttp(dhttp::Error),
@@ -96,7 +151,7 @@ macro_rules! from_error {
 }
 from_error!(std::io::Error, Io);
 from_error!(rusqlite::Error, ConfigDatabase);
-from_error!(sea_orm::DbErr, Database);
+from_error!(access_control::Error, Database);
 from_error!(http::Error, Http);
 from_error!(dhttp::Error, Dhttp);
 from_error!(wasmtime::Error, Guest);

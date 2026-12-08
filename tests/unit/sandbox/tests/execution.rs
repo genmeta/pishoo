@@ -132,14 +132,5 @@ mod host_client;
 #[path = "execution/message_chat.rs"]
 mod message_chat;
 
-#[path = "execution/native_files.rs"]
-mod native_files;
-
-#[path = "execution/command.rs"]
-mod command;
-
-#[path = "execution/python_lib.rs"]
-mod python_lib;
-
-#[path = "execution/sqlite_recovery.rs"]
-mod sqlite_recovery;
+#[path = "execution/stage3.rs"]
+mod stage3;

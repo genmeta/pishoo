@@ -4,7 +4,7 @@ fn test_router(
     _endpoint: dhttp::Endpoint,
     access: Arc<AccessService>,
     config: &ServerConfig,
-    _profile: &dhttp_home::identity::IdentityProfile,
+    _profile: &crate::identity::IdentityProfile,
 ) -> Router {
     let proxies = config.proxy_locations.clone();
     Router::new()
@@ -225,7 +225,7 @@ async fn trailing_slash_redirect_precedes_the_root_proxy() {
     use tower::ServiceExt;
     let (access, _) = authorization_app(access_control::Effect::Allow).await;
     access
-        .set_policy(
+        .set_rule(
             access_control::Method::Unspecified,
             "/docs",
             access_control::Effect::Allow,
@@ -234,7 +234,7 @@ async fn trailing_slash_redirect_precedes_the_root_proxy() {
         .await
         .unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let home = dhttp_home::DhttpHome::new(directory.path().to_path_buf());
+    let home = crate::identity::IdentityHome::new(directory.path().to_path_buf());
     let profile = home.identity_profile("owner").unwrap();
     let app = test_router(
         crate::test_support::identity::endpoint("owner"),
@@ -273,7 +273,7 @@ async fn removed_file_routes_stay_closed_even_with_acl_and_root_proxy() {
         "/hello.txt",
     ] {
         access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Unspecified,
                 path,
                 access_control::Effect::Allow,
@@ -283,7 +283,7 @@ async fn removed_file_routes_stay_closed_even_with_acl_and_root_proxy() {
             .unwrap();
     }
     let directory = tempfile::tempdir().unwrap();
-    let home = dhttp_home::DhttpHome::new(directory.path().to_path_buf());
+    let home = crate::identity::IdentityHome::new(directory.path().to_path_buf());
     let profile = home.identity_profile("owner").unwrap();
     std::fs::create_dir_all(profile.join("file")).unwrap();
     std::fs::write(profile.join("file/hello.txt"), "hello").unwrap();
@@ -348,7 +348,7 @@ async fn proxy_prefix_matches_path_segments_only() {
     let (access, _) = authorization_app(access_control::Effect::Allow).await;
     for path in ["/docs", "/docs2"] {
         access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Unspecified,
                 path,
                 access_control::Effect::Allow,
@@ -358,7 +358,7 @@ async fn proxy_prefix_matches_path_segments_only() {
             .unwrap();
     }
     let directory = tempfile::tempdir().unwrap();
-    let home = dhttp_home::DhttpHome::new(directory.path().to_path_buf());
+    let home = crate::identity::IdentityHome::new(directory.path().to_path_buf());
     let profile = home.identity_profile("owner").unwrap();
     let app = test_router(
         crate::test_support::identity::endpoint("owner"),
@@ -425,7 +425,7 @@ async fn unowned_api_paths_use_configured_proxy_and_never_static_files() {
     let (access, _) = authorization_app(access_control::Effect::Allow).await;
     for path in ["/api", "/api/", "/api/missing"] {
         access
-            .set_policy(
+            .set_rule(
                 access_control::Method::Unspecified,
                 path,
                 access_control::Effect::Allow,
@@ -435,7 +435,7 @@ async fn unowned_api_paths_use_configured_proxy_and_never_static_files() {
             .unwrap();
     }
     let directory = tempfile::tempdir().unwrap();
-    let home = dhttp_home::DhttpHome::new(directory.path().to_path_buf());
+    let home = crate::identity::IdentityHome::new(directory.path().to_path_buf());
     let profile = home.identity_profile("owner").unwrap();
     let api_directory = profile.join("file/api");
     std::fs::create_dir_all(&api_directory).unwrap();

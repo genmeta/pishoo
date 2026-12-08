@@ -1,200 +1,81 @@
-//! Owner identity and access to daccess contacts and ACL rules.
-use std::sync::Arc;
+use http::StatusCode;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde_json::Value;
 
-use access_control::AccessService;
-use axum::body::Body;
-use http::{Method, Request};
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use super::{Failure, Result};
+use crate::{identity::IdentityProfile, setup::open_config};
 
-use super::{Failure, fail};
-
-pub(super) fn owner(endpoint: &dhttp::Endpoint) -> Result<access_control::Visitor, Failure> {
-    let local = endpoint
-        .local_authority()
-        .map_err(|e| fail(500, e.to_string()))?;
-    let ski = dhttp_home::certificate::extract_dhttp_subject_key_identifier(local.certificates())
-        .map_err(|e| fail(500, e.to_string()))?;
-    Ok(access_control::Visitor::new(
-        endpoint.name(),
-        access_control::SubjectId::new(ski.owner_hash().as_str().as_bytes())
-            .map_err(|_| fail(500, "invalid local subject identity"))?,
-    ))
+pub(super) fn contact_name(raw: &str) -> Result<String> {
+    if raw.contains("~#") {
+        let path = crate::routes::canonical_communication_path(&format!(
+            "/std/contact/{}",
+            raw.replace('#', "%23")
+        ))?;
+        return Ok(path.trim_start_matches("/std/contact/").replace("%23", "#"));
+    }
+    let segment = crate::routes::identity_segment(raw, &[])?;
+    Ok(format!("{segment}.dhttp.net"))
 }
-pub(super) async fn local_api(
-    access: &Arc<AccessService>,
-    endpoint: &dhttp::Endpoint,
-    method: Method,
-    path: &str,
-    body: Option<&Value>,
-) -> Result<Value, Failure> {
-    let mut request = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("content-type", "application/json")
-        .body(Body::from(
-            body.map_or_else(Vec::new, |v| serde_json::to_vec(v).unwrap()),
-        ))
-        .map_err(|e| fail(500, e.to_string()))?;
-    let visitor = owner(endpoint)?;
-    let headers = access_control::Headers {
-        method: request.method().clone(),
-        path: path.to_owned(),
-        fields: request.headers().clone(),
+
+pub(crate) fn bound_subject(
+    profile: &IdentityProfile,
+    name: &str,
+) -> crate::Result<Option<String>> {
+    let db = open_config(profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(db
+        .query_row(
+            "SELECT subject_id FROM contact WHERE name=?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub(super) fn validate_rules(rules: &Value) -> Result<()> {
+    let invalid = || {
+        Failure(
+            StatusCode::BAD_REQUEST,
+            "invalid contact permission map".into(),
+        )
     };
-    match access
-        .auth(headers, Some(visitor.name()), Some(visitor.subject_id()))
-        .await
-        .map_err(|e| fail(500, e.to_string()))?
-    {
-        access_control::AuthResult::Allowed => {}
-        access_control::AuthResult::Denied => {
-            return Err(fail(403, "contact operation denied by ACL"));
-        }
-        access_control::AuthResult::Reviewing(_) | access_control::AuthResult::Waiting(_) => {
-            return Err(fail(409, "contact operation awaits ACL approval"));
-        }
-    }
-    request.extensions_mut().insert(visitor);
-    let response = crate::routes::access_router(access.clone())
-        .oneshot(request)
-        .await
-        .unwrap();
-    let status = response.status().as_u16();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .map_err(|e| fail(502, e.to_string()))?;
-    if !(200..300).contains(&status) {
-        return Err(fail(status, String::from_utf8_lossy(&bytes).into_owned()));
-    }
-    if bytes.is_empty() {
-        Ok(Value::Null)
-    } else {
-        serde_json::from_slice(&bytes).map_err(|_| fail(502, "invalid contact response"))
-    }
-}
-pub(super) async fn contact(
-    access: &Arc<AccessService>,
-    endpoint: &dhttp::Endpoint,
-    target: &str,
-) -> Result<Value, Failure> {
-    local_api(
-        access,
-        endpoint,
-        Method::GET,
-        &format!("/std/contact?name={}", encoded(target)),
-        None,
-    )
-    .await
-}
-pub(super) fn encoded(value: &str) -> String {
-    form_urlencoded::byte_serialize(value.as_bytes()).collect()
-}
-
-pub(super) async fn receipt(
-    access: &AccessService,
-    receiver: &access_control::Visitor,
-    applicant: &access_control::Visitor,
-    id: &str,
-) -> Result<Value, Failure> {
-    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
-    let decode = |error: sea_orm::DbErr| fail(500, error.to_string());
-    let tx = access.database().begin().await.map_err(decode)?;
-    let row=tx.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
-        "SELECT CASE WHEN a.status='active' AND (c.id IS NULL OR c.status<>2) THEN 'revoked'
-                     WHEN a.status='pending' AND a.expired_after<=?1 THEN 'expired' ELSE a.status END AS state,
-                a.received_at,a.expired_after FROM contact_applications a
-         LEFT JOIN contacts c ON c.name=a.applicant_name AND c.subject_id=a.applicant_sid
-         WHERE a.application_id=?2 AND a.applicant_name=?3 AND a.applicant_sid=?4",
-        [super::now().into(),id.into(),applicant.name().into(),applicant.subject_id().as_bytes().to_vec().into()]))
-        .await.map_err(decode)?.ok_or_else(||fail(404,"application not found"))?;
-    let state: String = row.try_get("", "state").map_err(decode)?;
-    let mut granted = serde_json::Map::new();
-    if state == "active" {
-        for rule in tx.query_all_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
-            "SELECT api,method,effect FROM access_rules WHERE grantee_type=0 AND grantee=? ORDER BY api,effect,method",
-            [applicant.name().into()])).await.map_err(decode)? {
-            let path:String=rule.try_get("","api").map_err(decode)?;
-            let effect:String=rule.try_get("","effect").map_err(decode)?;
-            let method:String=rule.try_get("","method").map_err(decode)?;
-            let methods=granted.entry(path).or_insert_with(||json!({"allow":[],"review":[],"deny":[]}));
-            methods[&effect].as_array_mut().ok_or_else(||fail(500,"invalid ACL effect"))?.push(json!(method));
-        }
-    }
-    tx.commit().await.map_err(decode)?;
-    Ok(
-        json!({"application_id":id,"name":receiver.name(),"subject_id":String::from_utf8_lossy(receiver.subject_id().as_bytes()),
-        "status":state,"received_at":row.try_get::<i64>("","received_at").map_err(decode)?,
-        "valid_before":row.try_get::<i64>("","expired_after").map_err(decode)?,"granted_access":granted}),
-    )
-}
-
-/// Persist only an identity learned through an authenticated peer connection.
-pub(super) async fn record_outbound(
-    access: &AccessService,
-    target: &str,
-    subject: &str,
-    requests: Value,
-    offers: Value,
-    valid_before: i64,
-    started_at: i64,
-) -> Result<(), Failure> {
-    let time = super::now();
-    let contact = access_control::NewContact {
-        name: target.into(),
-        subject_id: access_control::SubjectId::new(subject.as_bytes())
-            .map_err(|_| fail(502, "invalid peer subject"))?,
-        class: "Human".into(),
-        description: String::new(),
-        requested_access: serde_json::from_value(requests).map_err(|e| fail(400, e.to_string()))?,
-        offers: serde_json::from_value(offers).map_err(|e| fail(400, e.to_string()))?,
-        created_at: started_at,
-        updated_at: time,
-        expired_after: valid_before,
-    };
-    access
-        .record_outbound_contact(contact)
-        .await
-        .map_err(|error| {
-            let code = match &error {
-                sea_orm::DbErr::RecordNotUpdated => 409,
-                sea_orm::DbErr::Type(_) => 400,
-                _ => 500,
-            };
-            fail(code, error.to_string())
-        })
-}
-
-/// Apply an immutable offer only on its first verified local binding.
-pub(super) async fn apply_offered(
-    access: &Arc<AccessService>,
-    endpoint: &dhttp::Endpoint,
-    target: &str,
-    subject: &str,
-    snapshot: &Value,
-) -> Result<(), Failure> {
-    let current = contact(access, endpoint, target).await?;
-    if current["subject_id"] != subject
-        || !matches!(current["status"].as_str(), Some("active" | "pending"))
-    {
-        return Err(fail(409, "local contact blocks offered capabilities"));
-    }
-    for (path, rules) in snapshot
-        .as_object()
-        .ok_or_else(|| fail(400, "invalid offer snapshot"))?
-    {
-        for method in rules["allow"]
-            .as_array()
-            .ok_or_else(|| fail(400, "invalid offered methods"))?
+    let rules = rules.as_object().ok_or_else(invalid)?;
+    for (path, methods) in rules {
+        let methods = methods.as_array().ok_or_else(invalid)?;
+        if !path.starts_with('/')
+            || path.contains(['?', '#'])
+            || path.contains("//")
+            || path.split('/').any(|segment| matches!(segment, "." | ".."))
+            || crate::routes::canonical_communication_path(path)? != *path
         {
-            local_api(
-                access,
-                endpoint,
-                Method::PATCH,
-                &format!("/std/acl/allow?name={}", encoded(target)),
-                Some(&json!({"api":path,"method":method,"effect":"allow"})),
-            )
-            .await?;
+            return Err(invalid());
+        }
+        for method in methods {
+            let method = method.as_str().ok_or_else(invalid)?;
+            method
+                .parse::<access_control::Method>()
+                .map_err(|_| invalid())?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn install_rules(db: &Connection, target: &str, rules: &Value) -> Result<()> {
+    let mut insert = db.prepare(
+        "INSERT INTO access_rule (grantee,method,api,effect,created_at,updated_at)
+         VALUES (?1,?2,?3,'allow',unixepoch(),unixepoch())
+         ON CONFLICT (grantee,method,api) DO UPDATE SET effect=excluded.effect,updated_at=excluded.updated_at",
+    )?;
+    for (path, methods) in rules.as_object().unwrap() {
+        for method in methods.as_array().unwrap() {
+            insert.execute(params![
+                target,
+                method.as_str().unwrap(),
+                if path == "/" {
+                    path.as_str()
+                } else {
+                    path.trim_end_matches('/')
+                }
+            ])?;
         }
     }
     Ok(())

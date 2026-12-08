@@ -60,17 +60,16 @@ across replicas. They contain every revoked serial for that issuer, including
 expired certificates because historical packages remain verifiable. The issuer
 must permit cRLSign; there is no fallback to another key or TLS issuer.
 
-CRL distribution is independent of signing/publication/installation. Operators
-can fetch and mirror these public artifacts separately or import them as files:
+CRL distribution is independent of signing, publication and installation.
+Operators can fetch and mirror these public artifacts separately:
 
 - Jade: `<author profile>/trust/code-signing/<issuer DER SHA256>.crl`.
 - Registry: `<registry profile>/store/packages/<issuer DER SHA256>.crl`.
-- Pishoo: `<identity profile>/trust/code-signing/<issuer DER SHA256>.crl`.
 
 Registry attaches an imported list as base64 `revocation_list` metadata; its
 receipt remains immutable. Pishoo verifies list signatures using the package's
-already trusted issuer and caches authenticated newer lists under the existing
-identity installation lock. A lower CRLNumber cannot overwrite a newer cache.
+already trusted issuer and stores authenticated newer lists in `code_signing_crl`
+in `<identity>/.volume/sys/database` under the identity installation lock. A lower CRLNumber cannot overwrite a newer cache.
 A received valid revocation is retained even when installation is refused.
 Known revoked leaves remain denied even if their list subsequently expires.
 Stale lists deny new installation/publication with signing_revocation_list_stale;

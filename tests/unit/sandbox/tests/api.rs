@@ -294,15 +294,7 @@ async fn standard_routes_follow_replaced_declarations_without_rebuilding_the_rou
         WasmRuntime::new().unwrap(),
     ))));
     let endpoint = crate::test_support::identity::endpoint("alice");
-    let router = Sandbox::api_router(
-        sandbox.clone(),
-        endpoint.clone(),
-        Arc::new(access_control::AccessService::new(
-            sea_orm::DatabaseConnection::default(),
-            endpoint.name(),
-        )),
-        Router::new(),
-    );
+    let router = Sandbox::api_router(sandbox.clone(), endpoint.clone(), Router::new());
     let directory = tempfile::tempdir().unwrap();
     let id = "std.dhttp.net/conversations";
     for (path, previous) in [("/rooms/old", "/rooms/new"), ("/rooms/new", "/rooms/old")] {
@@ -334,15 +326,7 @@ async fn a_loaded_lib_handles_undeclared_operations_without_rebuilding_the_route
         WasmRuntime::new().unwrap(),
     ))));
     let endpoint = crate::test_support::identity::endpoint("alice");
-    let router = Sandbox::api_router(
-        sandbox.clone(),
-        endpoint.clone(),
-        Arc::new(access_control::AccessService::new(
-            sea_orm::DatabaseConnection::default(),
-            endpoint.name(),
-        )),
-        Router::new(),
-    );
+    let router = Sandbox::api_router(sandbox.clone(), endpoint.clone(), Router::new());
     assert_eq!(
         status(&router, Method::PATCH, "/demo/undeclared").await,
         StatusCode::NOT_FOUND
@@ -362,7 +346,7 @@ async fn a_loaded_lib_handles_undeclared_operations_without_rebuilding_the_route
         let mut request = request(Method::POST, path);
         request.extensions_mut().insert(dhttp::HandshakeSummary {
             alpn: None,
-            local: Some(endpoint.local_authority().unwrap().clone()),
+            local: Some(endpoint.local_authority().unwrap().unwrap().clone()),
             remote: None,
         });
         let response = router.clone().oneshot(request).await.unwrap();
@@ -418,7 +402,7 @@ async fn routed_executions_exceed_four_concurrent_requests_and_reap_after_close(
         StatusCode::INTERNAL_SERVER_ERROR
     );
     assert!(sandbox.tasks.is_empty());
-    let local = endpoint.local_authority().unwrap();
+    let local = endpoint.local_authority().unwrap().unwrap();
     let mut responses = Vec::new();
     for index in 0..8 {
         let mut request = request(Method::POST, &format!("/test/run?index={index}"));
@@ -525,6 +509,149 @@ async fn app_ranges_and_conditions_follow_the_selected_file_including_spa_fallba
         assert_eq!(response.status(), status);
         assert_eq!(response.headers()["cache-control"], "no-store");
     }
+}
+
+#[tokio::test]
+async fn app_static_gzip_negotiates_a_separate_representation() {
+    let root = tempfile::tempdir().unwrap();
+    let style = b"body { color: black; }";
+    let gzip = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\xca\x4f\xa9\x54\xa8\x56\x48\xce\xcf\xc9\x2f\xb2\x52\x48\xca\x49\x4c\xce\xb6\x56\xa8\x05\x00\x74\xec\x97\x17\x16\x00\x00\x00";
+    for file in ["style.css", "script.js", "module.mjs", "index.html"] {
+        std::fs::write(root.path().join(file), style).unwrap();
+        std::fs::write(root.path().join(format!("{file}.gz")), gzip).unwrap();
+    }
+    std::fs::write(root.path().join("standalone.js"), style).unwrap();
+    let directory = std::fs::File::open(root.path()).unwrap();
+    let serve = |method: Method, file: &str, fields: &[(&str, &str)]| {
+        let mut request = request(method, &format!("/app/hello/{file}"));
+        for (name, value) in fields {
+            request.headers_mut().append(
+                http::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        app_response(&directory, &format!("/{file}"), &request).unwrap()
+    };
+    let identity = serve(Method::GET, "style.css", &[]);
+    assert_eq!(identity.headers()["vary"], "Accept-Encoding");
+    assert!(!identity.headers().contains_key("content-encoding"));
+    let identity_tag = identity.headers()["etag"].clone();
+    assert_eq!(
+        identity.into_body().collect().await.unwrap().to_bytes(),
+        &style[..]
+    );
+
+    for accept in ["br", "gzip;q=0, *;q=1", "*;q=0", "gzip;q=1.001"] {
+        let response = serve(Method::GET, "style.css", &[("accept-encoding", accept)]);
+        assert_eq!(response.headers()["vary"], "Accept-Encoding");
+        assert!(
+            !response.headers().contains_key("content-encoding"),
+            "{accept}"
+        );
+        assert_eq!(response.headers()["etag"], identity_tag);
+    }
+    for file in ["index.html", "standalone.js"] {
+        let response = serve(Method::HEAD, file, &[("accept-encoding", "gzip")]);
+        assert!(
+            !response.headers().contains_key("content-encoding"),
+            "{file}"
+        );
+        assert!(!response.headers().contains_key("vary"), "{file}");
+    }
+    for file in ["script.js", "module.mjs"] {
+        let response = serve(Method::HEAD, file, &[("accept-encoding", "*;q=0.001")]);
+        assert_eq!(response.headers()["content-encoding"], "gzip", "{file}");
+        assert_eq!(response.headers()["vary"], "Accept-Encoding", "{file}");
+    }
+
+    let compressed = serve(
+        Method::GET,
+        "style.css",
+        &[
+            ("accept-encoding", "br, *;q=0"),
+            ("accept-encoding", "GZip; Q=0.50"),
+        ],
+    );
+    assert_eq!(compressed.status(), StatusCode::OK);
+    assert_eq!(compressed.headers()["content-type"], "text/css");
+    assert_eq!(compressed.headers()["content-encoding"], "gzip");
+    assert_eq!(compressed.headers()["cache-control"], "private, no-cache");
+    let tag = compressed.headers()["etag"].clone();
+    assert_ne!(tag, identity_tag);
+    assert_eq!(
+        compressed.into_body().collect().await.unwrap().to_bytes(),
+        &gzip[..]
+    );
+
+    let conditional = serve(
+        Method::GET,
+        "style.css",
+        &[
+            ("accept-encoding", "gzip"),
+            ("if-none-match", tag.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        conditional.headers()["content-length"],
+        gzip.len().to_string()
+    );
+    assert_eq!(conditional.headers()["content-encoding"], "gzip");
+    assert_eq!(conditional.headers()["vary"], "Accept-Encoding");
+    assert!(
+        conditional
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+
+    for (field, value, status, body) in [
+        (
+            "range",
+            "bytes=0-3",
+            StatusCode::PARTIAL_CONTENT,
+            &style[..4],
+        ),
+        (
+            "if-range",
+            tag.to_str().unwrap(),
+            StatusCode::OK,
+            &style[..],
+        ),
+    ] {
+        let response = serve(
+            Method::GET,
+            "style.css",
+            &[("accept-encoding", "gzip"), (field, value)],
+        );
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["vary"], "Accept-Encoding");
+        assert!(!response.headers().contains_key("content-encoding"));
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            body
+        );
+    }
+
+    let head = serve(
+        Method::HEAD,
+        "style.css",
+        &[("accept-encoding", "gzip"), ("range", "bytes=0-3")],
+    );
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()["content-encoding"], "gzip");
+    assert_eq!(head.headers()["content-length"], gzip.len().to_string());
+    assert!(
+        head.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

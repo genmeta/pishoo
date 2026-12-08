@@ -38,23 +38,23 @@ fn anonymous_request() -> Request<AxumBody> {
     // Old middleware or a forwarded request must not supply authentication.
     request.extensions_mut().insert(Visitor::new(
         "forged.dhttp.net",
-        SubjectId::new([2]).unwrap(),
+        SubjectId::parse(&"b".repeat(64)).unwrap(),
     ));
     request
 }
 
 async fn authorization_app(effect: access_control::Effect) -> (Arc<AccessService>, Router) {
     let access = Arc::new(
-        AccessService::load_from_db(
+        crate::test_support::access(
             "sqlite::memory:",
             "owner.dhttp.net",
-            &SubjectId::new([1]).unwrap(),
+            &SubjectId::parse(&"a".repeat(64)).unwrap(),
         )
         .await
         .unwrap(),
     );
     access
-        .set_policy(
+        .set_rule(
             access_control::Method::Unspecified,
             "/protected",
             effect,

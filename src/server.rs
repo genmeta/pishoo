@@ -1,46 +1,54 @@
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
-use axum::{Router, body::Body as AxumBody, response::IntoResponse, routing::any};
-use dhttp_home::identity::IdentityProfile;
+use axum::{Router, body::Body as AxumBody, routing::any};
 use http::Request;
+use tokio::sync::Notify;
 use tower::ServiceExt;
 
 use crate::{
-    Body, Error, Result, dns,
+    Body, Error, Result,
+    identity::IdentityProfile,
     routes::{DHTTP_PREFIX, authorize, capabilities_router, forward_dhttp, proxy_pass},
     sandbox::{Sandbox, WasmRuntime},
-    setup::{ServerConfig, config_router, load_server_config},
+    setup::{ProxyLocation, ServerConfig, config_router},
 };
 
 mod access;
 mod files;
 pub(crate) mod ocsp;
+mod reconcile;
+mod refresh;
 mod run;
 
 #[cfg(test)]
 pub(crate) use self::access::load_access as access_for_system;
-pub(crate) use self::run::local_profiles;
+pub(crate) use self::reconcile::local_profiles;
 pub use self::run::run;
 use self::{
     access::load_access,
-    files::{inherit_identity_owner, initialize_directories, repair_identity_ownership},
+    files::initialize_directories,
     ocsp::{cache_ocsp, fetch_ocsp},
 };
 
-const OCSP_PERIOD: std::time::Duration = std::time::Duration::from_secs(72 * 60 * 60);
+#[cfg(test)]
+use self::ocsp::OCSP_PERIOD;
 
 struct Server {
     profile: IdentityProfile,
     endpoint: dhttp::Endpoint,
+    // qbase builds fresh endpoints from DER. Keep the loaded key for staple
+    // renewal so a staged key rotation cannot affect the running identity.
+    ocsp_key: Arc<qtls::PrivateKeyDer<'static>>,
     config: ServerConfig,
-    config_db: Mutex<rusqlite::Connection>,
-    contact_db: Arc<Mutex<rusqlite::Connection>>,
+    #[cfg(test)]
+    #[cfg(test)]
     access: Arc<access_control::AccessService>,
-    router: Arc<RwLock<axum::Router>>,
+    router: Router,
+    proxy_locations: Arc<RwLock<Vec<ProxyLocation>>>,
     sandbox: Arc<RwLock<Sandbox>>,
-    publisher: Option<Arc<ddns::H3Resolver>>,
-    listener: Option<dhttp::ListenFuture>,
-    system_router: Router,
+    listener: Option<dhttp::Listener>,
+    publisher: Option<ddns::Publisher>,
+    renewal: Option<tokio_util::task::AbortOnDropHandle<()>>,
 }
 
 #[cfg(test)]
@@ -54,206 +62,126 @@ fn dhttp_router(endpoint: dhttp::Endpoint) -> Router {
     )
 }
 
-fn native_router(server: &Server) -> Router {
-    let sandbox = server.sandbox.clone();
-    let endpoint = server.endpoint.clone();
-    let local_router = Arc::downgrade(&server.router);
-    let profile = server.profile.clone();
-    capabilities_router(server.profile.clone())
+fn server_router(
+    profile: &IdentityProfile,
+    endpoint: &dhttp::Endpoint,
+    access: &Arc<access_control::AccessService>,
+    sandbox: &Arc<RwLock<Sandbox>>,
+    proxy_locations: Arc<RwLock<Vec<ProxyLocation>>>,
+    system_router: Router<Router>,
+    reconcile_notify: Arc<Notify>,
+) -> Router {
+    let catalog = capabilities_router(sandbox.clone());
+    let native = catalog
+        .clone()
         .merge(crate::file::personal_files_router(
-            server.profile.join("file"),
-            server.endpoint.clone(),
+            profile.join("file"),
+            endpoint.clone(),
         ))
+        .merge(crate::routes::access_router(access.clone()))
         .merge(crate::contact::contact_router(
-            server.contact_db.clone(),
-            server.profile.clone(),
-            server.endpoint.clone(),
-            server.access.clone(),
+            profile.clone(),
+            endpoint.clone(),
+            access.clone(),
+        ))
+        .merge(crate::routes::agents::router(
+            profile.clone(),
+            endpoint.clone(),
         ))
         .merge(config_router(
-            server.profile.clone(),
-            server.endpoint.clone(),
+            profile.clone(),
+            endpoint.clone(),
+            reconcile_notify,
         ))
         .merge(crate::package::pkg_management_router(
-            server.profile.clone(),
-            server.endpoint.clone(),
-            server.sandbox.clone(),
+            profile.clone(),
+            endpoint.clone(),
+            sandbox.clone(),
         ))
-        .merge(dhttp_router(server.endpoint.clone()))
-        .fallback(any(move |mut request: Request<AxumBody>| {
-            let endpoint = endpoint.clone();
-            let local_router = local_router.clone();
-            let sandbox = sandbox.clone();
-            let profile = profile.clone();
-            async move {
-                let path = request.uri().path();
-                if path == "/sys" || path.starts_with("/sys/") {
-                    return http::StatusCode::FORBIDDEN.into_response();
-                }
-                let frontend = path.strip_prefix("/app/");
-                let local = crate::development::preview_mount(
-                    &profile,
-                    frontend.unwrap_or_else(|| path.trim_start_matches('/')),
-                    frontend.is_some(),
-                )
-                .is_some();
-                if !local
-                    && !path.starts_with("/std/")
-                    && !sandbox.read().unwrap().libs.keys().any(|id| {
-                        !crate::package::is_standard_author(id.split('/').next().unwrap_or(""))
-                            && path
-                                .strip_prefix(&format!(
-                                    "/{}",
-                                    id.split_once('/').map_or(&id[..], |(_, name)| name)
-                                ))
-                                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
-                    })
-                {
-                    return http::StatusCode::NOT_FOUND.into_response();
-                }
-                if request
-                    .extensions()
-                    .get::<dhttp::HandshakeSummary>()
-                    .is_none()
-                    && request
-                        .extensions()
-                        .get::<dhttp::LocalAuthority>()
-                        .is_some()
-                {
-                    // CLI HTTP is a new authenticated owner request. Use the
-                    // actual transport to obtain genuine caller facts; the CLI
-                    // invocation itself continues to expose caller=None.
-                    let query = request.uri().path_and_query().unwrap().as_str();
-                    let mut parts = request.uri().clone().into_parts();
-                    parts.path_and_query = Some(
-                        format!("{DHTTP_PREFIX}{}{query}", endpoint.name())
-                            .parse()
-                            .unwrap(),
-                    );
-                    *request.uri_mut() = http::Uri::from_parts(parts).unwrap();
-                    return forward_dhttp(endpoint, request).await;
-                }
-                let Some(router) = local_router.upgrade() else {
-                    return http::StatusCode::SERVICE_UNAVAILABLE.into_response();
-                };
-                let router = router.read().unwrap().clone();
-                // Preserve the calling request's verified handshake across Libs.
-                router.oneshot(request).await.expect("Router is infallible")
-            }
-        }))
-}
-
-fn current_router(server: &Server) -> Router {
-    let proxies = server.config.proxy_locations.clone();
-    let native = native_router(server);
+        .layer(axum::middleware::from_fn(
+            crate::routes::native_error_response,
+        ))
+        .merge(dhttp_router(endpoint.clone()));
+    let delegation_version = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let authorize_requests = axum::middleware::from_fn_with_state(access.clone(), authorize);
     let outgoing = native
         .clone()
-        .merge(crate::file::library_router(
-            server.profile.join("file"),
-            server.endpoint.clone(),
+        .fallback(any(
+            |axum::Extension(sandbox): axum::Extension<Arc<RwLock<Sandbox>>>,
+             axum::Extension(endpoint): axum::Extension<dhttp::Endpoint>,
+             axum::Extension(crate::sandbox::InternalApi(api)): axum::Extension<
+                crate::sandbox::InternalApi,
+            >,
+             request: Request<AxumBody>| {
+                Sandbox::dispatch(sandbox, endpoint, api, request)
+            },
         ))
-        .layer(axum::middleware::from_fn_with_state(
-            server.access.clone(),
-            authorize,
+        .layer(authorize_requests.clone())
+        .layer(axum::Extension(sandbox.clone()))
+        .layer(axum::Extension(profile.clone()))
+        .layer(axum::Extension(delegation_version.clone()))
+        .layer(axum::Extension(endpoint.clone()));
+    let (sandbox_routes, endpoint_routes) = (sandbox.clone(), endpoint.clone());
+    let routes = native.fallback(move |request| {
+        let (sandbox, endpoint, outgoing, proxy_locations) = (
+            sandbox_routes.clone(),
+            endpoint_routes.clone(),
+            outgoing.clone(),
+            proxy_locations.clone(),
+        );
+        async move {
+            Sandbox::route_request(sandbox, endpoint, outgoing, request, async move |request| {
+                let proxies = proxy_locations.read().unwrap().clone();
+                proxy_pass(proxies, request).await
+            })
+            .await
+        }
+    });
+    system_router
+        .with_state(catalog.layer(authorize_requests.clone()))
+        .fallback_service(routes.layer(authorize_requests))
+        .layer(axum::Extension(sandbox.clone()))
+        .layer(axum::middleware::from_fn(crate::routes::normalize_uri))
+        .layer(axum::middleware::from_fn(
+            crate::routes::signatures::ingress,
         ))
-        .layer(axum::Extension(server.sandbox.clone()))
-        .layer(axum::Extension(server.endpoint.clone()));
-    let api = Sandbox::api_router(
-        server.sandbox.clone(),
-        server.endpoint.clone(),
-        server.access.clone(),
-        outgoing.clone(),
-    );
-    let sandbox = server.sandbox.clone();
-    let routes = native.merge(api.clone().reset_fallback()).fallback(any(
-        move |request: Request<AxumBody>| {
-            let api = api.clone();
-            let proxies = proxies.clone();
-            let installed = {
-                let sandbox = sandbox.read().unwrap();
-                request
-                    .uri()
-                    .path()
-                    .strip_prefix("/app/")
-                    .is_some_and(|tail| {
-                        sandbox
-                            .apps
-                            .keys()
-                            .any(|id| crate::package::app_mount(id, tail).is_some())
-                    })
-                    || sandbox.libs.keys().any(|id| {
-                        !crate::package::is_standard_author(id.split('/').next().unwrap_or(""))
-                            && request
-                                .uri()
-                                .path()
-                                .strip_prefix(&format!(
-                                    "/{}",
-                                    id.split_once('/').map_or(&id[..], |(_, name)| name)
-                                ))
-                                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
-                    })
-            };
-            async move {
-                if installed {
-                    api.oneshot(request).await.expect("Router is infallible")
-                } else {
-                    proxy_pass(proxies, request).await
-                }
-            }
-        },
-    ));
-    server
-        .system_router
-        .clone()
-        .fallback_service(
-            crate::development::router(
-                server.profile.clone(),
-                server.sandbox.clone(),
-                server.endpoint.clone(),
-                server.access.clone(),
-                outgoing,
-                routes,
-            )
-            .layer(axum::middleware::from_fn_with_state(
-                server.access.clone(),
-                authorize,
-            )),
-        )
-        .layer(axum::Extension(server.sandbox.clone()))
-        .layer(axum::Extension(server.profile.clone()))
-        .layer(axum::Extension(server.endpoint.clone()))
-        .layer(axum::middleware::from_fn(crate::routes::normalize_method))
+        .layer(axum::middleware::from_fn(crate::routes::delegation::cors))
+        .layer(axum::Extension(profile.clone()))
+        .layer(axum::Extension(delegation_version))
+        .layer(axum::Extension(endpoint.clone()))
 }
 
-fn open_access_log(profile: &IdentityProfile) -> Result<std::fs::File> {
-    let path = profile.join("log/access.log");
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    }
-    let file = options.open(&path).map_err(|error| {
-        Error::Io(std::io::Error::new(
-            error.kind(),
-            format!("{}: {error}", path.display()),
-        ))
-    })?;
-    inherit_identity_owner(&file, profile)?;
-    Ok(file)
+fn open_access_log(profile: &IdentityProfile) -> Result<crate::log::RotatingFile> {
+    let owner = profile.path().symlink_metadata()?;
+    crate::log::RotatingFile::open(
+        &profile.join("log"),
+        "access.log",
+        crate::log::DEFAULT_MAX_BYTES,
+        crate::log::DEFAULT_MAX_BACKUPS,
+        Some(owner),
+    )
+    .map_err(Error::Io)
 }
 
-async fn serve_request(
-    router: Arc<RwLock<Router>>,
+fn response_bytes(response: &http::Response<AxumBody>) -> Option<u64> {
+    http_body::Body::size_hint(response.body())
+        .exact()
+        .or_else(|| {
+            response
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+}
+
+async fn serve_request<W: std::io::Write>(
+    router: Router,
     request: Request<Body>,
     name: &str,
-    access_log: &std::sync::Mutex<std::fs::File>,
+    access_log: &std::sync::Mutex<W>,
 ) -> http::Response<AxumBody> {
-    use std::io::Write;
-
+    let started = std::time::Instant::now();
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let version = request.version();
@@ -262,120 +190,148 @@ async fn serve_request(
         .get::<dhttp::HandshakeSummary>()
         .and_then(|handshake| handshake.remote.as_ref())
         .map(|authority| authority.name().to_owned());
-    let app = router.read().unwrap().clone();
-    let response = app
+    let referer = request
+        .headers()
+        .get(http::header::REFERER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let user_agent = request
+        .headers()
+        .get(http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let response = router
         .oneshot(request.map(axum::body::Body::new))
         .await
         .expect("Router is infallible");
-    let status = response.status().as_u16();
-    if response.status().is_server_error() {
-        tracing::error!(identity = name, peer = peer.as_deref().unwrap_or("anonymous"),
-            %method, ?path, status, "request failed");
+    let elapsed = started.elapsed();
+    let status = response.status();
+    let bytes = response_bytes(&response);
+    if status.is_server_error() {
+        let request_line = format!(
+            "\"{}\"",
+            crate::log::format_request_line(&method, &path, version)
+        );
+        tracing::error!(
+            server = name,
+            peer = peer.as_deref().unwrap_or("-"),
+            request = %request_line,
+            status = status.as_u16(),
+            "request failed"
+        );
     }
-    let line = format!(
-        "{} request server={name} peer={} version={version:?} method={method} path={path:?} status={status}\n",
-        chrono::Utc::now().to_rfc3339(),
-        peer.as_deref().unwrap_or("anonymous"),
-    );
+    let line = crate::log::format_access_line(&crate::log::AccessEntry {
+        peer: peer.as_deref(),
+        method: &method,
+        path: &path,
+        version,
+        status,
+        bytes,
+        referer: referer.as_deref(),
+        user_agent: user_agent.as_deref(),
+        elapsed,
+    });
     // The listener owns the file; one lock keeps concurrent request lines intact.
     let result = access_log
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .write_all(line.as_bytes());
     if let Err(error) = result {
-        tracing::error!(identity = name, %error, "cannot write access.log");
+        tracing::error!(server = name, %error, "cannot write access.log");
     }
     response
 }
 
 impl Server {
-    pub(super) async fn load(profile: IdentityProfile, runtime: Arc<WasmRuntime>) -> Result<Self> {
+    pub(super) async fn load(
+        profile: IdentityProfile,
+        config: ServerConfig,
+        runtime: Arc<WasmRuntime>,
+        system_router: Router<Router>,
+        reconcile_notify: Arc<Notify>,
+    ) -> Result<Self> {
         initialize_directories(&profile)?;
         let certs = profile
-            .load_certs()
+            .load_certificates()
             .await
             .map_err(|e| Error::InvalidIdentity(e.to_string()))?;
-        match profile.load_ocsp().await {
-            Ok(response) if ocsp::fresh_for_startup(&response, &certs, qtls::UnixTime::now()) => {}
+        let staple = match profile.load_ocsp().await {
+            Ok(response) if ocsp::fresh_for_startup(&response, &certs, qtls::UnixTime::now()) => {
+                response
+            }
             _ => {
                 let response = fetch_ocsp(&certs).await?;
                 cache_ocsp(&profile, &response)?;
+                response
             }
-        }
-        let endpoint =
-            dhttp::Endpoint::load_from(profile.path())
-                .await
-                .map_err(|error| match error {
-                    dhttp::Error::InvalidName { .. }
-                    | dhttp::Error::Home { .. }
-                    | dhttp::Error::Credentials { .. } => Error::InvalidIdentity(error.to_string()),
-                    error => Error::Dhttp(error),
-                })?;
-        let ski = dhttp_home::certificate::extract_dhttp_subject_key_identifier(&certs)
-            .map_err(|error| Error::InvalidIdentity(error.to_string()))?;
-        let subject = access_control::SubjectId::new(ski.owner_hash().as_str().as_bytes())
-            .map_err(|_| Error::InvalidIdentity("invalid certificate subject".into()))?;
-        let access = load_access(&profile, &subject).await?;
-        let config = load_server_config(&profile)?;
-        if config.listen != "off" {
-            dns::authority(&endpoint).map_err(|error| Error::InvalidIdentity(error.to_string()))?;
-        }
-        let publisher = if matches!(config.listen.as_str(), "external" | "all") {
-            Some(dns::publisher(&endpoint)?)
-        } else {
-            None
         };
+        let ski = dhttp_identity::identity::extract_dhttp_subject_key_identifier(&certs)
+            .map_err(|error| Error::InvalidIdentity(error.to_string()))?;
+        let subject = access_control::SubjectId::parse(ski.owner_hash().as_str())
+            .map_err(|_| Error::InvalidIdentity("invalid certificate subject".into()))?;
+        let ocsp_key = Arc::new(
+            profile
+                .load_private_key()
+                .await
+                .map_err(|error| Error::InvalidIdentity(error.to_string()))?,
+        );
+        let endpoint = profile
+            .endpoint_with_credentials(certs, ocsp_key.clone_key(), staple)
+            .map_err(|error| Error::InvalidIdentity(error.to_string()))?;
+        if config.listen != "off" {
+            ddns::Publisher::validate(&endpoint)
+                .map_err(|error| Error::InvalidIdentity(error.to_string()))?;
+        }
+        let access = load_access(&profile, &subject).await?;
         let mut sandbox = Sandbox::new(runtime);
         sandbox.load_libs(&profile)?;
-        let config_db = Mutex::new(crate::setup::open_config(
+        let sandbox = Arc::new(RwLock::new(sandbox));
+        let proxy_locations = Arc::new(RwLock::new(config.proxy_locations.clone()));
+        let router = server_router(
             &profile,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?);
-        let contact_db = Arc::new(Mutex::new(
-            crate::contact::database(&profile)
-                .map_err(|(_, message)| Error::InvalidConfig(message))?,
-        ));
-        if rustix::process::geteuid().is_root() {
-            let directory = std::fs::File::open(profile.path())?;
-            repair_identity_ownership(&directory, &directory.metadata()?)?;
-        }
-        let server = Self {
+            &endpoint,
+            &access,
+            &sandbox,
+            proxy_locations.clone(),
+            system_router,
+            reconcile_notify,
+        );
+        Ok(Self {
             profile,
             endpoint,
+            ocsp_key,
             config,
-            config_db,
-            contact_db,
+            #[cfg(test)]
             access,
-            router: Arc::new(RwLock::new(Router::new())),
-            sandbox: Arc::new(RwLock::new(sandbox)),
-            publisher,
+            router,
+            proxy_locations,
+            sandbox,
             listener: None,
-            system_router: Router::new(),
-        };
-        *server.router.write().unwrap() = current_router(&server);
-        Ok(server)
+            publisher: None,
+            renewal: None,
+        })
     }
 
     pub(super) fn name(&self) -> &str {
-        self.endpoint.name()
+        self.profile.name()
     }
 
-    pub(super) async fn listen(&self) -> Result<dhttp::ListenFuture> {
-        let (endpoint, router, listen) = (
-            self.endpoint.clone(),
-            self.router.clone(),
-            self.config.listen.clone(),
-        );
-        let scopes = match listen.as_str() {
-            "off" => return Err(Error::InvalidConfig("listen is disabled".into())),
-            "loopback" => dhttp::Scope::Loopback.into(),
-            "internal" => dhttp::Scope::Internal.into(),
-            "external" => dhttp::Scope::External.into(),
-            "all" => dhttp::Scopes::ALL,
-            _ => return Err(Error::InvalidConfig("invalid listen mode".into())),
-        };
+    fn scopes(&self) -> Result<dhttp::Scopes> {
+        match self.config.listen.as_str() {
+            "off" => Err(Error::InvalidConfig("listen is disabled".into())),
+            "loopback" => Ok(dhttp::Scope::Loopback.into()),
+            "internal" => Ok(dhttp::Scope::Internal.into()),
+            "external" => Ok(dhttp::Scope::External.into()),
+            "all" => Ok(dhttp::Scopes::ALL),
+            _ => Err(Error::InvalidConfig("invalid listen mode".into())),
+        }
+    }
+
+    pub(super) fn listen(&mut self) -> Result<()> {
+        let scopes = self.scopes()?;
         let access_log = Arc::new(std::sync::Mutex::new(open_access_log(&self.profile)?));
-        let name = endpoint.name().to_owned();
+        let name = self.name().to_owned();
+        let router = self.router.clone();
         let service = tower::service_fn(move |request: http::Request<Body>| {
             let (router, name, access_log) = (router.clone(), name.clone(), access_log.clone());
             async move {
@@ -383,18 +339,33 @@ impl Server {
                 Ok::<_, std::convert::Infallible>(response)
             }
         });
-        endpoint.listen(scopes, service).await.map_err(Into::into)
+        let listener = self.endpoint.listen(scopes, service)?;
+        let publisher =
+            ddns::Publisher::new(&self.endpoint, scopes).map_err(std::io::Error::other)?;
+        self.listener = Some(listener);
+        self.publisher = Some(publisher);
+        self.renewal.get_or_insert_with(|| {
+            ocsp::spawn_renewal(
+                self.profile.clone(),
+                self.endpoint.clone(),
+                self.ocsp_key.clone(),
+            )
+        });
+        Ok(())
     }
 
     pub(super) async fn close(&mut self) -> Result<()> {
         self.listener.take();
         self.publisher.take();
+        if let Some(renewal) = self.renewal.take() {
+            renewal.abort();
+            let _ = renewal.await;
+        }
         let tasks = {
             let mut sandbox = self.sandbox.write().unwrap();
             sandbox.close();
             sandbox.tasks.clone()
         };
-        *self.router.write().unwrap() = axum::Router::new();
         Sandbox::wait(tasks).await
     }
 }

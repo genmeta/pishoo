@@ -57,7 +57,6 @@ def prepare(destination):
             # This is the same on-disk credential envelope consumed by Jade.
             (folder/"credentials.json").write_text(json.dumps({"cert_pem":(ssl/"fullchain.crt").read_text(),"key_pem":key.read_text()}))
             (folder/"credentials.json").chmod(0o600)
-            (profile/"trust/code-signing").mkdir(parents=True)
             # Unified developer transport reuses a separately cached, verified staple.
         identities[name]={"owner_hash":owner,"profile":str(profile)}
     for key in pki.glob("*.key"):key.chmod(0o600)

@@ -105,7 +105,7 @@ async fn upload_error_ends_native_body_and_reaps_guest() {
 async fn large_echo_reports_fuel_exhaustion() {
     use wasmtime::Store;
     use wasmtime_wasi_http::{
-        WasiHttpCtx, WasiHttpView,
+        WasiHttpView,
         p2::bindings::{Proxy, http::types},
     };
 
@@ -120,22 +120,9 @@ async fn large_echo_reports_fuel_exhaustion() {
         directory.path(),
     )
     .unwrap();
-    let mut wasi = wasmtime_wasi::WasiCtx::builder().build();
-    *wasi.filesystem() = lib.filesystem.clone();
     let mut store = Store::new(
         &lib.runtime.engine,
-        StoreData {
-            caller_service: None,
-            commands: std::sync::Arc::default(),
-            table: wasmtime::component::ResourceTable::new(),
-            wasi,
-            http: WasiHttpCtx::new(),
-            memory: StoreLimits::default(),
-            outgoing: Outgoing::Denied,
-            local: authority("alice.dhttp.net"),
-            remote: None,
-            sqlite_locks: Default::default(),
-        },
+        StoreData::for_lib(&lib, Outgoing::Denied, authority("alice.dhttp.net"), None).unwrap(),
     );
     store.limiter(|data| &mut data.memory);
     store.set_epoch_deadline(1);
