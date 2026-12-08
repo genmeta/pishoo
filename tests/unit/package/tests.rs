@@ -20,3 +20,21 @@ pub(crate) use packages::{package_component, package_fixture, publisher};
 mod pkg;
 #[path = "tests/updates.rs"]
 mod updates;
+
+pub(crate) fn install_fixture_packages(
+    profile: &crate::identity::IdentityProfile,
+    packages: &[(String, Vec<u8>)],
+    sandbox: &mut crate::sandbox::Sandbox,
+) -> crate::Result<()> {
+    let fixtures: Vec<_> = packages
+        .iter()
+        .cloned()
+        .map(|package| {
+            let mut fixture = packages::with_proof(package);
+            fixture.2["_requested"] = true.into();
+            fixture
+        })
+        .collect();
+    install::install_packages(profile, &fixtures, sandbox)?;
+    Ok(())
+}
