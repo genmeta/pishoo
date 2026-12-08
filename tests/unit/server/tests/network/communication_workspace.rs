@@ -5,6 +5,7 @@
 //! server at its printed backend port and set VITE_PISHOO_IDENTITY to the matching full name.
 use std::path::Path;
 
+use axum::response::IntoResponse;
 use serde_json::{Value, json};
 
 use super::*;
@@ -120,7 +121,9 @@ async fn communication_workspace_two_identities() {
         std::fs::read(root.path().join("ca.der")).unwrap(),
     )])
     .unwrap();
-    let socket = qprotocol::Dock::global().ephemeral_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+    let socket = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+        .unwrap();
     let address = EndpointAddr::direct(socket.socket().address());
 
     qdns::NameService::add(Arc::new(PeerResolver(address)));
@@ -164,13 +167,16 @@ async fn communication_workspace_two_identities() {
                     (
                         names
                             .iter()
-                            .find(|(_, name)| *name != endpoint.name())
+                            .find(|(_, name)| Some(*name) != endpoint.name())
                             .unwrap()
                             .1,
                         path,
                     )
                 } else {
-                    (endpoint.name(), target)
+                    (
+                        endpoint.name().expect("fixture endpoint has a name"),
+                        target,
+                    )
                 };
                 // Bridge the HTTP transport only. The receiving Pishoo evaluates
                 // forwarded intentions, credentials and the actual Workspace HEAD.
@@ -192,8 +198,13 @@ async fn communication_workspace_two_identities() {
                     let bytes = axum::body::to_bytes(body, 20 * 1024 * 1024)
                         .await
                         .map_err(std::io::Error::other)?;
-                    let mut res = endpoint.send(http::Request::from_parts(parts, http_body_util::Full::new(bytes)))
-                        .await?.map(AxumBody::new);
+                    let mut res = endpoint
+                        .send(http::Request::from_parts(
+                            parts,
+                            http_body_util::Full::new(bytes),
+                        ))
+                        .await?
+                        .map(AxumBody::new);
                     *res.version_mut() = http::Version::HTTP_11;
                     Ok::<_, crate::Error>(res)
                 }
@@ -223,24 +234,14 @@ async fn communication_workspace_two_identities() {
         eprintln!("{short} browser backend ready on 127.0.0.1:{port}");
         servers.push(server);
     }
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
-    let interrupt = tokio::signal::ctrl_c();
-    tokio::pin!(interrupt);
     let lifetime = std::env::var("PISHOO_WORKSPACE_FIXTURE_SECONDS").map_or(1200, |value| {
         value
             .parse::<u64>()
             .expect("fixture lifetime is in seconds")
     });
-    let finish = tokio::time::sleep(Duration::from_secs(lifetime));
-    tokio::pin!(finish);
-    loop {
-        tokio::select! {
-            _ = &mut finish => break,
-            _ = &mut interrupt => break,
-            _ = tick.tick() => for server in &servers {
-                crate::contact::contact_jobs(&server.profile, &server.endpoint, &server.access, &server.contact_db).await.unwrap();
-            }
-        }
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(lifetime)) => {}
+        _ = tokio::signal::ctrl_c() => {}
     }
     for mut server in servers {
         server.close().await.unwrap();

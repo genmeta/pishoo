@@ -22,6 +22,9 @@ async fn load_server(profile: IdentityProfile, runtime: Arc<WasmRuntime>) -> Res
     .await
 }
 
+#[path = "network/communication_workspace.rs"]
+mod communication_workspace;
+
 #[path = "network/transport.rs"]
 mod transport;
 
