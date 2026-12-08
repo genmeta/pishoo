@@ -34,7 +34,7 @@ fn install_services(artifacts: &Path, profile: &IdentityProfile, runtime: Arc<Wa
         use std::io::Read;
 
         use sha2::Digest;
-        for (name, version) in [("introduction", "0.1.6"), ("workspace", "0.3.18")] {
+        for (name, version) in [("introduction", "0.1.6"), ("workspace", "0.4.0")] {
             let path = Path::new(&directory).join(format!("{name}-{version}.waz"));
             let bytes = std::fs::read(&path).unwrap();
             let hash = format!("{:x}", sha2::Sha256::digest(&bytes));
