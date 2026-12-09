@@ -16,7 +16,10 @@ pub(super) struct Receipt {
     pub valid_before: Option<i64>,
 }
 
-fn receipt(target: &str, response: (StatusCode, Value, String)) -> Result<Receipt> {
+fn receipt(
+    identity: (&str, Option<&str>),
+    response: (StatusCode, Value, String),
+) -> Result<Receipt> {
     let (status, body, subject) = response;
     if !matches!(
         status,
@@ -31,7 +34,8 @@ fn receipt(target: &str, response: (StatusCode, Value, String)) -> Result<Receip
             format!("remote contact application returned {status}"),
         ));
     }
-    if body["name"] != target || body["subject_id"] != subject {
+    let (name, body_subject) = identity;
+    if body["name"] != name || body["subject_id"] != body_subject.unwrap_or(&subject) {
         return Err(Failure(
             StatusCode::BAD_GATEWAY,
             "invalid contact application receipt".into(),
@@ -122,7 +126,7 @@ async fn send_with<F: Future<Output = Result<PeerResponse>>>(
                 "invalid released contact application receipt".into(),
             ));
         }
-        let receipt = receipt(target, response)?;
+        let receipt = receipt((target, None), response)?;
         match receipt.status {
             "rejected" => Err(Failure(
                 StatusCode::FORBIDDEN,
@@ -149,9 +153,16 @@ pub(super) async fn decision(
     target: &str,
     subject: &str,
 ) -> Result<Receipt> {
+    #[cfg(feature = "compat-wire")]
+    let applicant = endpoint
+        .local_authority()
+        .map_err(Error::from)?
+        .ok_or(Error::MissingHandshake)?;
+    #[cfg(feature = "compat-wire")]
+    let applicant_subject = crate::routes::agents::subject(&applicant)?;
     decision_with(
         #[cfg(feature = "compat-wire")]
-        endpoint.name().ok_or(Error::MissingHandshake)?,
+        (applicant.name(), &applicant_subject),
         target,
         subject,
         |request| exchange(endpoint, target, request),
@@ -160,29 +171,36 @@ pub(super) async fn decision(
 }
 
 async fn decision_with<F: Future<Output = Result<PeerResponse>>>(
-    #[cfg(feature = "compat-wire")] name: &str,
+    #[cfg(feature = "compat-wire")] applicant: (&str, &str),
     target: &str,
     subject: &str,
     exchange: impl Fn(Request) -> F,
 ) -> Result<Receipt> {
     let path = "/std/contact";
     #[cfg(feature = "compat-wire")]
-    let (owned_path, owned_subject) = {
+    let (owned_path, owned_subject, identity) = {
         let (released, subject) = peer_protocol(&exchange, target, Some(subject)).await?;
-        let path = if released {
+        if released {
             let query = form_urlencoded::Serializer::new(String::new())
-                .append_pair("name", name)
+                .append_pair("name", applicant.0)
                 .finish();
-            format!("{path}?{query}")
+            // The released self-contact view describes the authenticated
+            // applicant. The pinned transport still authenticates the recipient.
+            (
+                format!("{path}?{query}"),
+                subject,
+                (applicant.0, Some(applicant.1)),
+            )
         } else {
-            path.to_owned()
-        };
-        (path, subject)
+            (path.to_owned(), subject, (target, None))
+        }
     };
     #[cfg(feature = "compat-wire")]
     let (path, subject) = (owned_path.as_str(), owned_subject.as_str());
+    #[cfg(not(feature = "compat-wire"))]
+    let identity = (target, None);
     let response = request(&exchange, target, Method::GET, path, None, Some(subject)).await?;
-    receipt(target, receipt_body(response).await?)
+    receipt(identity, receipt_body(response).await?)
 }
 
 #[cfg(feature = "compat-wire")]

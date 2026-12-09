@@ -134,7 +134,7 @@ async fn submit(peer: &Peer, subject: Option<&str>) -> Result<Receipt> {
 async fn decide(peer: &Peer) -> Result<Receipt> {
     decision_with(
         #[cfg(feature = "compat-wire")]
-        LOCAL,
+        (LOCAL, OTHER_SUBJECT),
         TARGET,
         SUBJECT,
         |request| peer.respond(request),
@@ -208,7 +208,9 @@ async fn released_contact_delivery_uses_collection_post_and_applicant_query() {
         "/std/contact?name=alice.dhttp.net",
         Some(SUBJECT),
     );
-    decision.body["status"] = "denied".into();
+    decision.body["name"] = LOCAL.into();
+    decision.body["subject_id"] = OTHER_SUBJECT.into();
+    decision.body["status"] = "active".into();
     let peer = Peer::new([
         Step::catalog("/std/acl/permission/list", None, StatusCode::FORBIDDEN),
         Step::catalog("/std/acl/permissions", Some(SUBJECT), StatusCode::OK),
@@ -222,8 +224,38 @@ async fn released_contact_delivery_uses_collection_post_and_applicant_query() {
         decision,
     ]);
     assert_eq!(submit(&peer, None).await.unwrap().status, "recipient");
-    assert_eq!(decide(&peer).await.unwrap().status, "rejected");
+    let approved = decide(&peer).await.unwrap();
+    assert_eq!(approved.status, "active");
+    assert_eq!(approved.subject, SUBJECT);
     peer.done();
+}
+
+#[cfg(feature = "compat-wire")]
+#[tokio::test]
+async fn released_contact_decision_requires_the_applicant_identity() {
+    for (name, subject) in [(TARGET, OTHER_SUBJECT), (LOCAL, SUBJECT)] {
+        let peer = Peer::new([
+            Step::catalog(
+                "/std/acl/permission/list",
+                Some(SUBJECT),
+                StatusCode::FORBIDDEN,
+            ),
+            Step::catalog("/std/acl/permissions", Some(SUBJECT), StatusCode::OK),
+            Step {
+                body: json!({"name": name, "subject_id": subject, "status": "active"}),
+                ..Step::contact(
+                    Method::GET,
+                    "/std/contact?name=alice.dhttp.net",
+                    Some(SUBJECT),
+                )
+            },
+        ]);
+        assert_eq!(
+            decide(&peer).await.err().unwrap().0,
+            StatusCode::BAD_GATEWAY
+        );
+        peer.done();
+    }
 }
 
 #[cfg(feature = "compat-wire")]
