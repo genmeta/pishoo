@@ -488,7 +488,8 @@ async fn released_v8_message_native_index_and_body_are_imported_before_guest_exe
     assert_eq!(
         content,
         json!({"file_id":id,"name":"name.txt","media_type":"text/plain","size":bytes.len(),
-        "sha256":format!("{:x}",Sha256::digest(bytes)),"source":"alice.dhttp.net","source_sid":"a".repeat(64)})
+        "sha256":format!("{:x}",Sha256::digest(bytes)),"source":"alice.dhttp.net","source_sid":"a".repeat(64),
+        "released_wire":old.to_string()})
     );
     assert!(
         volume
