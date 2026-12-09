@@ -167,7 +167,7 @@ async fn decision_with<F: Future<Output = Result<PeerResponse>>>(
 ) -> Result<Receipt> {
     let path = "/std/contact";
     #[cfg(feature = "compat-wire")]
-    let (path, subject) = {
+    let (owned_path, owned_subject) = {
         let (released, subject) = peer_protocol(&exchange, target, Some(subject)).await?;
         let path = if released {
             let query = form_urlencoded::Serializer::new(String::new())
@@ -179,15 +179,9 @@ async fn decision_with<F: Future<Output = Result<PeerResponse>>>(
         };
         (path, subject)
     };
-    let response = request(
-        &exchange,
-        target,
-        Method::GET,
-        path.as_ref(),
-        None,
-        Some(subject.as_ref()),
-    )
-    .await?;
+    #[cfg(feature = "compat-wire")]
+    let (path, subject) = (owned_path.as_str(), owned_subject.as_str());
+    let response = request(&exchange, target, Method::GET, path, None, Some(subject)).await?;
     receipt(target, receipt_body(response).await?)
 }
 
