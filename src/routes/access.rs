@@ -1,15 +1,71 @@
 use std::sync::Arc;
 
 use access_control::{
-    AccessService, Action, AuthResult, Headers, PendingReviewResponse, SubjectId, Visitor,
+    AccessService, Action, AuthResult, Grantee, Headers, PendingReviewResponse, SubjectId, Visitor,
 };
 use axum::{
     Router,
     response::{IntoResponse, Response},
 };
-use http::StatusCode;
+use http::{Method, StatusCode};
 
+use super::resource::{GROUP, MESSAGE, conversation, identity_segment};
 use crate::Error;
+
+fn local_authority(request: &axum::extract::Request) -> Option<&dhttp::LocalAuthority> {
+    request
+        .extensions()
+        .get::<dhttp::HandshakeSummary>()
+        .and_then(|handshake| handshake.local.as_ref())
+        .or_else(|| request.extensions().get::<dhttp::LocalAuthority>())
+}
+
+fn owner_subject(local: &dhttp::LocalAuthority, visitor: &Visitor) -> Option<SubjectId> {
+    let ski = dhttp_identity::identity::extract_dhttp_subject_key_identifier(local.certificates())
+        .ok()?;
+    (visitor.name() == local.name() && visitor.subject_id().as_str() == ski.owner_hash().as_str())
+        .then(|| visitor.subject_id().clone())
+}
+
+fn group_acl_rule(local: &str, mutation: &Method, tail: &str) -> Option<()> {
+    let local_short = identity_segment(local, &[]).ok()?;
+    let (grantee, tail) = tail.split_once('/')?;
+    let Grantee::One(grantee) = grantee.parse().ok()? else {
+        return None;
+    };
+    let grantee_short = identity_segment(&grantee, &[]).ok()?;
+    if grantee != format!("{grantee_short}.dhttp.net") || grantee_short == local_short {
+        return None;
+    }
+
+    let (method, resource) = tail.split_at(tail.find('/')?);
+    let access_control::Method::Specified(rule_method) = method.parse().ok()? else {
+        return None;
+    };
+    let (is_group, tail) = [GROUP, MESSAGE].into_iter().find_map(|base| {
+        let tail = resource.strip_prefix(base)?.strip_prefix('/')?;
+        Some((base == GROUP, tail))
+    })?;
+    let (group, suffix) = tail.split_once('/').unwrap_or((tail, ""));
+    let (owner, _) = group.split_once("~%23")?;
+    if owner != local_short || conversation(group, &[]).ok()? != group {
+        return None;
+    }
+
+    let allowed = match (is_group, rule_method, suffix) {
+        (true, Method::GET, "")
+        | (true, Method::HEAD, "avatar")
+        | (false, Method::GET | Method::POST, "")
+        | (false, Method::HEAD, "file") => true,
+        (true, Method::GET, "member") => mutation == Method::DELETE,
+        (true, Method::PATCH, suffix) => {
+            suffix.strip_prefix("member/")
+                == Some(identity_segment(&grantee, &["list"]).ok()?.as_str())
+        }
+        _ => false,
+    };
+    allowed.then_some(())
+}
 
 // Authorization failures must not outlive the policy decision in a cache.
 // Successful guest/proxy responses retain their own cache semantics.
@@ -131,6 +187,48 @@ pub(crate) async fn authorize(
             .is_some_and(|name| !name.is_empty() && name != "list" && !name.contains('/'))
     {
         return next.run(request).await;
+    }
+    if matches!(*request.method(), Method::PUT | Method::DELETE)
+        && let Some(tail) = request.uri().path().strip_prefix("/std/acl/rule/")
+    {
+        let Some((local, visitor)) = local_authority(&request).zip(visitor.as_ref()) else {
+            return reject(Error::Denied);
+        };
+        let is_owner = owner_subject(local, visitor).is_some();
+        if service.is_some() || !is_owner {
+            if probe
+                || request.uri().query().is_some()
+                || !service.is_some_and(|lib| {
+                    lib.id.split_once('/').is_some_and(|(author, name)| {
+                        crate::package::is_standard_author(author) && name == "std/comm/group"
+                    })
+                })
+                || group_acl_rule(local.name(), request.method(), tail).is_none()
+            {
+                return reject(Error::Denied);
+            }
+            if is_owner {
+                return next.run(request).await;
+            }
+            let Some(appointment) = request
+                .extensions()
+                .get::<super::signatures::Verified>()
+                .and_then(|proof| proof.0["appointment_id"].as_str())
+            else {
+                return reject(Error::Denied);
+            };
+            let Some(profile) = request
+                .extensions()
+                .get::<crate::identity::IdentityProfile>()
+            else {
+                return reject(Error::Denied);
+            };
+            return match super::signatures::appointment_active(profile, appointment) {
+                Ok(true) => next.run(request).await,
+                Ok(false) => reject(Error::Denied),
+                Err(error) => reject(error),
+            };
+        }
     }
     let standard_read = service.is_some_and(|lib| standard(&lib.id))
         && request.method() == http::Method::GET
@@ -307,21 +405,10 @@ pub(crate) async fn authorize(
             .into_response();
     }
     let owner_subject = if app_head {
-        let authority = request
-            .extensions()
-            .get::<dhttp::HandshakeSummary>()
-            .and_then(|handshake| handshake.local.as_ref())
-            .or_else(|| request.extensions().get::<dhttp::LocalAuthority>());
-        authority.zip(visitor.as_ref()).and_then(|(local, caller)| {
-            let ski = dhttp_identity::identity::extract_dhttp_subject_key_identifier(
-                local.certificates(),
-            )
-            .ok()?;
-            (caller.name() == local.name()
-                && caller.subject_id().as_str() == ski.owner_hash().as_str())
-            .then(|| http::HeaderValue::from_str(ski.owner_hash().as_str()).ok())
-            .flatten()
-        })
+        local_authority(&request)
+            .zip(visitor.as_ref())
+            .and_then(|(local, visitor)| owner_subject(local, visitor))
+            .and_then(|subject| http::HeaderValue::from_str(subject.as_str()).ok())
     } else {
         None
     };

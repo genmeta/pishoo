@@ -213,3 +213,55 @@ pub fn generate_with_owner(root: &Path, names: &[(&str, &str)], owner: Option<(&
         }
     }
 }
+
+// RemoteAuthority has no public constructor: obtain it through the real,
+// certificate- and OCSP-verified TLS handshake, without changing qtls.
+pub(crate) fn remote_authority(
+    client: &dhttp::LocalAuthority,
+    server: &dhttp::LocalAuthority,
+) -> dhttp::RemoteAuthority {
+    let provider = std::sync::Arc::new(qtls::default_provider());
+    let client_tls = qtls::TlsClient::new(qtls::ClientTlsConfig {
+        provider: provider.clone(),
+        alpn: vec![b"h3".to_vec()],
+        authority: Some(client.clone()),
+        resumption: qtls::ClientResumptionConfig::Disabled,
+        limits: qtls::TlsLimits::default(),
+    })
+    .unwrap();
+    let server_tls = qtls::TlsServer::new(qtls::ServerTlsConfig {
+        provider,
+        alpn: vec![b"h3".to_vec()],
+        authority: server.clone(),
+        resumption: qtls::ServerResumptionConfig::Disabled,
+        limits: qtls::TlsLimits::default(),
+    })
+    .unwrap();
+    let mut client = client_tls
+        .start(qtls::ClientStart {
+            server_name: qtls::ServerName::try_from(server.name().to_owned()).unwrap(),
+            quic_version: qtls::QuicVersion::V1,
+            local_transport_parameters: bytes::Bytes::new(),
+        })
+        .unwrap();
+    let mut server = server_tls
+        .start(qtls::QuicVersion::V1, bytes::Bytes::new())
+        .unwrap();
+    for _ in 0..16 {
+        while let Some(event) = client.next_event() {
+            if let qtls::TlsEvent::WriteCrypto { epoch, bytes } = event {
+                server.receive_crypto(epoch, &bytes).unwrap();
+            }
+        }
+        while let Some(event) = server.next_event() {
+            match event {
+                qtls::TlsEvent::WriteCrypto { epoch, bytes } => {
+                    client.receive_crypto(epoch, &bytes).unwrap()
+                }
+                qtls::TlsEvent::HandshakeComplete(summary) => return summary.remote.unwrap(),
+                _ => (),
+            }
+        }
+    }
+    panic!("verified TLS handshake did not complete");
+}

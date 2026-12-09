@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 type Access = State<Arc<AccessService>>;
+type Service = Option<Extension<Arc<crate::sandbox::Lib>>>;
 
 struct Failure(StatusCode, String);
 
@@ -81,25 +82,35 @@ struct Rule {
 async fn set_root_rule(
     State(access): Access,
     Path((grantee, method)): Path<(String, String)>,
+    service: Service,
     Json(rule): Json<Rule>,
 ) -> Result<StatusCode> {
-    write_rule(&access, &grantee, &method, "/", Some(rule)).await
+    write_rule(&access, &grantee, &method, "/", service, Some(rule)).await
 }
 
 async fn delete_root_rule(
     State(access): Access,
     Path((grantee, method)): Path<(String, String)>,
 ) -> Result<StatusCode> {
-    write_rule(&access, &grantee, &method, "/", None).await
+    write_rule(&access, &grantee, &method, "/", None, None).await
 }
 
 async fn set_rule(
     State(access): Access,
     Path((grantee, method, _)): Path<(String, String, String)>,
     uri: http::Uri,
+    service: Service,
     Json(rule): Json<Rule>,
 ) -> Result<StatusCode> {
-    write_rule(&access, &grantee, &method, resource(&uri)?, Some(rule)).await
+    write_rule(
+        &access,
+        &grantee,
+        &method,
+        resource(&uri)?,
+        service,
+        Some(rule),
+    )
+    .await
 }
 
 async fn delete_rule(
@@ -107,7 +118,7 @@ async fn delete_rule(
     Path((grantee, method, _)): Path<(String, String, String)>,
     uri: http::Uri,
 ) -> Result<StatusCode> {
-    write_rule(&access, &grantee, &method, resource(&uri)?, None).await
+    write_rule(&access, &grantee, &method, resource(&uri)?, None, None).await
 }
 
 fn resource(uri: &http::Uri) -> Result<&str> {
@@ -123,6 +134,7 @@ async fn write_rule(
     grantee: &str,
     method: &str,
     resource: &str,
+    service: Service,
     rule: Option<Rule>,
 ) -> Result<StatusCode> {
     let grantee = grantee
@@ -136,6 +148,12 @@ async fn write_rule(
             .effect
             .parse::<Effect>()
             .map_err(access_control::Error::from)?;
+        if service.is_some() && effect != Effect::Allow {
+            return Err(Failure(
+                StatusCode::FORBIDDEN,
+                "service rules must allow".into(),
+            ));
+        }
         access.set_rule(method, resource, effect, grantee).await?;
     } else {
         access.remove_rule(method, resource, grantee).await?;
