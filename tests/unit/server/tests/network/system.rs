@@ -32,9 +32,19 @@ async fn device_admin_registration_and_authorization_over_h3() {
     let database = crate::system::open(&home).unwrap();
     let runtime = Arc::new(WasmRuntime::new().unwrap());
     let (commands, _receiver) = tokio::sync::mpsc::channel(8);
+    let receiver = profile(home.as_path(), "receiver");
+    load_server_config(&receiver).unwrap();
+    rusqlite::Connection::open(receiver.join(crate::setup::IDENTITY_DATABASE))
+        .unwrap()
+        .execute_batch(
+            "PRAGMA user_version = 1;
+             UPDATE access_rule SET api='/std/acl/permissions'
+             WHERE method='GET' AND api='/std/acl/permission/list';",
+        )
+        .unwrap();
     let mut server = Server::load(
-        profile(home.as_path(), "receiver"),
-        load_server_config(&profile(home.as_path(), "receiver")).unwrap(),
+        receiver.clone(),
+        load_server_config(&receiver).unwrap(),
         runtime,
         crate::system::router(
             home.clone(),
@@ -82,16 +92,6 @@ async fn device_admin_registration_and_authorization_over_h3() {
         status
     };
     assert_eq!(get(alice.clone()).await, StatusCode::FORBIDDEN);
-    server
-        .access
-        .set_rule(
-            access_control::Method::Specified(Method::GET),
-            "/std/acl/permission/list",
-            access_control::Effect::Allow,
-            access_control::Grantee::Named,
-        )
-        .await
-        .unwrap();
     let catalog = |client: dhttp::Endpoint| async move {
         let response = client
             .get(

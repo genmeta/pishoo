@@ -15,7 +15,7 @@ fn identity_schema_enables_wal_and_readers_keep_their_snapshot_during_writes() {
     let mut reader = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let writer = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     for (pragma, expected) in [
-        ("user_version", 1),
+        ("user_version", 4),
         ("foreign_keys", 1),
         ("busy_timeout", 3000),
     ] {
@@ -94,6 +94,168 @@ fn old_db(profile: &IdentityProfile, name: &str, sql: &str) -> Connection {
 }
 
 #[test]
+fn catalog_migration_preserves_modern_rules_and_runs_once() {
+    let (_root, profile) = profile();
+    initialize_config(&profile).unwrap();
+    let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    let old = "/std/acl/permissions";
+    let new = "/std/acl/permission/list";
+    db.execute_batch(
+        "PRAGMA user_version = 1;
+         DELETE FROM access_rule;
+         INSERT INTO access_rule VALUES
+         (1,'*?','GET','/std/acl/permissions','allow',1,2),
+         (2,'**','GET','/std/acl/permission/list','deny',3,4),
+         (3,'alice.dhttp.net','GET','/std/acl/permissions','allow',1,2),
+         (4,'alice.dhttp.net','GET','/std/acl/permission/list','deny',3,4),
+         (5,'bob.dhttp.net','GET','/std/acl/permissions','deny',1,2),
+         (6,'bob.dhttp.net','PUT','/std/acl/permissions','allow',1,2),
+         (7,'bob.dhttp.net','GET','/std/acl/permissions/other','allow',1,2);
+         INSERT INTO access_review
+           (id,visitor,visitor_sid,method,api,stage,reason,expired_after,created_at,updated_at)
+         VALUES
+           (1,'alice.dhttp.net',printf('%064x',1),'GET','/std/acl/permissions','pending','old',9,1,2),
+           (2,'alice.dhttp.net',printf('%064x',1),'GET','/std/acl/permission/list','pending','new',9,3,4),
+           (3,'bob.dhttp.net',printf('%064x',2),'GET','/std/acl/permissions','allowed','old',9,1,2);",
+    )
+    .unwrap();
+
+    initialize_config(&profile).unwrap();
+    assert_eq!(schema_version(&db).unwrap(), 4);
+    let rule = |id| {
+        db.query_row(
+            "SELECT api,effect,created_at,updated_at FROM access_rule WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(rule(1), (old.to_owned(), "allow".to_owned(), 1, 2));
+    assert_eq!(rule(2), (new.to_owned(), "deny".to_owned(), 3, 4));
+    assert_eq!(rule(3), (old.to_owned(), "allow".to_owned(), 1, 2));
+    assert_eq!(rule(4), (new.to_owned(), "deny".to_owned(), 3, 4));
+    assert_eq!(rule(5), (new.to_owned(), "deny".to_owned(), 1, 2));
+    assert_eq!(rule(6), (old.to_owned(), "allow".to_owned(), 1, 2));
+    assert_eq!(rule(7).0, format!("{old}/other"));
+
+    let review = |id| {
+        db.query_row(
+            "SELECT api,stage,visitor_sid FROM access_review WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        review(1),
+        (old.to_owned(), "pending".to_owned(), format!("{:064x}", 1))
+    );
+    assert_eq!(
+        review(2),
+        (new.to_owned(), "pending".to_owned(), format!("{:064x}", 1))
+    );
+    assert_eq!(
+        review(3),
+        (new.to_owned(), "allowed".to_owned(), format!("{:064x}", 2))
+    );
+
+    db.execute("DELETE FROM access_rule WHERE api=?1", [new])
+        .unwrap();
+    initialize_config(&profile).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM access_rule WHERE api=?1",
+            [new],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn contact_status_migration_preserves_saved_relationships() {
+    let (_root, profile) = profile();
+    initialize_config(&profile).unwrap();
+    let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    db.execute_batch(
+        "CREATE TABLE contact_v2 AS
+           SELECT name,subject_id,alias,description,status,requests_json,offers_json,
+                  expired_after,created_at,updated_at FROM contact;
+         DROP TABLE contact;
+         ALTER TABLE contact_v2 RENAME TO contact;
+         INSERT INTO contact VALUES
+           ('alice.dhttp.net',printf('%064x',1),'Alice','hello','pending','{}','{}',456,123,345),
+           ('bob.dhttp.net',printf('%064x',2),'Bob','','active','{}','{}',NULL,123,345);
+         PRAGMA user_version=2;",
+    )
+    .unwrap();
+
+    initialize_config(&profile).unwrap();
+    let read =
+        |name| {
+            db.query_row(
+        "SELECT status,alias,description,expired_after,updated_at FROM contact WHERE name=?1",
+        [name],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+            row.get::<_, Option<i64>>(3)?, row.get::<_, i64>(4)?)),
+    ).unwrap()
+        };
+    assert_eq!(schema_version(&db).unwrap(), 4);
+    assert_eq!(
+        read("alice.dhttp.net"),
+        (
+            "applicant".into(),
+            "Alice".into(),
+            "hello".into(),
+            Some(456),
+            345
+        )
+    );
+    assert_eq!(
+        read("bob.dhttp.net"),
+        ("active".into(), "Bob".into(), "".into(), None, 345)
+    );
+}
+
+#[test]
+fn contact_migration_removes_application_ids_without_changing_contact_state() {
+    let (_root, profile) = profile();
+    initialize_config(&profile).unwrap();
+    let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    db.execute_batch(
+        "ALTER TABLE contact ADD COLUMN application_id TEXT CHECK (length(application_id) = 64);
+         INSERT INTO contact (name,subject_id,status,expired_after,created_at,updated_at,application_id)
+         VALUES ('alice.dhttp.net',printf('%064x',1),'recipient',456,123,345,printf('%064x',2));
+         PRAGMA user_version = 3;",
+    ).unwrap();
+    initialize_config(&profile).unwrap();
+    assert_eq!(schema_version(&db).unwrap(), 4);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM pragma_table_info('contact') WHERE name='application_id'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT status,expired_after,updated_at FROM contact WHERE name='alice.dhttp.net'",
+            [],
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?
+            ))
+        )
+        .unwrap(),
+        ("recipient".into(), 456, 345)
+    );
+}
+
+#[test]
 fn released_outbound_only_contact_database_is_archived() {
     let (_root, profile) = profile();
     old_db(
@@ -145,7 +307,9 @@ fn legacy_identity_imports_active_packages_and_acl_once_then_archives_the_four_d
          CREATE TABLE contacts(name,subject_id,alias,description,status,requests,offers,expired_after,created_at,updated_at);
          CREATE TABLE access_rules(id,grantee,method,api,effect,created_at,updated_at);
          CREATE TABLE access_reviews(id,request_id,visitor,visitor_sid,method,api,stage,reason,expired_after,created_at,updated_at,remember,decided_at,grant_expires_at,consumed_at,invalidated_at);
-         INSERT INTO access_rules VALUES (1,'alice.dhttp.net','POST','/notes','allow',1,2);");
+         INSERT INTO access_rules VALUES
+           (1,'alice.dhttp.net','POST','/notes','allow',1,2),
+           (2,'*?','GET','/std/acl/permissions/','allow',3,4);");
     let sid = "a".repeat(64);
     access.execute("INSERT INTO contacts VALUES ('alice.dhttp.net',?1,'Alice','member',2,'{}','{}',999,1,2)", [sid.as_bytes()]).unwrap();
     for group in ["alice~#general", "alice~#project"] {
@@ -260,7 +424,21 @@ fn legacy_identity_imports_active_packages_and_acl_once_then_archives_the_four_d
         db.query_row("SELECT count(*) FROM access_rule", [], |row| row
             .get::<_, i64>(0))
             .unwrap(),
-        1
+        2
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT grantee,method,api,effect FROM access_rule WHERE id=2",
+            [],
+            |r| { Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)) }
+        )
+        .unwrap(),
+        (
+            "*?".to_owned(),
+            "GET".to_owned(),
+            "/std/acl/permission/list".to_owned(),
+            "allow".to_owned()
+        )
     );
     assert!(
         db.prepare("SELECT * FROM outbound_contact_request")

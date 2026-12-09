@@ -71,7 +71,7 @@ fn persistent_config_connection_reads_external_commits_and_ends_each_transaction
         writer
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        1
+        2
     );
 }
 
@@ -825,7 +825,7 @@ fn unknown_versions_are_rejected_without_mutation_or_split_registries() {
 }
 
 #[test]
-fn local_configuration_initializes_v1_and_preserves_data_on_repeat() {
+fn local_configuration_initializes_and_preserves_data_on_repeat() {
     let root = tempfile::tempdir().unwrap();
     let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
     assert!(crate::configure(&profile, None, false).is_err());
@@ -860,7 +860,7 @@ fn local_configuration_initializes_v1_and_preserves_data_on_repeat() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        1
+        2
     );
     drop(db);
     let mut names = std::fs::read_dir(profile.join(".volume/sys"))

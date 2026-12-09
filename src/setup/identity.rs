@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use rustix::fs::{FlockOperation, Mode, OFlags};
 
 use crate::{Error, Result, identity::IdentityProfile};
@@ -15,6 +15,20 @@ mod runtime;
 
 pub(crate) const IDENTITY_DATABASE: &str = ".volume/sys/database";
 pub(crate) const LEGACY_SETTING: &str = ".volume/sys/setting/database";
+const SCHEMA_VERSION: i64 = 4;
+const V2_PERMISSION_CATALOG: &str = include_str!("sql/migrations/v2_permission_catalog.sql");
+const V3_CONTACT_APPLICATION_STATUS: &str =
+    include_str!("sql/migrations/v3_contact_application_status.sql");
+const V4_CONTACT_WITHOUT_APPLICATION_ID: &str =
+    include_str!("sql/migrations/v4_contact_without_application_id.sql");
+
+pub(super) fn has_host_config(profile: &IdentityProfile) -> Result<bool> {
+    // The old config.db marker enables initialization of a disabled database.
+    // Its contents are left on disk, outside the released settings migration.
+    Ok(profile.join(IDENTITY_DATABASE).try_exists()?
+        || profile.join(LEGACY_SETTING).try_exists()?
+        || profile.join("db/config.db").try_exists()?)
+}
 
 pub(super) fn has_host_config(profile: &IdentityProfile) -> Result<bool> {
     // The old config.db marker enables initialization of a disabled database.
@@ -33,7 +47,23 @@ pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
     let root = real_directory(profile.path())?;
     rustix::fs::flock(&root, FlockOperation::LockExclusive).map_err(std::io::Error::from)?;
     if database.try_exists()? {
-        open_config(profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let conn = connect_config(profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let version = schema_version(&conn)?;
+        if matches!(version, 1..=3) {
+            drop(conn);
+            let mut conn = connect_config(profile, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if version == 1 {
+                tx.execute_batch(V2_PERMISSION_CATALOG)?;
+            }
+            if version <= 2 {
+                tx.execute_batch(V3_CONTACT_APPLICATION_STATUS)?;
+            }
+            tx.execute_batch(V4_CONTACT_WITHOUT_APPLICATION_ID)?;
+            tx.commit()?;
+        } else {
+            require_version(&conn)?;
+        }
         return finish_legacy_migration(profile, &root, database.parent().unwrap());
     }
 
@@ -65,6 +95,8 @@ pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
     tx.execute_batch(include_str!("sql/identity.sql"))?;
     if legacy {
         migration::import(sys, &tx)?;
+        tx.execute_batch(V2_PERMISSION_CATALOG)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     } else {
         tx.execute_batch(
             "INSERT INTO access_rule (grantee,method,api,effect,created_at,updated_at) VALUES
@@ -131,20 +163,29 @@ fn finish_legacy_migration(profile: &IdentityProfile, root: &File, sys: &Path) -
 }
 
 pub(crate) fn open_config(profile: &IdentityProfile, flags: OpenFlags) -> Result<Connection> {
+    let conn = connect_config(profile, flags)?;
+    require_version(&conn)?;
+    Ok(conn)
+}
+
+fn connect_config(profile: &IdentityProfile, flags: OpenFlags) -> Result<Connection> {
     for relative in [".volume", ".volume/sys"] {
         real_directory(&profile.join(relative))?;
     }
     let sys = real_directory(&profile.join(".volume/sys"))?;
     crate::fs::secure_database_files(&sys)?;
     let conn = connect(&profile.join(IDENTITY_DATABASE), flags)?;
-    require_version(&conn)?;
     crate::fs::secure_database_files(&sys)?;
     Ok(conn)
 }
 
-fn require_version(conn: &Connection) -> Result<()> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != 1 {
+fn schema_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
+}
+
+pub(super) fn require_version(conn: &Connection) -> Result<()> {
+    let version = schema_version(conn)?;
+    if version != SCHEMA_VERSION {
         return Err(Error::InvalidConfig(format!(
             "unsupported identity database schema {version}"
         )));

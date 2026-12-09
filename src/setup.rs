@@ -87,12 +87,7 @@ pub(crate) fn read_server_config(conn: &mut Connection) -> Result<ServerConfig> 
 }
 
 pub(crate) fn read_config(conn: &Connection) -> Result<ServerConfig> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != 1 {
-        return Err(Error::InvalidConfig(format!(
-            "unsupported schema {version}; reinitialize the identity service (existing data preserved)"
-        )));
-    }
+    identity::require_version(conn)?;
     use rusqlite::OptionalExtension;
     let listen: Option<String> = conn
         .query_row("SELECT value FROM setting WHERE key='listen'", [], |r| {

@@ -47,7 +47,7 @@ fn local_cli_initializes_current_schema_and_preserves_unknown_data() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        1
+        4
     );
     db.pragma_update(None, "user_version", 99).unwrap();
     drop(db);

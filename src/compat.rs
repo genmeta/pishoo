@@ -14,6 +14,7 @@ use crate::{
 pub(crate) struct ContactEnvelope {
     from: String,
     to: String,
+    application_id: Option<String>,
     #[serde(flatten)]
     application: Application,
 }
@@ -37,15 +38,37 @@ pub(crate) async fn incoming_contact(
             "contact envelope identity mismatch".into(),
         ));
     }
-    let (_, value) = apply_contact(&state, &visitor, visitor.name(), input.application).await?;
+    let (_, mut value) = apply_contact(&state, &visitor, visitor.name(), input.application).await?;
+    if value["status"] == "applicant" {
+        value["status"] = "pending".into();
+    }
+    if let Some(id) = input.application_id {
+        value["application_id"] = id.into();
+    }
     Ok((StatusCode::OK, value))
 }
 
-pub(crate) fn outgoing_contact(from: &str, to: &str, mut payload: Value) -> (&'static str, Value) {
+pub(crate) fn outgoing_contact(
+    from: &str,
+    to: &str,
+    mut payload: Value,
+) -> std::result::Result<(&'static str, Value), Failure> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|_| {
+        Failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not create released contact envelope".into(),
+        )
+    })?;
+    payload["application_id"] = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        .into();
     payload["from"] = from.into();
     payload["to"] = to.into();
     payload["class"] = "Human".into();
-    ("/std/contact", payload)
+    Ok(("/std/contact", payload))
 }
 
 /// The released path identifies the provider even when the current OpenAPI

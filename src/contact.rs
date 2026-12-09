@@ -1,5 +1,5 @@
 //! Contact resources and synchronous DHTTP applications.
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use access_control::{AccessService, SubjectId, Visitor};
 use axum::{
@@ -8,7 +8,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use http::StatusCode;
+use futures::{StreamExt, stream};
+use http::{StatusCode, Uri};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -67,8 +68,6 @@ type Result<T> = std::result::Result<T, Failure>;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Application {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    application_id: Option<String>,
     #[serde(default)]
     description: String,
     #[serde(default = "empty_rules")]
@@ -96,9 +95,12 @@ fn explicit_alias<'de, D: serde::Deserializer<'de>>(
 }
 
 const CONTACT_FACT: &str = "SELECT json_object('name',name,'subject_id',subject_id,'alias',alias,
-    'description',description,'status',CASE WHEN status='pending' AND expired_after<=unixepoch()
+    'description',description,'status',CASE WHEN status IN ('applicant','recipient') AND expired_after<=unixepoch()
     THEN 'expired' ELSE status END,'requested_access',json(requests_json),'offers',json(offers_json),
-    'valid_before',expired_after,'created_at',created_at,'updated_at',updated_at) FROM contact";
+    'valid_before',CASE WHEN status IN ('active','rejected') THEN NULL ELSE expired_after END,
+    'created_at',created_at,'updated_at',updated_at) FROM contact";
+
+const APPLICATION_TTL: i64 = 86400;
 
 pub(crate) fn contact_router(
     profile: IdentityProfile,
@@ -110,10 +112,13 @@ pub(crate) fn contact_router(
         endpoint,
         access,
     };
-    let router = Router::new().route("/std/contact/list", get(list)).route(
-        "/std/contact/{name}",
-        get(detail).post(apply).patch(update).delete(remove),
-    );
+    let router = Router::new()
+        .route("/std/contact/list", get(list))
+        .route("/std/contact", get(application_receipt))
+        .route(
+            "/std/contact/{name}",
+            get(detail).post(apply).patch(update).delete(remove),
+        );
     #[cfg(feature = "compat-wire")]
     let router = router.route(
         "/std/contact",
@@ -129,6 +134,7 @@ async fn list(
     Extension(visitor): Extension<Visitor>,
 ) -> Result<Json<Value>> {
     crate::routes::require_owner(&state.endpoint, Some(&visitor))?;
+    refresh_recipients(&state, None).await?;
     let db = open_config(&state.profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut statement = db.prepare(&format!("{CONTACT_FACT} ORDER BY name"))?;
     let rows = statement
@@ -139,6 +145,109 @@ async fn list(
         .map(|row| serde_json::from_str::<Value>(&row).unwrap())
         .collect::<Vec<_>>();
     Ok(Json(json!({"items":contacts})))
+}
+
+async fn application_receipt(
+    State(state): State<Contacts>,
+    Extension(visitor): Extension<Visitor>,
+    service: Option<Extension<Arc<crate::sandbox::Lib>>>,
+    uri: Uri,
+) -> Result<Json<Value>> {
+    if service.is_some() {
+        return Err(Failure(
+            StatusCode::FORBIDDEN,
+            "direct applicant required".into(),
+        ));
+    }
+    if uri.query().is_some() {
+        return Err(Failure(
+            StatusCode::BAD_REQUEST,
+            "unexpected contact query".into(),
+        ));
+    }
+    let owner = state
+        .endpoint
+        .local_authority()
+        .map_err(Error::from)?
+        .ok_or(Error::MissingHandshake)?;
+    let (status, deadline) = {
+        let db = open_config(&state.profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.query_row(
+            "SELECT CASE WHEN status='applicant' AND expired_after<=unixepoch() THEN 'expired' ELSE status END,
+                    expired_after FROM contact
+             WHERE name=?1 AND subject_id=?2 AND status<>'recipient'",
+            params![visitor.name(), visitor.subject_id().as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+        ).optional()?.ok_or_else(|| Failure(StatusCode::NOT_FOUND, "application not found".into()))?
+    };
+    let status = match status.as_str() {
+        "applicant" => "pending",
+        "rejected" => "denied",
+        other => other,
+    };
+    Ok(Json(json!({
+        "name":owner.name(), "subject_id":crate::routes::agents::subject(&owner)?,
+        "status":status, "valid_before":deadline,
+    })))
+}
+
+async fn refresh_recipients(state: &Contacts, name: Option<&str>) -> Result<()> {
+    let recipients = {
+        let db = open_config(&state.profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut rows = db.prepare(
+            "SELECT name,subject_id,updated_at,expired_after FROM contact
+             WHERE status='recipient' AND expired_after>unixepoch()
+               AND (?1 IS NULL OR name=?1)
+             ORDER BY updated_at,name",
+        )?;
+        rows.query_map([name], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if recipients.is_empty() {
+        return Ok(());
+    }
+    let checks = stream::iter(recipients)
+        .map(|(name, subject, updated_at, deadline)| async move {
+            let receipt = tokio::time::timeout(
+                Duration::from_secs(2),
+                delivery::decision(&state.endpoint, &name, &subject),
+            )
+            .await;
+            (name, subject, updated_at, deadline, receipt)
+        })
+        .buffer_unordered(8);
+    futures::pin_mut!(checks);
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut resolved = Vec::new();
+    while let Ok(Some((name, subject, updated_at, deadline, result))) =
+        tokio::time::timeout_at(until, checks.next()).await
+    {
+        if let Ok(Ok(receipt)) = result
+            && receipt.status != "recipient"
+        {
+            resolved.push((name, subject, updated_at, deadline, receipt.status));
+        }
+    }
+    if !resolved.is_empty() {
+        let mut db = open_config(&state.profile, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (name, subject, updated_at, deadline, status) in resolved {
+            tx.execute(
+                "UPDATE contact SET status=?1,updated_at=unixepoch()
+                 WHERE name=?2 AND subject_id=?3 AND updated_at=?4 AND expired_after=?5 AND status='recipient'",
+                params![status, name, subject, updated_at, deadline],
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn contact_reader(lib: &crate::sandbox::Lib) -> bool {
@@ -158,23 +267,57 @@ async fn detail(
     if !service {
         crate::routes::require_owner(&state.endpoint, Some(&visitor))?;
     }
-    let db = open_config(&state.profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let contact = fact(&db, &contact_name(&name)?)?;
+    let name = contact_name(&name)?;
+    let read = || {
+        fact(
+            &open_config(&state.profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+            &name,
+        )
+    };
+    let mut contact = read()?;
+    if contact["status"] == "recipient" {
+        refresh_recipients(&state, Some(&name)).await?;
+        contact = read()?;
+    }
     Ok(Json(if service {
-        json!({"name":contact["name"], "status":contact["status"], "subject_id":contact["subject_id"]})
+        #[cfg(feature = "compat-wire")]
+        let status = match contact["status"].as_str() {
+            Some("applicant" | "recipient") => json!("pending"),
+            _ => contact["status"].clone(),
+        };
+        #[cfg(not(feature = "compat-wire"))]
+        let status = contact["status"].clone();
+        json!({"name":contact["name"], "status":status, "subject_id":contact["subject_id"]})
     } else {
         contact
     }))
 }
 
 fn fact(db: &Connection, name: &str) -> Result<Value> {
-    let row: String = db
+    optional_fact(db, name)?
+        .ok_or_else(|| Failure(StatusCode::NOT_FOUND, "contact not found".into()))
+}
+
+fn optional_fact(db: &Connection, name: &str) -> Result<Option<Value>> {
+    let row: Option<String> = db
         .query_row(&format!("{CONTACT_FACT} WHERE name=?1"), [name], |row| {
             row.get(0)
         })
-        .optional()?
-        .ok_or_else(|| Failure(StatusCode::NOT_FOUND, "contact not found".into()))?;
-    Ok(serde_json::from_str(&row).unwrap())
+        .optional()?;
+    Ok(row.map(|row| serde_json::from_str(&row).expect("valid contact JSON")))
+}
+
+fn same_application(previous: &Value, application: &Application) -> bool {
+    previous["description"] == application.description
+        && previous["requested_access"] == application.requested_access
+        && previous["offers"] == application.offers
+}
+
+fn pending_conflict() -> Failure {
+    Failure(
+        StatusCode::CONFLICT,
+        "another contact application is awaiting a decision".into(),
+    )
 }
 
 async fn apply(
@@ -197,7 +340,7 @@ pub(crate) async fn apply_contact(
     state: &Contacts,
     visitor: &Visitor,
     target: &str,
-    mut application: Application,
+    application: Application,
 ) -> Result<(StatusCode, Json<Value>)> {
     if application.description.chars().count() > 80 {
         return Err(Failure(
@@ -205,23 +348,12 @@ pub(crate) async fn apply_contact(
             "description exceeds 80 characters".into(),
         ));
     }
-    if application.application_id.as_deref().is_some_and(|id| {
-        id.len() != 64
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    }) {
-        return Err(Failure(
-            StatusCode::BAD_REQUEST,
-            "invalid application_id".into(),
-        ));
-    }
     validate_rules(&application.requested_access)?;
     validate_rules(&application.offers)?;
 
     let local = state.endpoint.name().ok_or(Error::MissingHandshake)?;
     let outgoing = visitor.name() == local;
-    let subject = if outgoing {
+    let (subject, status, deadline, started_from_rejected) = if outgoing {
         crate::routes::require_owner(&state.endpoint, Some(visitor))?;
         if target == local {
             return Err(Failure(
@@ -229,19 +361,43 @@ pub(crate) async fn apply_contact(
                 "cannot contact yourself".into(),
             ));
         }
-        let known = bound_subject(&state.profile, target)?;
-        if application.application_id.is_none() {
-            let mut bytes = [0; 32];
-            getrandom::fill(&mut bytes)
-                .map_err(|error| Failure::public(StatusCode::INTERNAL_SERVER_ERROR, error))?;
-            application.application_id = Some(
-                bytes
-                    .into_iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect(),
-            );
+        let (known, started_from_rejected) = {
+            let db = open_config(&state.profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            if let Some(previous) = optional_fact(&db, target)? {
+                match previous["status"].as_str() {
+                    Some("applicant") => return Err(pending_conflict()),
+                    Some("recipient") if !same_application(&previous, &application) => {
+                        return Err(pending_conflict());
+                    }
+                    _ => {}
+                }
+                (
+                    previous["subject_id"].as_str().map(str::to_owned),
+                    previous["status"] == "rejected",
+                )
+            } else {
+                (None, false)
+            }
+        };
+        let receipt =
+            delivery::send(&state.endpoint, target, &application, known.as_deref()).await?;
+        let deadline = receipt
+            .valid_before
+            .map(|expires| expires.min(chrono::Utc::now().timestamp() + APPLICATION_TTL));
+        if receipt.status == "recipient"
+            && deadline.is_some_and(|value| value <= chrono::Utc::now().timestamp())
+        {
+            return Err(Failure(
+                StatusCode::GONE,
+                "remote contact application expired".into(),
+            ));
         }
-        delivery::send(&state.endpoint, target, &application, known.as_deref()).await?
+        (
+            receipt.subject,
+            receipt.status,
+            deadline,
+            started_from_rejected,
+        )
     } else {
         if visitor.name() != target {
             return Err(Failure(
@@ -249,7 +405,12 @@ pub(crate) async fn apply_contact(
                 "applicant does not match contact name".into(),
             ));
         }
-        visitor.subject_id().as_str().to_owned()
+        (
+            visitor.subject_id().as_str().to_owned(),
+            "applicant",
+            Some(chrono::Utc::now().timestamp() + APPLICATION_TTL),
+            false,
+        )
     };
     let bound = SubjectId::parse(&subject)
         .map_err(|_| Failure(StatusCode::CONFLICT, "invalid contact subject".into()))?;
@@ -257,24 +418,49 @@ pub(crate) async fn apply_contact(
     let mut value = {
         let mut db = open_config(&state.profile, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let status = if outgoing { "active" } else { "pending" };
-        let changed = tx.execute(
-            "INSERT INTO contact (name,subject_id,description,status,requests_json,offers_json,expired_after,created_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,unixepoch()+86400,unixepoch(),unixepoch())
-             ON CONFLICT (name) DO UPDATE SET description=excluded.description,
-                status=CASE WHEN contact.status='active' THEN 'active' ELSE excluded.status END,
-                requests_json=excluded.requests_json,offers_json=excluded.offers_json,
-                expired_after=excluded.expired_after,updated_at=excluded.updated_at
-             WHERE contact.subject_id=excluded.subject_id AND contact.status<>'rejected'",
-            params![target, subject, application.description, status, application.requested_access.to_string(), application.offers.to_string()],
-        )?;
-        if changed == 0 {
-            let known = fact(&tx, target)?;
-            return Err(if known["subject_id"] != subject {
-                Failure(StatusCode::CONFLICT, "contact subject changed".into())
+        let mut write = true;
+        if let Some(previous) = optional_fact(&tx, target)? {
+            if previous["subject_id"] != subject {
+                return Err(Failure(
+                    StatusCode::CONFLICT,
+                    "contact subject changed".into(),
+                ));
+            }
+            if previous["status"] == "rejected" {
+                // A fresh inbound application supersedes a prior rejection. A
+                // rejection recorded during an outgoing request still wins.
+                if outgoing && !started_from_rejected {
+                    return Err(Failure(
+                        StatusCode::CONFLICT,
+                        "contact was rejected while sending the application".into(),
+                    ));
+                }
             } else {
-                Failure(StatusCode::FORBIDDEN, "contact was rejected".into())
-            });
+                match previous["status"].as_str() {
+                    Some("applicant") if outgoing => {
+                        return Err(pending_conflict());
+                    }
+                    Some("recipient")
+                        if !outgoing || !same_application(&previous, &application) =>
+                    {
+                        return Err(pending_conflict());
+                    }
+                    Some("applicant") if same_application(&previous, &application) => write = false,
+                    Some("active") => write = false,
+                    _ => {}
+                }
+            }
+        }
+        if write {
+            tx.execute(
+                "INSERT INTO contact (name,subject_id,description,status,requests_json,offers_json,expired_after,created_at,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,unixepoch(),unixepoch())
+                 ON CONFLICT (name) DO UPDATE SET description=excluded.description,status=excluded.status,
+                    requests_json=excluded.requests_json,offers_json=excluded.offers_json,
+                    expired_after=excluded.expired_after,updated_at=max(contact.updated_at+1,excluded.updated_at)",
+                params![target, subject, application.description, status, application.requested_access.to_string(),
+                    application.offers.to_string(), deadline],
+            )?;
         }
         if outgoing {
             install_rules(&tx, target, &application.offers)?;
@@ -301,9 +487,9 @@ pub(crate) async fn apply_contact(
                 .ok_or(Error::MissingHandshake)?,
         )?
         .into();
-    }
-    if let Some(id) = application.application_id {
-        value["application_id"] = id.into();
+        if value["valid_before"].is_null() {
+            value["valid_before"] = json!(chrono::Utc::now().timestamp() + APPLICATION_TTL);
+        }
     }
     Ok((
         if value["status"] == "active" {
@@ -335,10 +521,10 @@ async fn update(
             )?;
         }
         if let Some(action) = update.action {
-            if current["status"] != "pending" {
+            if current["status"] != "applicant" {
                 return Err(Failure(
                     StatusCode::CONFLICT,
-                    "contact is not pending".into(),
+                    "contact is not awaiting local approval".into(),
                 ));
             }
             let status = match action.as_str() {
@@ -359,7 +545,10 @@ async fn update(
                     ));
                 }
             };
-            tx.execute("UPDATE contact SET status=?1,expired_after=NULL,updated_at=unixepoch() WHERE name=?2", params![status, name])?;
+            tx.execute(
+                "UPDATE contact SET status=?1,updated_at=unixepoch() WHERE name=?2",
+                params![status, name],
+            )?;
         }
         let value = fact(&tx, &name)?;
         tx.commit()?;

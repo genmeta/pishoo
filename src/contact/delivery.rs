@@ -1,27 +1,77 @@
 use std::time::Duration;
 
-use http::StatusCode;
+use http::{Method, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::Value;
 
 use super::{Application, Failure, Result};
 use crate::Error;
 
+pub(super) struct Receipt {
+    pub subject: String,
+    pub status: &'static str,
+    pub valid_before: Option<i64>,
+}
+
+fn receipt(target: &str, response: (StatusCode, Value, String)) -> Result<Receipt> {
+    let (status, body, subject) = response;
+    if !matches!(
+        status,
+        StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED
+    ) {
+        return Err(Failure(
+            status,
+            format!("remote contact application returned {status}"),
+        ));
+    }
+    if body["name"] != target || body["subject_id"] != subject {
+        return Err(Failure(
+            StatusCode::BAD_GATEWAY,
+            "invalid contact application receipt".into(),
+        ));
+    }
+    let status = match body["status"].as_str() {
+        Some("applicant" | "pending") => "recipient",
+        Some("active") => "active",
+        Some("denied" | "rejected") => "rejected",
+        Some("expired") => "expired",
+        _ => {
+            return Err(Failure(
+                StatusCode::BAD_GATEWAY,
+                "missing contact application result".into(),
+            ));
+        }
+    };
+    let valid_before = body["valid_before"].as_i64();
+    if status == "recipient" && valid_before.is_none_or(|deadline| deadline <= 0) {
+        return Err(Failure(
+            StatusCode::BAD_GATEWAY,
+            "missing contact application expiry".into(),
+        ));
+    }
+    Ok(Receipt {
+        subject,
+        status,
+        valid_before,
+    })
+}
+
 pub(super) async fn send(
     endpoint: &dhttp::Endpoint,
     target: &str,
     application: &Application,
     expected_subject: Option<&str>,
-) -> Result<String> {
+) -> Result<Receipt> {
     let name = endpoint.name().ok_or(Error::MissingHandshake)?;
     let local = crate::routes::identity_segment(name, &["list"])?;
     tokio::time::timeout(Duration::from_secs(15), async {
         let payload = serde_json::to_value(application).expect("application contains JSON values");
-        let response = post(
+        let response = exchange(
             endpoint,
             target,
+            Method::POST,
             &format!("/std/contact/{local}"),
-            &payload,
+            Some(&payload),
             expected_subject,
         )
         .await?;
@@ -30,44 +80,37 @@ pub(super) async fn send(
             response.0,
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
         ) {
-            let (path, payload) = crate::compat::outgoing_contact(name, target, payload);
-            post(endpoint, target, path, &payload, Some(&response.2)).await?
+            let (path, payload) = crate::compat::outgoing_contact(name, target, payload)?;
+            let legacy = exchange(
+                endpoint,
+                target,
+                Method::POST,
+                path,
+                Some(&payload),
+                Some(&response.2),
+            )
+            .await?;
+            if legacy.0.is_success() && legacy.1["application_id"] != payload["application_id"] {
+                return Err(Failure(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid released contact application receipt".into(),
+                ));
+            }
+            legacy
         } else {
             response
         };
-        let (status, body, subject) = response;
-        if !matches!(
-            status,
-            StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED
-        ) {
-            return Err(Failure(
-                status,
-                format!("remote contact application returned {status}"),
-            ));
-        }
-        if body["name"] != target
-            || body["subject_id"] != subject
-            || body["application_id"].as_str() != application.application_id.as_deref()
-        {
-            return Err(Failure(
-                StatusCode::BAD_GATEWAY,
-                "invalid contact application receipt".into(),
-            ));
-        }
-        match body["status"].as_str() {
-            Some("active" | "pending") => Ok(subject),
-            Some("denied" | "rejected") => Err(Failure(
+        let receipt = receipt(target, response)?;
+        match receipt.status {
+            "rejected" => Err(Failure(
                 StatusCode::FORBIDDEN,
                 "remote contact application denied".into(),
             )),
-            Some("expired") => Err(Failure(
+            "expired" => Err(Failure(
                 StatusCode::GONE,
                 "remote contact application expired".into(),
             )),
-            _ => Err(Failure(
-                StatusCode::BAD_GATEWAY,
-                "missing contact application result".into(),
-            )),
+            _ => Ok(receipt),
         }
     })
     .await
@@ -79,26 +122,44 @@ pub(super) async fn send(
     })?
 }
 
-async fn post(
+pub(super) async fn decision(
     endpoint: &dhttp::Endpoint,
     target: &str,
+    subject: &str,
+) -> Result<Receipt> {
+    let response = exchange(
+        endpoint,
+        target,
+        Method::GET,
+        "/std/contact",
+        None,
+        Some(subject),
+    )
+    .await?;
+    receipt(target, response)
+}
+
+async fn exchange(
+    endpoint: &dhttp::Endpoint,
+    target: &str,
+    method: Method,
     path: &str,
-    body: &Value,
+    body: Option<&Value>,
     expected_subject: Option<&str>,
 ) -> Result<(StatusCode, Value, String)> {
     let uri = format!("https://{target}{path}")
         .parse()
         .map_err(|_| Failure(StatusCode::BAD_REQUEST, "invalid contact URI".into()))?;
-    let mut request = endpoint
-        .request(http::Method::POST, uri)
-        .header(
+    let mut request = endpoint.request(method, uri).header(
+        "if-reviewed".parse().unwrap(),
+        http::HeaderValue::from_static("break"),
+    );
+    if body.is_some() {
+        request = request.header(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
-        )
-        .header(
-            "if-reviewed".parse().unwrap(),
-            http::HeaderValue::from_static("break"),
         );
+    }
     if let Some(subject) = expected_subject {
         let owner = dhttp_identity::certificate::OwnerHash::try_from(subject)
             .map_err(|_| Failure(StatusCode::CONFLICT, "invalid contact subject".into()))?;
@@ -111,10 +172,11 @@ async fn post(
             Failure::public(StatusCode::BAD_GATEWAY, error)
         }
     };
-    let response = request
-        .bytes(body.to_string())
-        .await
-        .map_err(transport_failure)?;
+    let response = match body {
+        Some(body) => request.bytes(body.to_string()).await,
+        None => request.await,
+    }
+    .map_err(transport_failure)?;
     let authority = response
         .extensions()
         .get::<dhttp::RemoteAuthority>()
