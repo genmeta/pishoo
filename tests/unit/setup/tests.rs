@@ -49,6 +49,9 @@ fn persistent_config_connection_reads_external_commits_and_ends_each_transaction
     let profile = profile(root.path());
     let mut reader = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let writer = Connection::open(profile.join(IDENTITY_DATABASE)).unwrap();
+    let starting_schema = writer
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .unwrap();
     assert_eq!(read_server_config(&mut reader).unwrap().listen, "internal");
     assert!(reader.is_autocommit());
     writer
@@ -71,7 +74,7 @@ fn persistent_config_connection_reads_external_commits_and_ends_each_transaction
         writer
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        starting_schema
     );
 }
 
@@ -860,7 +863,7 @@ fn local_configuration_initializes_and_preserves_data_on_repeat() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        4
     );
     drop(db);
     let mut names = std::fs::read_dir(profile.join(".volume/sys"))
