@@ -30,14 +30,6 @@ pub(super) fn has_host_config(profile: &IdentityProfile) -> Result<bool> {
         || profile.join("db/config.db").try_exists()?)
 }
 
-pub(super) fn has_host_config(profile: &IdentityProfile) -> Result<bool> {
-    // The old config.db marker enables initialization of a disabled database.
-    // Its contents are left on disk, outside the released settings migration.
-    Ok(profile.join(IDENTITY_DATABASE).try_exists()?
-        || profile.join(LEGACY_SETTING).try_exists()?
-        || profile.join("db/config.db").try_exists()?)
-}
-
 pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
     let database = profile.join(IDENTITY_DATABASE);
     DirBuilder::new()
