@@ -21,7 +21,7 @@ dhttp = { version = "0.8.0", features = ["home"] }
 dhttp-identity = "0.3.0"
 h3x = "0.8.1"
 qdns = "0.9.1"
-qbase = "0.8.0"
+qbase = "0.8.1"
 qprotocol = "0.8.0"
 qtls = "0.2.1"
 access_control = { package = "daccess", version = "0.3.0" }
