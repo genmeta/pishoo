@@ -83,6 +83,39 @@ async fn retired_runtime_inspection_routes_are_not_available() {
 }
 
 #[tokio::test]
+async fn released_profile_gets_select_the_standard_provider_only_with_compat_wire() {
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let directory = tempfile::tempdir().unwrap();
+    let lib = load(
+        &sandbox,
+        directory.path(),
+        r#"{"/profile":{"get":{},"patch":{}}}"#,
+    );
+    sandbox
+        .libs
+        .insert("dev.genmeta.tech.dhttp.net/std/profile".into(), lib.clone());
+    let endpoint = crate::test_support::identity::endpoint("alice");
+
+    for field in ["nickname", "introduction"] {
+        let path = format!("/profile/{field}");
+        let target = format!("/std{path}");
+        let selected = select_library(&sandbox, &endpoint, &request(Method::GET, &target));
+        #[cfg(feature = "compat-wire")]
+        {
+            let (provider, forwarded_path) = selected.unwrap();
+            assert!(Arc::ptr_eq(&provider, &lib));
+            assert_eq!(forwarded_path, path);
+        }
+        #[cfg(not(feature = "compat-wire"))]
+        assert!(matches!(selected, Err(Error::RouteNotFound)));
+        assert!(matches!(
+            select_library(&sandbox, &endpoint, &request(Method::PATCH, &target)),
+            Err(Error::RouteNotFound)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn lib_dispatch_ignores_manifest_operations_and_namespace_never_falls_through() {
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     let directory = tempfile::tempdir().unwrap();

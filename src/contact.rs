@@ -159,12 +159,19 @@ async fn application_receipt(
             "direct applicant required".into(),
         ));
     }
+    #[cfg(not(feature = "compat-wire"))]
     if uri.query().is_some() {
         return Err(Failure(
             StatusCode::BAD_REQUEST,
             "unexpected contact query".into(),
         ));
     }
+    #[cfg(feature = "compat-wire")]
+    let application_id = uri
+        .query()
+        .map(|query| crate::compat::contact_receipt_query(query, &visitor))
+        .transpose()?
+        .flatten();
     let owner = state
         .endpoint
         .local_authority()
@@ -180,15 +187,26 @@ async fn application_receipt(
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
         ).optional()?.ok_or_else(|| Failure(StatusCode::NOT_FOUND, "application not found".into()))?
     };
-    let status = match status.as_str() {
-        "applicant" => "pending",
-        "rejected" => "denied",
-        other => other,
-    };
-    Ok(Json(json!({
+    let value = json!({
         "name":owner.name(), "subject_id":crate::routes::agents::subject(&owner)?,
         "status":status, "valid_before":deadline,
-    })))
+    });
+    #[cfg(feature = "compat-wire")]
+    let value = if uri.query().is_some() {
+        let mut value = value;
+        match status.as_str() {
+            "applicant" => value["status"] = "pending".into(),
+            "rejected" => value["status"] = "denied".into(),
+            _ => {}
+        }
+        if let Some(id) = application_id {
+            value["application_id"] = id.into();
+        }
+        value
+    } else {
+        value
+    };
+    Ok(Json(value))
 }
 
 async fn refresh_recipients(state: &Contacts, name: Option<&str>) -> Result<()> {

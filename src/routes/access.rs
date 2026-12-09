@@ -172,8 +172,11 @@ pub(crate) async fn authorize(
         && visitor.is_some()
         && request.method() == http::Method::GET
         && request.uri().path() == "/std/contact"
-        && request.uri().query().is_none()
     {
+        #[cfg(not(feature = "compat-wire"))]
+        if request.uri().query().is_some() {
+            return reject(Error::BadRequest("unexpected contact query".into()));
+        }
         return next.run(request).await;
     }
     if !probe
