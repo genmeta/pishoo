@@ -128,7 +128,9 @@ pub(crate) async fn incoming_contact(
             "contact envelope identity mismatch".into(),
         ));
     }
-    let (_, mut value) = apply_contact(&state, &visitor, visitor.name(), input.application).await?;
+    let mut application = input.application;
+    normalize_released_offers(&mut application.offers)?;
+    let (_, mut value) = apply_contact(&state, &visitor, visitor.name(), application).await?;
     if value["status"] == "applicant" {
         value["status"] = "pending".into();
     }
@@ -150,6 +152,18 @@ pub(crate) fn outgoing_contact(
             "could not create released contact envelope".into(),
         )
     })?;
+    if let Some(offers) = payload
+        .get_mut("offers")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for methods in offers.values_mut() {
+            *methods = serde_json::json!({
+                "allow": methods.take(),
+                "review": [],
+                "deny": [],
+            });
+        }
+    }
     payload["application_id"] = bytes
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -159,6 +173,39 @@ pub(crate) fn outgoing_contact(
     payload["to"] = to.into();
     payload["class"] = "Human".into();
     Ok(("/std/contact", payload))
+}
+
+fn normalize_released_offers(offers: &mut Value) -> std::result::Result<(), Failure> {
+    let invalid = || {
+        Failure(
+            StatusCode::BAD_REQUEST,
+            "invalid contact permission map".into(),
+        )
+    };
+    let Some(offers) = offers.as_object_mut() else {
+        return Ok(());
+    };
+    for entry in offers.values_mut() {
+        let Some(granted) = entry.as_object() else {
+            continue;
+        };
+        if granted
+            .keys()
+            .any(|key| !matches!(key.as_str(), "allow" | "review" | "deny"))
+            || granted.values().any(|methods| {
+                methods
+                    .as_array()
+                    .is_none_or(|items| items.iter().any(|item| !item.is_string()))
+            })
+        {
+            return Err(invalid());
+        }
+        *entry = granted
+            .get("allow")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+    }
+    Ok(())
 }
 
 /// The released path identifies the provider even when the current OpenAPI

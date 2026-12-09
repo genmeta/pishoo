@@ -82,11 +82,19 @@ impl Peer {
                 assert_eq!(payload["from"], LOCAL);
                 assert_eq!(payload["to"], TARGET);
                 assert_eq!(payload["application_id"].as_str().unwrap().len(), 64);
+                assert_eq!(
+                    payload["offers"],
+                    json!({"/std/comm/message/bob": {"allow": ["POST"], "review": [], "deny": []}})
+                );
                 if reply.get("application_id") == Some(&Value::Null) {
                     reply["application_id"] = payload["application_id"].clone();
                 }
             } else {
                 assert!(payload.get("application_id").is_none());
+                assert_eq!(
+                    payload["offers"],
+                    json!({"/std/comm/message/bob": ["POST"]})
+                );
             }
         }
         let body = if reply.is_null() {
@@ -112,7 +120,11 @@ impl Peer {
 }
 
 async fn submit(peer: &Peer, subject: Option<&str>) -> Result<Receipt> {
-    let application = serde_json::from_value(json!({"description": "hello"})).unwrap();
+    let application = serde_json::from_value(json!({
+        "description": "hello",
+        "offers": {"/std/comm/message/bob": ["POST"]},
+    }))
+    .unwrap();
     send_with(LOCAL, TARGET, &application, subject, |request| {
         peer.respond(request)
     })

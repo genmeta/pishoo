@@ -73,7 +73,7 @@ pub(crate) struct Application {
     #[serde(default = "empty_rules")]
     requested_access: Value,
     #[serde(default = "empty_rules")]
-    offers: Value,
+    pub(crate) offers: Value,
 }
 
 fn empty_rules() -> Value {
@@ -271,7 +271,10 @@ async fn refresh_recipients(state: &Contacts, name: Option<&str>) -> Result<()> 
 pub(crate) fn contact_reader(lib: &crate::sandbox::Lib) -> bool {
     lib.id.split_once('/').is_some_and(|(author, package)| {
         crate::package::is_standard_author(author)
-            && matches!(package, "std/comm/message" | "std/comm/group")
+            && matches!(
+                package,
+                "std/comm/message" | "std/comm/group" | "std/checkup"
+            )
     })
 }
 

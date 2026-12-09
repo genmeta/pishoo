@@ -345,3 +345,158 @@ async fn application_receipt_queries_use_only_the_authenticated_applicant() {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }
+
+#[cfg(feature = "compat-wire")]
+#[tokio::test]
+async fn released_incoming_contact_normalizes_granted_access_offers() {
+    let (_root, state, router) = fixture().await;
+    let peer = Visitor::new(
+        "alice.dhttp.net",
+        SubjectId::parse(&"b".repeat(64)).unwrap(),
+    );
+    let owner = Visitor::new(
+        state.endpoint.name().unwrap(),
+        SubjectId::parse(&"a".repeat(64)).unwrap(),
+    );
+    let send = |body: Value| {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/std/contact")
+            .extension(peer.clone())
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        router.clone().oneshot(request)
+    };
+
+    let response = send(json!({
+        "from": "alice.dhttp.net",
+        "to": state.endpoint.name().unwrap(),
+        "application_id": "a".repeat(64),
+        "class": "Human",
+        "description": "released hello",
+        "requested_access": {"/std/comm/message": ["POST"]},
+        "offers": {"/std/comm/message": {"allow": ["POST"], "review": [], "deny": []}},
+    }))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let receipt: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(receipt["status"], "pending");
+    assert_eq!(receipt["application_id"], "a".repeat(64));
+
+    let detail = router
+        .clone()
+        .oneshot(
+            Request::get("/std/contact/alice")
+                .extension(owner)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail.status(), StatusCode::OK);
+    let detail: Value =
+        serde_json::from_slice(&to_bytes(detail.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(detail["offers"], json!({"/std/comm/message": ["POST"]}));
+
+    for invalid_offers in [
+        json!({"/std/comm/message": {"allow": ["POST"], "extra": []}}),
+        json!({"/std/comm/message": {"allow": ["POST"], "review": [123]}}),
+    ] {
+        let rejected = send(json!({
+            "from": "alice.dhttp.net",
+            "to": state.endpoint.name().unwrap(),
+            "application_id": "b".repeat(64),
+            "description": "bad offers",
+            "offers": invalid_offers,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn standard_contact_readers_include_checkup_and_deny_other_libs() {
+    let (_root, state, router) = fixture().await;
+    let peer = crate::test_support::identity::endpoint("alice");
+    let authority = peer.local_authority().unwrap().unwrap();
+    let db = open_config(&state.profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    db.execute(
+        "INSERT INTO contact (name, subject_id, status, expired_after, created_at, updated_at)
+         VALUES (?1, ?2, 'active', NULL, 1, 1)",
+        params![peer.name().unwrap(), "b".repeat(64)],
+    )
+    .unwrap();
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        state.access.clone(),
+        crate::routes::authorize,
+    ));
+    let runtime = Arc::new(crate::sandbox::WasmRuntime::new().unwrap());
+    let mut component =
+        include_bytes!("../../fixtures/wasi-http-stream-response-until-cancelled.wasm").to_vec();
+    let openapi = br#"{"openapi":"3.1.0","info":{"title":"HTTP","version":"1.0.0"},"paths":{}}"#;
+    let mut section = Vec::new();
+    let leb = |mut n: usize, output: &mut Vec<u8>| loop {
+        let byte = (n & 127) as u8;
+        n >>= 7;
+        output.push(byte | if n != 0 { 128 } else { 0 });
+        if n == 0 {
+            break;
+        }
+    };
+    leb(b"pishoo:openapi".len(), &mut section);
+    section.extend_from_slice(b"pishoo:openapi");
+    section.extend_from_slice(openapi);
+    component.push(0);
+    leb(section.len(), &mut component);
+    component.extend(section);
+    let lib_root = tempfile::tempdir().unwrap();
+
+    for (id, expected) in [
+        (
+            "dev.genmeta.tech.dhttp.net/std/comm/message",
+            StatusCode::OK,
+        ),
+        ("dev.genmeta.tech.dhttp.net/std/comm/group", StatusCode::OK),
+        ("dev.genmeta.tech.dhttp.net/std/checkup", StatusCode::OK),
+        (
+            "dev.genmeta.tech.dhttp.net/std/profile",
+            StatusCode::FORBIDDEN,
+        ),
+        ("other.dhttp.net/std/checkup", StatusCode::FORBIDDEN),
+    ] {
+        let dir = lib_root.path().join(id.replace('/', "_"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib = Arc::new(
+            crate::sandbox::Lib::load(runtime.clone(), id.into(), &component, &dir).unwrap(),
+        );
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get("/std/contact/alice")
+                    .extension(authority.clone())
+                    .extension(lib)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{id}");
+        if expected == StatusCode::OK {
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "name": peer.name().unwrap(),
+                    "status": "active",
+                    "subject_id": "b".repeat(64),
+                })
+            );
+        }
+    }
+}
