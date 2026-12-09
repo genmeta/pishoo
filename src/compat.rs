@@ -10,6 +10,13 @@ use crate::{
     routes::identity_segment,
 };
 
+pub(crate) fn catalog_path(path: &str) -> &str {
+    match path {
+        "/std/acl/permissions" => "/std/acl/permission/list",
+        _ => path,
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ContactEnvelope {
     from: String,
@@ -82,7 +89,8 @@ pub(crate) fn provider(method: &Method, path: &str) -> Option<&'static str> {
 }
 
 fn group_edge<'a>(method: &Method, path: &'a str) -> Option<(&'a str, &'a str)> {
-    let (topic, tail) = path.strip_prefix("/comm/group/")?.split_once('/')?;
+    let group = path.strip_prefix("/comm/group/")?;
+    let (topic, tail) = group.split_once('/').unwrap_or((group, ""));
     if topic.is_empty() {
         return None;
     }
@@ -93,6 +101,7 @@ fn group_edge<'a>(method: &Method, path: &'a str) -> Option<(&'a str, &'a str)> 
             !name.is_empty() && matches!(field, "avatar" | "nickname" | "introduction")
         });
     match (method, tail) {
+        (&Method::GET, "") if topic != "list" && !topic.contains("~%23") => Some((topic, tail)),
         (&Method::POST, "broadcast" | "member") | (&Method::GET, "member") => Some((topic, tail)),
         (&Method::GET, "member/list" | "avatar") if !topic.contains("~%23") => Some((topic, tail)),
         (&Method::GET, _) if member_profile => Some((topic, tail)),
@@ -207,6 +216,7 @@ pub(crate) async fn operation(
                 }
             };
             match (method, tail) {
+                (Method::GET, "") => (Method::GET, format!("/std/comm/group/{}", group(&owner))),
                 (Method::POST, "broadcast") => {
                     (Method::POST, format!("/std/comm/message/{}", group(&owner)))
                 }

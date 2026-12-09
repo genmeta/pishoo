@@ -1007,9 +1007,9 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
         .unwrap()
         .load_libs(&server.profile)
         .unwrap();
-    let request = || {
+    let request = |path: &str| {
         let mut request = Request::builder()
-            .uri("/std/acl/permission/list")
+            .uri(path)
             .body(AxumBody::empty())
             .unwrap();
         request.extensions_mut().insert(dhttp::HandshakeSummary {
@@ -1021,7 +1021,11 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
     };
     let router = server.router.clone();
     assert_eq!(
-        router.oneshot(request()).await.unwrap().status(),
+        router
+            .oneshot(request("/std/acl/permission/list"))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::OK
     );
     server
@@ -1036,7 +1040,22 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
         .unwrap();
     let router = server.router.clone();
     assert_eq!(
-        router.oneshot(request()).await.unwrap().status(),
+        router
+            .oneshot(request("/std/acl/permission/list"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    #[cfg(feature = "compat-wire")]
+    assert_eq!(
+        server
+            .router
+            .clone()
+            .oneshot(request("/std/acl/permissions"))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::FORBIDDEN
     );
     server
@@ -1050,7 +1069,10 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
         .await
         .unwrap();
     let router = server.router.clone();
-    let response = router.oneshot(request()).await.unwrap();
+    let response = router
+        .oneshot(request("/std/acl/permission/list"))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
     assert_eq!(
@@ -1067,6 +1089,23 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
     );
     // Builtin ACL, Contact and Package do not become WASM capabilities.
     assert_eq!(values.as_object().unwrap().len(), 1);
+    #[cfg(feature = "compat-wire")]
+    {
+        let alias = server
+            .router
+            .clone()
+            .oneshot(request("/std/acl/permissions"))
+            .await
+            .unwrap();
+        assert_eq!(alias.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(alias.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            values
+        );
+    }
     crate::package::remove_lib(&server.profile, "alice.dhttp.net/message").unwrap();
     server
         .sandbox
@@ -1075,7 +1114,10 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
         .load_libs(&server.profile)
         .unwrap();
     let router = server.router.clone();
-    let response = router.oneshot(request()).await.unwrap();
+    let response = router
+        .oneshot(request("/std/acl/permission/list"))
+        .await
+        .unwrap();
     assert_eq!(
         axum::body::to_bytes(response.into_body(), 65536)
             .await
