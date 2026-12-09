@@ -1528,19 +1528,40 @@ async fn contact_direct_delivery_over_quic_and_denial_leave_no_outbound_queue() 
         )
     );
     let lookup = async |server: &Server, authority: dhttp::LocalAuthority, peer: &str| {
-        let response = contact(Method::GET, server, authority, peer, serde_json::Value::Null).await;
+        let response = contact(
+            Method::GET,
+            server,
+            authority,
+            peer,
+            serde_json::Value::Null,
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         serde_json::from_slice::<serde_json::Value>(
-            &axum::body::to_bytes(response.into_body(), 65536).await.unwrap(),
-        ).unwrap()
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
     };
     let outgoing = lookup(alice, alice_owner.clone(), "list").await;
     assert_eq!(outgoing["items"][0]["status"], "recipient");
-    assert_eq!(lookup(bob, bob_owner.clone(), "alice").await["status"], "applicant");
+    assert_eq!(
+        lookup(bob, bob_owner.clone(), "alice").await["status"],
+        "applicant"
+    );
     let path = "https://bob.dhttp.net/std/contact";
-    let receipt = alice.endpoint.request(Method::GET, path.parse().unwrap()).await.unwrap();
+    let receipt = alice
+        .endpoint
+        .request(Method::GET, path.parse().unwrap())
+        .await
+        .unwrap();
     assert_eq!(receipt.status(), StatusCode::OK);
-    let stranger = slow.endpoint.request(Method::GET, path.parse().unwrap()).await.unwrap();
+    let stranger = slow
+        .endpoint
+        .request(Method::GET, path.parse().unwrap())
+        .await
+        .unwrap();
     assert_eq!(stranger.status(), StatusCode::NOT_FOUND);
     assert!(
         crate::contact::bound_subject(&alice.profile, bob.endpoint.name().unwrap())
@@ -1570,7 +1591,10 @@ async fn contact_direct_delivery_over_quic_and_denial_leave_no_outbound_queue() 
     )
     .await;
     assert_eq!(approved.status(), StatusCode::OK);
-    assert_eq!(lookup(alice, alice_owner.clone(), "list").await["items"][0]["status"], "active");
+    assert_eq!(
+        lookup(alice, alice_owner.clone(), "list").await["items"][0]["status"],
+        "active"
+    );
     assert_eq!(
         bob.access
             .list_rules_for_grantee(alice.endpoint.name().unwrap())
@@ -1597,19 +1621,71 @@ async fn contact_direct_delivery_over_quic_and_denial_leave_no_outbound_queue() 
             .unwrap()
             .is_empty()
     );
-    assert_eq!(contact(Method::DELETE, bob, bob_owner.clone(), "alice", serde_json::Value::Null).await.status(), StatusCode::NO_CONTENT);
-    assert_eq!(contact(
-        Method::POST, alice, alice_owner.clone(), "bob", serde_json::json!({}),
-    ).await.status(), StatusCode::ACCEPTED);
-    assert_eq!(contact(
-        Method::PATCH, bob, bob_owner.clone(), "alice", serde_json::json!({"action":"reject"}),
-    ).await.status(), StatusCode::OK);
-    assert_eq!(lookup(alice, alice_owner.clone(), "list").await["items"][0]["status"], "rejected");
-    assert_eq!(contact(
-        Method::POST, alice, alice_owner.clone(), "bob", serde_json::json!({}),
-    ).await.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        contact(
+            Method::DELETE,
+            bob,
+            bob_owner.clone(),
+            "alice",
+            serde_json::Value::Null
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        contact(
+            Method::POST,
+            alice,
+            alice_owner.clone(),
+            "bob",
+            serde_json::json!({}),
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        contact(
+            Method::PATCH,
+            bob,
+            bob_owner.clone(),
+            "alice",
+            serde_json::json!({"action":"reject"}),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        lookup(alice, alice_owner.clone(), "list").await["items"][0]["status"],
+        "rejected"
+    );
+    assert_eq!(
+        contact(
+            Method::POST,
+            alice,
+            alice_owner.clone(),
+            "bob",
+            serde_json::json!({}),
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED
+    );
     assert_eq!(lookup(bob, bob_owner, "alice").await["status"], "applicant");
-    assert_eq!(contact(Method::DELETE, alice, alice_owner.clone(), "bob", serde_json::Value::Null).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        contact(
+            Method::DELETE,
+            alice,
+            alice_owner.clone(),
+            "bob",
+            serde_json::Value::Null
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
     bob.access
         .set_rule(
             access_control::Method::Specified(Method::POST),
