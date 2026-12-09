@@ -42,57 +42,8 @@ pub(super) async fn journal_credentials(
     (authorities.remove(0), owner, bob)
 }
 
-// RemoteAuthority has no public constructor: obtain it through the real,
-// certificate- and OCSP-verified TLS handshake, without changing qtls.
-pub(super) fn journal_remote(
-    client: &dhttp::LocalAuthority,
-    server: &dhttp::LocalAuthority,
-) -> dhttp::RemoteAuthority {
-    let provider = Arc::new(qtls::default_provider());
-    let client_tls = qtls::TlsClient::new(qtls::ClientTlsConfig {
-        provider: provider.clone(),
-        alpn: vec![b"h3".to_vec()],
-        authority: Some(client.clone()),
-        resumption: qtls::ClientResumptionConfig::Disabled,
-        limits: qtls::TlsLimits::default(),
-    })
-    .unwrap();
-    let server_tls = qtls::TlsServer::new(qtls::ServerTlsConfig {
-        provider,
-        alpn: vec![b"h3".to_vec()],
-        authority: server.clone(),
-        resumption: qtls::ServerResumptionConfig::Disabled,
-        limits: qtls::TlsLimits::default(),
-    })
-    .unwrap();
-    let mut client = client_tls
-        .start(qtls::ClientStart {
-            server_name: qtls::ServerName::try_from(server.name().to_owned()).unwrap(),
-            quic_version: qtls::QuicVersion::V1,
-            local_transport_parameters: Bytes::new(),
-        })
-        .unwrap();
-    let mut server = server_tls
-        .start(qtls::QuicVersion::V1, Bytes::new())
-        .unwrap();
-    for _ in 0..16 {
-        while let Some(event) = client.next_event() {
-            if let qtls::TlsEvent::WriteCrypto { epoch, bytes } = event {
-                server.receive_crypto(epoch, &bytes).unwrap();
-            }
-        }
-        while let Some(event) = server.next_event() {
-            match event {
-                qtls::TlsEvent::WriteCrypto { epoch, bytes } => {
-                    client.receive_crypto(epoch, &bytes).unwrap()
-                }
-                qtls::TlsEvent::HandshakeComplete(summary) => return summary.remote.unwrap(),
-                _ => (),
-            }
-        }
-    }
-    panic!("verified TLS handshake did not complete");
-}
+pub(super) use network_credentials::remote_authority as journal_remote;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 

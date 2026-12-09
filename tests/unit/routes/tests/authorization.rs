@@ -906,3 +906,298 @@ async fn check_stream_revocation(path: &'static str, grant: &str) {
     assert!(body.frame().await.is_none());
     assert_eq!(app.oneshot(request()).await.unwrap().status(), 403);
 }
+
+#[tokio::test]
+async fn only_owner_and_appointed_group_service_can_change_acl_rules() {
+    use crate::test_support::credentials;
+    use access_control::{Effect, Grantee};
+    use tower::ServiceExt;
+
+    let root = tempfile::tempdir().unwrap();
+    credentials::generate(
+        root.path(),
+        &[
+            ("owner", "owner.dhttp.net"),
+            ("list", "list.dhttp.net"),
+            ("agent", "agent.dhttp.net"),
+        ],
+    );
+    qtls::RootCerts::set([qtls::CertificateDer::from(
+        std::fs::read(root.path().join("ca.der")).unwrap(),
+    )])
+    .unwrap();
+    let mut authorities = Vec::new();
+    for name in ["owner", "list", "agent"] {
+        let profile = crate::identity::IdentityProfile::try_from(root.path().join(name)).unwrap();
+        authorities.push(
+            dhttp::LocalAuthority::new(
+                &qtls::default_provider(),
+                Arc::from(format!("{name}.dhttp.net")),
+                profile.load_certificates().await.unwrap(),
+                profile.load_private_key().await.unwrap(),
+                profile.load_ocsp().await.unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+    let local = &authorities[0];
+    let member = credentials::remote_authority(&authorities[1], local);
+    let owner = credentials::remote_authority(local, local);
+    let agent = credentials::remote_authority(&authorities[2], local);
+    let profile = crate::identity::IdentityProfile::try_from(root.path().join("owner")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let owner_subject = crate::routes::agents::subject(local).unwrap();
+    let agent_subject = crate::routes::agents::subject(&authorities[2]).unwrap();
+    let db =
+        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    db.execute(
+        "INSERT INTO identity_delegation VALUES (?1,?2,?3,?4,?5,unixepoch(),NULL)",
+        rusqlite::params![
+            "appointment",
+            local.name(),
+            owner_subject,
+            agent.name(),
+            agent_subject,
+        ],
+    )
+    .unwrap();
+
+    let runtime = Arc::new(crate::WasmRuntime::new().unwrap());
+    let metadata = wat::parse_str(
+        r#"(component (@custom "pishoo:openapi" "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"ACL test\",\"version\":\"1.0.0\"},\"paths\":{}}"))"#,
+    )
+    .unwrap();
+    let mut component =
+        include_bytes!("../../../fixtures/wasi-http-stream-response-until-cancelled.wasm").to_vec();
+    component.extend_from_slice(&metadata[8..]);
+    let load = |id: &str, volume: &str| {
+        Arc::new(
+            crate::sandbox::Lib::load(
+                runtime.clone(),
+                id.into(),
+                &component,
+                &root.path().join(volume),
+            )
+            .unwrap(),
+        )
+    };
+    let group = load("std.dhttp.net/std/comm/group", "group-lib");
+    let message = load("std.dhttp.net/std/comm/message", "message-lib");
+    let unofficial = load("alice.dhttp.net/std/comm/group", "other-lib");
+
+    let access = Arc::new(
+        crate::test_support::access(
+            "sqlite::memory:",
+            local.name(),
+            &SubjectId::parse(&owner_subject).unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    // Even an ordinary allow on the ACL API cannot delegate rule management.
+    access
+        .set_rule(
+            access_control::Method::Unspecified,
+            "/std/acl/rule",
+            Effect::Allow,
+            Grantee::Named,
+        )
+        .await
+        .unwrap();
+    let app = crate::routes::access_router(access.clone()).layer(
+        axum::middleware::from_fn_with_state(access.clone(), authorize),
+    );
+    let send = |visitor: &dhttp::RemoteAuthority,
+                service: Option<&Arc<crate::sandbox::Lib>>,
+                method,
+                tail: &str,
+                effect: &str,
+                appointed: bool| {
+        let uri: http::Uri = format!("/std/acl/rule/{tail}").parse().unwrap();
+        let mut request = Request::builder()
+            .method(method)
+            .uri(crate::routes::resource::normalize_uri(&uri).unwrap_or(uri))
+            .extension(dhttp::HandshakeSummary {
+                alpn: None,
+                local: Some(local.clone()),
+                remote: Some(visitor.clone()),
+            })
+            .header("content-type", "application/json")
+            .body(AxumBody::from(
+                serde_json::json!({"effect":effect}).to_string(),
+            ))
+            .unwrap();
+        request.extensions_mut().insert(profile.clone());
+        if appointed {
+            request
+                .extensions_mut()
+                .insert(crate::routes::signatures::Verified(
+                    serde_json::json!({"appointment_id":"appointment"}),
+                ));
+        }
+        if let Some(service) = service {
+            request.extensions_mut().insert(service.clone());
+        }
+        app.clone().oneshot(request)
+    };
+
+    let hosted = [
+        "GET/std/comm/group/owner~%23topic",
+        "HEAD/std/comm/group/owner~%23topic/avatar",
+        "PATCH/std/comm/group/owner~%23topic/member/list.dhttp.net",
+        "GET/std/comm/message/owner~%23topic",
+        "HEAD/std/comm/message/owner~%23topic/file",
+        "POST/std/comm/message/owner~%23topic",
+    ];
+    for (visitor, service, appointed, expected) in [
+        (&owner, None, false, StatusCode::NO_CONTENT),
+        (&owner, Some(&group), false, StatusCode::NO_CONTENT),
+        (&agent, Some(&group), true, StatusCode::NO_CONTENT),
+        (&member, Some(&group), false, StatusCode::FORBIDDEN),
+        (&agent, Some(&group), false, StatusCode::FORBIDDEN),
+    ] {
+        for rule in hosted {
+            let tail = format!("list.dhttp.net/{rule}");
+            for method in [Method::PUT, Method::DELETE] {
+                assert_eq!(
+                    send(visitor, service, method.clone(), &tail, "allow", appointed)
+                        .await
+                        .unwrap()
+                        .status(),
+                    expected,
+                    "{method} {tail}",
+                );
+                assert_eq!(
+                    access
+                        .list_rules_for_grantee("list.dhttp.net")
+                        .await
+                        .unwrap()
+                        .len(),
+                    usize::from(method == Method::PUT && expected == StatusCode::NO_CONTENT),
+                );
+            }
+        }
+    }
+
+    let legacy = "GET/std/comm/group/owner~%23topic/member";
+    access
+        .set_rule(
+            access_control::Method::Specified(Method::GET),
+            legacy.strip_prefix("GET").unwrap(),
+            Effect::Allow,
+            Grantee::One("list.dhttp.net".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        send(
+            &agent,
+            Some(&group),
+            Method::DELETE,
+            &format!("list.dhttp.net/{legacy}"),
+            "allow",
+            true,
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::NO_CONTENT,
+    );
+    for service in [Some(&message), Some(&unofficial)] {
+        assert_eq!(
+            send(
+                &owner,
+                service,
+                Method::PUT,
+                &format!("list.dhttp.net/{}", hosted[0]),
+                "allow",
+                false,
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::FORBIDDEN,
+        );
+    }
+    for service in [None, Some(&message), Some(&unofficial)] {
+        assert_eq!(
+            send(
+                &agent,
+                service,
+                Method::PUT,
+                &format!("list.dhttp.net/{}", hosted[0]),
+                "allow",
+                true,
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::FORBIDDEN,
+        );
+    }
+    for effect in ["deny", "review"] {
+        assert_eq!(
+            send(
+                &agent,
+                Some(&group),
+                Method::PUT,
+                &format!("list.dhttp.net/{}", hosted[0]),
+                effect,
+                true,
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::FORBIDDEN,
+        );
+    }
+    for tail in [
+        "**/GET/std/comm/group/owner~%23topic",
+        "*%3F/GET/std/comm/group/owner~%23topic",
+        "%3F/GET/std/comm/group/owner~%23topic",
+        "owner.dhttp.net/GET/std/comm/group/owner~%23topic",
+        "list.dhttp.net/*/std/comm/group/owner~%23topic",
+        "list.dhttp.net/GET/std/comm/group",
+        "list.dhttp.net/GET/std/comm/group/owner~%23topic/member",
+        "list.dhttp.net/PATCH/std/comm/group/owner~%23topic/member/list",
+        "list.dhttp.net/PATCH/std/comm/group/owner~%23topic/member/agent",
+        "list.dhttp.net/PATCH/std/comm/group/remote~%23topic",
+        "remote.dhttp.net/GET/std/comm/message/remote~%23topic",
+        "list.dhttp.net/GET/std/comm/message/agent",
+        "list.dhttp.net/PUT/std/contact//std/acl",
+    ] {
+        for (visitor, appointed) in [(&owner, false), (&agent, true)] {
+            assert_eq!(
+                send(visitor, Some(&group), Method::PUT, tail, "allow", appointed)
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "{tail}",
+            );
+        }
+    }
+    db.execute("UPDATE identity_delegation SET revoked_at=unixepoch()", [])
+        .unwrap();
+    assert_eq!(
+        send(
+            &agent,
+            Some(&group),
+            Method::PUT,
+            &format!("list.dhttp.net/{}", hosted[0]),
+            "allow",
+            true
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::FORBIDDEN,
+    );
+    assert!(
+        access
+            .list_rules_for_grantee("list.dhttp.net")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
