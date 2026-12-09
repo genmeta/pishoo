@@ -401,13 +401,10 @@ fn message(storage: &Storage, subject: &str) -> Result<()> {
         let State::Ready(sha256) = &meta.state else {
             return Err(migration_error("import did not produce a ready file"));
         };
-        let mut converted = serde_json::json!({
+        let converted = serde_json::json!({
             "file_id":meta.id, "name":meta.name, "media_type":meta.media_type, "size":meta.size,
-            "sha256":sha256, "source":local, "source_sid":subject,
+            "sha256":sha256, "source":local, "source_sid":subject, "released_wire":content,
         });
-        if conversation.contains("~#") {
-            converted["released_wire"] = content.into();
-        }
         tx.execute(
             "UPDATE chat_messages SET content=?1 WHERE id=?2",
             params![converted.to_string(), row],
