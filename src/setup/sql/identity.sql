@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS contact (
     subject_id TEXT NOT NULL CHECK (length(subject_id) = 64 AND subject_id NOT GLOB '*[^0-9a-f]*'),
     alias TEXT,
     description TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 80),
-    status TEXT NOT NULL CHECK (status IN ('pending', 'active', 'rejected', 'expired')),
+    status TEXT NOT NULL CHECK (status IN ('applicant', 'recipient', 'active', 'rejected', 'expired')),
     requests_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(requests_json)),
     offers_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(offers_json)),
     expired_after INTEGER,
@@ -75,4 +75,4 @@ CREATE TABLE IF NOT EXISTS code_signing_crl (
     updated_at INTEGER NOT NULL
 );
 
-PRAGMA user_version = 1;
+PRAGMA user_version = 4;

@@ -110,6 +110,16 @@ pub(crate) async fn authorize(
     {
         return reject(Error::Denied);
     }
+    // The decision handler reads only the verified applicant's contact record.
+    if !probe
+        && service.is_none()
+        && visitor.is_some()
+        && request.method() == http::Method::GET
+        && request.uri().path() == "/std/contact"
+        && request.uri().query().is_none()
+    {
+        return next.run(request).await;
+    }
     if !probe
         && visitor.is_some()
         && request.method() == http::Method::GET

@@ -242,10 +242,10 @@ async fn stage3_real_components_across_two_identities() {
         Method::POST,
         "/std/contact/bob",
         json!({}),
-        StatusCode::OK,
+        StatusCode::ACCEPTED,
     )
     .await;
-    assert_eq!(outgoing["status"], "active");
+    assert_eq!(outgoing["status"], "recipient");
     let incoming = json_request(
         peer,
         &bob,
@@ -255,7 +255,7 @@ async fn stage3_real_components_across_two_identities() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(incoming["status"], "pending");
+    assert_eq!(incoming["status"], "applicant");
     json_request(
         peer,
         &bob,

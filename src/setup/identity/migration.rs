@@ -59,7 +59,8 @@ pub(super) fn import(sys: &Path, destination: &Connection) -> Result<()> {
             &source,
             destination,
             "SELECT name,lower(bound_subject),alias,'','active','{}','{}',NULL,created_at,updated_at FROM contact_entries",
-            "INSERT INTO contact VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(name) DO NOTHING",
+            "INSERT INTO contact (name,subject_id,alias,description,status,requests_json,offers_json,expired_after,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(name) DO NOTHING",
         )?;
     }
     Ok(())
@@ -98,9 +99,10 @@ fn import_packages(source: &Connection, destination: &Connection) -> Result<()> 
 fn import_access(source: &Connection, destination: &Connection) -> Result<()> {
     copy(source, destination,
         "SELECT name,CASE WHEN length(subject_id)=32 THEN lower(hex(subject_id)) ELSE lower(CAST(subject_id AS TEXT)) END,
-         alias,coalesce(description,''),CASE status WHEN 0 THEN 'pending' WHEN 2 THEN 'active' WHEN 5 THEN 'rejected' ELSE 'expired' END,
+         alias,coalesce(description,''),CASE status WHEN 0 THEN 'applicant' WHEN 2 THEN 'active' WHEN 5 THEN 'rejected' ELSE 'expired' END,
          coalesce(requests,'{}'),coalesce(offers,'{}'),expired_after,created_at,updated_at FROM contacts",
-        "INSERT INTO contact VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?;
+        "INSERT INTO contact (name,subject_id,alias,description,status,requests_json,offers_json,expired_after,created_at,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?;
     copy(
         source,
         destination,

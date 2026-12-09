@@ -56,7 +56,7 @@ async fn incoming_application_approval_and_deletion_share_the_identity_database(
         path: "/notes".into(),
         fields: Default::default(),
     };
-    let body = json!({"application_id":"1".repeat(64),"description":"request","requested_access":{"/notes":["POST"]}});
+    let body = json!({"description":"request","requested_access":{"/notes":["POST"]}});
     for _ in 0..2 {
         let response = router
             .clone()
@@ -67,8 +67,8 @@ async fn incoming_application_approval_and_deletion_share_the_identity_database(
         let json: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(json["subject_id"], "a".repeat(64));
-        assert_eq!(json["application_id"], "1".repeat(64));
-        assert_eq!(json["status"], "pending");
+        assert!(json.get("application_id").is_none());
+        assert_eq!(json["status"], "applicant");
     }
     let impostor = Visitor::new(peer.name(), SubjectId::parse(&"c".repeat(64)).unwrap());
     assert_eq!(
@@ -121,5 +121,108 @@ async fn incoming_application_approval_and_deletion_share_the_identity_database(
         bound_subject(&state.profile, peer.name())
             .unwrap()
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn new_incoming_application_reopens_a_rejected_contact() {
+    let (_root, state, router) = fixture().await;
+    let peer = Visitor::new(
+        "alice.dhttp.net",
+        SubjectId::parse(&"b".repeat(64)).unwrap(),
+    );
+    let owner = Visitor::new(
+        state.endpoint.name().unwrap(),
+        SubjectId::parse(&"a".repeat(64)).unwrap(),
+    );
+    let initial = router
+        .clone()
+        .oneshot(app_request(
+            Method::POST,
+            peer.clone(),
+            json!({"description":"first"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(initial.status(), StatusCode::ACCEPTED);
+
+    let rejected = router
+        .clone()
+        .oneshot(app_request(
+            Method::PATCH,
+            owner,
+            json!({"action":"reject"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::OK);
+    let db = open_config(&state.profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(fact(&db, peer.name()).unwrap()["status"], "rejected");
+
+    let wrong_subject = Visitor::new(peer.name(), SubjectId::parse(&"c".repeat(64)).unwrap());
+    let conflict = router
+        .clone()
+        .oneshot(app_request(
+            Method::POST,
+            wrong_subject,
+            json!({"description":"different subject"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(fact(&db, peer.name()).unwrap()["status"], "rejected");
+
+    let reapplied = router
+        .clone()
+        .oneshot(app_request(
+            Method::POST,
+            peer.clone(),
+            json!({"description":"new application"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reapplied.status(), StatusCode::ACCEPTED);
+    let reopened = fact(&db, peer.name()).unwrap();
+    assert_eq!(reopened["status"], "applicant");
+    assert_eq!(reopened["description"], "new application");
+    let writable = open_config(&state.profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    writable
+        .execute(
+            "UPDATE contact SET expired_after=unixepoch()-1 WHERE name=?1",
+            [peer.name()],
+        )
+        .unwrap();
+    assert_eq!(fact(&db, peer.name()).unwrap()["status"], "expired");
+    let fresh = router
+        .clone()
+        .oneshot(app_request(
+            Method::POST,
+            peer.clone(),
+            json!({"description":"after expiry"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(fresh.status(), StatusCode::ACCEPTED);
+    assert_eq!(fact(&db, peer.name()).unwrap()["status"], "applicant");
+    let receipt = router
+        .oneshot(
+            Request::get("/std/contact")
+                .extension(peer.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let receipt: Value =
+        serde_json::from_slice(&to_bytes(receipt.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(receipt["status"], "pending");
+    assert!(receipt.get("application_id").is_none());
+    assert!(
+        state
+            .access
+            .list_rules_for_grantee(peer.name())
+            .await
+            .unwrap()
+            .is_empty()
     );
 }

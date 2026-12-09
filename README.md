@@ -175,6 +175,12 @@ running packages and reconcile hosting. SIGHUP also refreshes DHTTP and DNS.
 Disabling listening preserves mounts and business data. To load a replacement
 certificate and key, restart the host or disable and re-enable that identity.
 
+Pishoo uses DHTTP's built-in interface selection by default. Set
+`DHTTP_NIC_NAMES=lo,eth0,wlan0` in the process environment to bind DHTTP UDP
+sockets only on the named interfaces with usable addresses. Names are matched
+exactly with surrounding whitespace removed. An empty list selects no
+interfaces. Pishoo reads this setting at startup.
+
 Each listener renews its OCSP proof on a 72-hour schedule, with a 20-minute
 retry after failure. A check that falls due during sleep runs after wakeup.
 The host validates the cached and in-memory proofs and prefers the later
