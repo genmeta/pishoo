@@ -1,11 +1,14 @@
 use std::time::Duration;
 
-use http::{Method, StatusCode};
-use http_body_util::BodyExt;
+use http::{Method, StatusCode, header};
+use http_body_util::{BodyExt, Full};
 use serde_json::Value;
 
 use super::{Application, Failure, Result};
 use crate::Error;
+
+type Request = http::Request<Full<bytes::Bytes>>;
+type PeerResponse = (http::Response<dhttp::Body>, String);
 
 pub(super) struct Receipt {
     pub subject: String,
@@ -20,7 +23,11 @@ fn receipt(target: &str, response: (StatusCode, Value, String)) -> Result<Receip
         StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED
     ) {
         return Err(Failure(
-            status,
+            if status.is_client_error() || status.is_server_error() {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            },
             format!("remote contact application returned {status}"),
         ));
     }
@@ -31,10 +38,14 @@ fn receipt(target: &str, response: (StatusCode, Value, String)) -> Result<Receip
         ));
     }
     let status = match body["status"].as_str() {
-        Some("applicant" | "pending") => "recipient",
+        Some("applicant") => "recipient",
         Some("active") => "active",
-        Some("denied" | "rejected") => "rejected",
+        Some("rejected") => "rejected",
         Some("expired") => "expired",
+        #[cfg(feature = "compat-wire")]
+        Some("pending") => "recipient",
+        #[cfg(feature = "compat-wire")]
+        Some("denied") => "rejected",
         _ => {
             return Err(Failure(
                 StatusCode::BAD_GATEWAY,
@@ -63,43 +74,54 @@ pub(super) async fn send(
     expected_subject: Option<&str>,
 ) -> Result<Receipt> {
     let name = endpoint.name().ok_or(Error::MissingHandshake)?;
+    send_with(name, target, application, expected_subject, |request| {
+        exchange(endpoint, target, request)
+    })
+    .await
+}
+
+async fn send_with<F: Future<Output = Result<PeerResponse>>>(
+    name: &str,
+    target: &str,
+    application: &Application,
+    expected_subject: Option<&str>,
+    exchange: impl Fn(Request) -> F,
+) -> Result<Receipt> {
     let local = crate::routes::identity_segment(name, &["list"])?;
     tokio::time::timeout(Duration::from_secs(15), async {
         let payload = serde_json::to_value(application).expect("application contains JSON values");
-        let response = exchange(
-            endpoint,
+        let path = format!("/std/contact/{local}");
+        #[cfg(feature = "compat-wire")]
+        let (released, subject) = peer_protocol(&exchange, target, expected_subject).await?;
+        #[cfg(feature = "compat-wire")]
+        let expected_subject = Some(subject.as_str());
+        #[cfg(feature = "compat-wire")]
+        let (path, payload) = if released {
+            let (path, payload) = crate::compat::outgoing_contact(name, target, payload)?;
+            (path.to_owned(), payload)
+        } else {
+            (path, payload)
+        };
+        let response = request(
+            &exchange,
             target,
             Method::POST,
-            &format!("/std/contact/{local}"),
+            &path,
             Some(&payload),
             expected_subject,
         )
         .await?;
+        let response = receipt_body(response).await?;
         #[cfg(feature = "compat-wire")]
-        let response = if matches!(
-            response.0,
-            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-        ) {
-            let (path, payload) = crate::compat::outgoing_contact(name, target, payload)?;
-            let legacy = exchange(
-                endpoint,
-                target,
-                Method::POST,
-                path,
-                Some(&payload),
-                Some(&response.2),
-            )
-            .await?;
-            if legacy.0.is_success() && legacy.1["application_id"] != payload["application_id"] {
-                return Err(Failure(
-                    StatusCode::BAD_GATEWAY,
-                    "invalid released contact application receipt".into(),
-                ));
-            }
-            legacy
-        } else {
-            response
-        };
+        if released
+            && response.0.is_success()
+            && response.1["application_id"] != payload["application_id"]
+        {
+            return Err(Failure(
+                StatusCode::BAD_GATEWAY,
+                "invalid released contact application receipt".into(),
+            ));
+        }
         let receipt = receipt(target, response)?;
         match receipt.status {
             "rejected" => Err(Failure(
@@ -127,56 +149,116 @@ pub(super) async fn decision(
     target: &str,
     subject: &str,
 ) -> Result<Receipt> {
-    let response = exchange(
-        endpoint,
+    decision_with(
+        #[cfg(feature = "compat-wire")]
+        endpoint.name().ok_or(Error::MissingHandshake)?,
         target,
-        Method::GET,
-        "/std/contact",
-        None,
-        Some(subject),
+        subject,
+        |request| exchange(endpoint, target, request),
     )
-    .await?;
-    receipt(target, response)
+    .await
 }
 
-async fn exchange(
-    endpoint: &dhttp::Endpoint,
+async fn decision_with<F: Future<Output = Result<PeerResponse>>>(
+    #[cfg(feature = "compat-wire")] name: &str,
+    target: &str,
+    subject: &str,
+    exchange: impl Fn(Request) -> F,
+) -> Result<Receipt> {
+    let path = "/std/contact";
+    #[cfg(feature = "compat-wire")]
+    let (path, subject) = {
+        let (released, subject) = peer_protocol(&exchange, target, Some(subject)).await?;
+        let path = if released {
+            let query = form_urlencoded::Serializer::new(String::new())
+                .append_pair("name", name)
+                .finish();
+            format!("{path}?{query}")
+        } else {
+            path.to_owned()
+        };
+        (path, subject)
+    };
+    let response = request(
+        &exchange,
+        target,
+        Method::GET,
+        path.as_ref(),
+        None,
+        Some(subject.as_ref()),
+    )
+    .await?;
+    receipt(target, receipt_body(response).await?)
+}
+
+#[cfg(feature = "compat-wire")]
+async fn peer_protocol<F: Future<Output = Result<PeerResponse>>>(
+    exchange: &impl Fn(Request) -> F,
+    target: &str,
+    expected_subject: Option<&str>,
+) -> Result<(bool, String)> {
+    crate::compat::contact_protocol(expected_subject, |path, subject| async move {
+        let (response, subject) = request(
+            exchange,
+            target,
+            Method::GET,
+            path,
+            None,
+            subject.as_deref(),
+        )
+        .await?;
+        Ok((response.status(), subject))
+    })
+    .await
+}
+
+async fn request<F: Future<Output = Result<PeerResponse>>>(
+    exchange: &impl Fn(Request) -> F,
     target: &str,
     method: Method,
     path: &str,
     body: Option<&Value>,
     expected_subject: Option<&str>,
-) -> Result<(StatusCode, Value, String)> {
-    let uri = format!("https://{target}{path}")
-        .parse()
-        .map_err(|_| Failure(StatusCode::BAD_REQUEST, "invalid contact URI".into()))?;
-    let mut request = endpoint.request(method, uri).header(
-        "if-reviewed".parse().unwrap(),
-        http::HeaderValue::from_static("break"),
-    );
+) -> Result<PeerResponse> {
+    let mut request = http::Request::builder()
+        .method(method)
+        .uri(format!("https://{target}{path}"))
+        .header("if-reviewed", "break");
     if body.is_some() {
-        request = request.header(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/json"),
-        );
+        request = request.header(header::CONTENT_TYPE, "application/json");
     }
     if let Some(subject) = expected_subject {
         let owner = dhttp_identity::certificate::OwnerHash::try_from(subject)
             .map_err(|_| Failure(StatusCode::CONFLICT, "invalid contact subject".into()))?;
-        request = request.owner(owner);
+        request = request.extension(owner);
     }
-    let transport_failure = |error: dhttp::Error| {
+    let request = request
+        .body(Full::new(body.map_or_else(Default::default, |value| {
+            value.to_string().into()
+        })))
+        .map_err(|_| Failure(StatusCode::BAD_REQUEST, "invalid contact URI".into()))?;
+    let (response, subject) = exchange(request).await?;
+    if expected_subject.is_some_and(|expected| expected != subject) {
+        return Err(Failure(
+            StatusCode::CONFLICT,
+            "contact subject changed".into(),
+        ));
+    }
+    Ok((response, subject))
+}
+
+async fn exchange(
+    endpoint: &dhttp::Endpoint,
+    target: &str,
+    request: Request,
+) -> Result<PeerResponse> {
+    let response = endpoint.send(request).await.map_err(|error| {
         if matches!(error, dhttp::Error::RemoteIdentityChanged) {
             Failure(StatusCode::CONFLICT, "contact subject changed".into())
         } else {
             Failure::public(StatusCode::BAD_GATEWAY, error)
         }
-    };
-    let response = match body {
-        Some(body) => request.bytes(body.to_string()).await,
-        None => request.await,
-    }
-    .map_err(transport_failure)?;
+    })?;
     let authority = response
         .extensions()
         .get::<dhttp::RemoteAuthority>()
@@ -198,6 +280,10 @@ async fn exchange(
             .owner_hash()
             .as_str()
             .to_owned();
+    Ok((response, subject))
+}
+
+async fn receipt_body((response, subject): PeerResponse) -> Result<(StatusCode, Value, String)> {
     let status = response.status();
     if !status.is_success() {
         return Ok((status, Value::Null, subject));
@@ -230,3 +316,7 @@ async fn exchange(
     })?;
     Ok((status, body, subject))
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/contact/delivery.rs"]
+mod tests;

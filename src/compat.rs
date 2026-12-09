@@ -10,6 +10,89 @@ use crate::{
     routes::identity_segment,
 };
 
+pub(crate) async fn contact_protocol<F>(
+    expected_subject: Option<&str>,
+    catalog: impl Fn(&'static str, Option<String>) -> F,
+) -> std::result::Result<(bool, String), Failure>
+where
+    F: Future<Output = std::result::Result<(StatusCode, String), Failure>>,
+{
+    let unavailable = |status| {
+        matches!(
+            status,
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        )
+    };
+    let failed = |status: StatusCode| {
+        Failure(
+            if status.is_client_error() || status.is_server_error() {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            },
+            format!("remote permission catalog returned {status}"),
+        )
+    };
+    let (status, subject) = catalog(
+        "/std/acl/permission/list",
+        expected_subject.map(str::to_owned),
+    )
+    .await?;
+    if status == StatusCode::OK {
+        return Ok((false, subject));
+    }
+    if !unavailable(status) {
+        return Err(failed(status));
+    }
+    let (status, subject) = catalog("/std/acl/permissions", Some(subject)).await?;
+    match status {
+        StatusCode::OK => Ok((true, subject)),
+        status if unavailable(status) => Ok((false, subject)),
+        status => Err(failed(status)),
+    }
+}
+
+pub(crate) fn contact_receipt_query(
+    query: &str,
+    visitor: &access_control::Visitor,
+) -> std::result::Result<Option<String>, Failure> {
+    let invalid = || {
+        Failure(
+            StatusCode::BAD_REQUEST,
+            "invalid contact receipt query".into(),
+        )
+    };
+    let mut name = None;
+    let mut application_id = None;
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        if value.is_empty() {
+            return Err(invalid());
+        }
+        match key.as_ref() {
+            "name" if name.is_none() => name = Some(value),
+            "application_id"
+                if application_id.is_none()
+                    && value.len() <= 128
+                    && !value.chars().any(char::is_control) =>
+            {
+                application_id = Some(value.into_owned());
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    if let Some(name) = name {
+        if crate::identity::normalize_name(&name).as_deref() != Some(visitor.name()) {
+            return Err(Failure(
+                StatusCode::FORBIDDEN,
+                "contact receipt name does not match authenticated applicant".into(),
+            ));
+        }
+    } else if application_id.is_none() {
+        return Err(invalid());
+    }
+    Ok(application_id)
+}
+
 pub(crate) fn catalog_path(path: &str) -> &str {
     match path {
         "/std/acl/permissions" => "/std/acl/permission/list",
@@ -83,6 +166,7 @@ pub(crate) fn outgoing_contact(
 pub(crate) fn provider(method: &Method, path: &str) -> Option<&'static str> {
     match (method, path) {
         (&Method::POST, "/comm/message") => Some("std/comm/message"),
+        (&Method::GET, "/profile/nickname" | "/profile/introduction") => Some("std/profile"),
         _ if group_edge(method, path).is_some() => Some("std/comm/group"),
         _ => None,
     }

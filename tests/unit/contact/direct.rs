@@ -215,7 +215,7 @@ async fn new_incoming_application_reopens_a_rejected_contact() {
         .unwrap();
     let receipt: Value =
         serde_json::from_slice(&to_bytes(receipt.into_body(), 4096).await.unwrap()).unwrap();
-    assert_eq!(receipt["status"], "pending");
+    assert_eq!(receipt["status"], "applicant");
     assert!(receipt.get("application_id").is_none());
     assert!(
         state
@@ -225,4 +225,123 @@ async fn new_incoming_application_reopens_a_rejected_contact() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn application_receipt_queries_use_only_the_authenticated_applicant() {
+    let (_root, state, router) = fixture().await;
+    let peer = crate::test_support::identity::endpoint("alice");
+    let authority = peer.local_authority().unwrap().unwrap();
+    let visitor = Visitor::new(
+        peer.name().unwrap(),
+        SubjectId::parse(&"a".repeat(64)).unwrap(),
+    );
+    let db = open_config(&state.profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    db.execute(
+        "INSERT INTO contact (name, subject_id, status, expired_after, created_at, updated_at)
+         VALUES (?1, ?2, 'applicant', unixepoch()+3600, 1, 1),
+                ('other.dhttp.net', ?2, 'active', NULL, 1, 1),
+                ('recipient.dhttp.net', ?2, 'recipient', unixepoch()+3600, 1, 1)",
+        params![visitor.name(), visitor.subject_id().as_str()],
+    )
+    .unwrap();
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        state.access.clone(),
+        crate::routes::authorize,
+    ));
+    let read = |query: &str| {
+        let request = Request::get(format!("/std/contact{query}"))
+            .extension(authority.clone())
+            .body(Body::empty())
+            .unwrap();
+        router.clone().oneshot(request)
+    };
+
+    for (query, status, application_id) in [
+        ("", StatusCode::OK, None),
+        #[cfg(feature = "compat-wire")]
+        ("?name=ALICE%2Edhttp%2Enet", StatusCode::OK, None),
+        #[cfg(feature = "compat-wire")]
+        (
+            "?application_id=request%2D1",
+            StatusCode::OK,
+            Some("request-1"),
+        ),
+        #[cfg(feature = "compat-wire")]
+        (
+            "?name=alice&application_id=request-1",
+            StatusCode::OK,
+            Some("request-1"),
+        ),
+        #[cfg(feature = "compat-wire")]
+        ("?name=other.dhttp.net", StatusCode::FORBIDDEN, None),
+    ] {
+        let response = read(query).await.unwrap();
+        assert_eq!(response.status(), status, "{query}");
+        if status == StatusCode::OK {
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["name"], state.endpoint.name().unwrap());
+            assert_eq!(body["subject_id"], "a".repeat(64));
+            assert_eq!(
+                body["status"],
+                if query.is_empty() {
+                    "applicant"
+                } else {
+                    "pending"
+                }
+            );
+            assert_eq!(
+                body.get("application_id").and_then(Value::as_str),
+                application_id
+            );
+        }
+    }
+
+    for query in [
+        "?",
+        "?other=1",
+        "?name=alice&name=alice",
+        "?application_id=1&application_id=2",
+        "?name=",
+        "?application_id=",
+        "?application_id=%0A",
+        &format!("?application_id={}", "x".repeat(129)),
+        #[cfg(not(feature = "compat-wire"))]
+        "?name=alice.dhttp.net",
+        #[cfg(not(feature = "compat-wire"))]
+        "?application_id=request-1",
+    ] {
+        assert_eq!(
+            read(query).await.unwrap().status(),
+            StatusCode::BAD_REQUEST,
+            "{query}"
+        );
+    }
+
+    #[cfg(feature = "compat-wire")]
+    {
+        db.execute(
+            "UPDATE contact SET subject_id=?2 WHERE name=?1",
+            params![visitor.name(), "b".repeat(64)],
+        )
+        .unwrap();
+        assert_eq!(
+            read("?application_id=request-1").await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let recipient = crate::test_support::identity::endpoint("recipient");
+        let response = router
+            .oneshot(
+                Request::get("/std/contact?name=recipient")
+                    .extension(recipient.local_authority().unwrap().unwrap())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 }
