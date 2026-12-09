@@ -151,7 +151,10 @@ pub(crate) fn canonical(path: &str) -> Result<String> {
 }
 
 pub(super) fn normalize_uri(uri: &http::Uri) -> Result<http::Uri> {
-    let path = canonical(uri.path())?;
+    let path = uri.path();
+    #[cfg(feature = "compat-wire")]
+    let path = crate::compat::catalog_path(path);
+    let path = canonical(path)?;
     if uri.path() == path {
         return Ok(uri.clone());
     }
