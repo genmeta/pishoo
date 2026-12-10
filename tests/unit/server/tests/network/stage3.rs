@@ -269,6 +269,17 @@ async fn stage3_real_components_across_two_identities() {
         crate::routes::agents::subject(&own.local_authority().unwrap().unwrap()).unwrap();
     let bob_sid =
         crate::routes::agents::subject(&peer.local_authority().unwrap().unwrap()).unwrap();
+    let contact = json_request(
+        own,
+        &alice,
+        Method::GET,
+        "/std/contact/bob",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(contact["status"], "active");
+    assert_eq!(contact["subject_id"], bob_sid);
 
     let probe_identity = "/host-probe/identity";
     allow(&alice, &bob, Method::GET, probe_identity).await;
