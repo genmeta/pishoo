@@ -61,6 +61,19 @@ async fn signed_forward_checks_appointment_and_records_the_authenticated_result(
         )
         .await
         .unwrap();
+    let document = serde_json::json!({
+        "info":{"title":"Test App","version":"1.0.0","description":"Ordinary ACL test","license":{"name":"MIT"}},
+        "x-pishoo":{"kind":"app","publisher":"std.dhttp.net","name":"introduction","entry":"/","dependencies":[]}
+    });
+    let package = crate::package::tests::package_fixture(
+        &document,
+        &[],
+        BTreeMap::from([("index.html".into(), b"ordinary ACL".to_vec())]),
+        &crate::package::tests::publisher("std.dhttp.net", 'a'),
+    );
+    crate::package::install_app(&b.profile, "std.dhttp.net/introduction", &package).unwrap();
+    b.sandbox.write().unwrap().load_libs(&b.profile).unwrap();
+    b.router = fixture_router(&b, Router::new());
     a.config.listen = "loopback".into();
     b.config.listen = "loopback".into();
     a.listen().unwrap();
@@ -308,6 +321,28 @@ async fn signed_forward_checks_appointment_and_records_the_authenticated_result(
             .await
             .unwrap()
             .status(),
-        StatusCode::OK
+        StatusCode::FORBIDDEN
+    );
+
+    let path = "/app/introduction/";
+    let uri: http::Uri = format!("https://bob.dhttp.net{path}").parse().unwrap();
+    assert_eq!(
+        a.endpoint.get(uri.clone()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    b.access
+        .set_rule(
+            access_control::Method::Specified(Method::GET),
+            "/app/introduction",
+            access_control::Effect::Allow,
+            access_control::Grantee::One(a.endpoint.name().unwrap().into()),
+        )
+        .await
+        .unwrap();
+    let response = a.endpoint.get(uri).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        &b"ordinary ACL"[..]
     );
 }

@@ -21,7 +21,29 @@ jobs:
           sudo apt-get install --assume-yes --no-install-recommends libpam0g-dev
       - uses: taiki-e/install-action@cargo-llvm-cov
       # Limit test parallelism to 1 thread to avoid resource contention
-      - run: cargo llvm-cov --locked --all-features --workspace --lcov --output-path lcov.info -- --test-threads=1
+      - run: cargo llvm-cov --locked --all-features --workspace --no-report -- --test-threads=1
+      - name: Cover isolated network regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests=(
+            server::tests::network::websocket_real_h3_ha_roundtrip
+            server::tests::network::ocsp_refresh_replaces_live_credentials_without_reloading_application
+            server::tests::network::identity_validation_failure_skips_profile_and_loads_other_identities
+            server::tests::network::config_api_real_h3_persistence_authorization_and_restart
+            server::tests::network::contact_direct_delivery_over_quic_and_denial_leave_no_outbound_queue
+            server::tests::network::signed_http::signed_forward_checks_appointment_and_records_the_authenticated_result
+            server::tests::network::system::device_admin_registration_and_authorization_over_h3
+            server::tests::network::transport::transport_static_ranges_and_conditionals
+            sandbox::tests::store_network::store_app_updates_exact_dependencies_through_the_management_api
+            server::tests::network::transport::transport_multithread_connectivity
+          )
+          for test in "${tests[@]}"; do
+            cargo llvm-cov --locked --all-features -p pishoo --lib --no-report -- "$test" --ignored --exact \
+              | tee "$RUNNER_TEMP/pishoo-isolated-test.log"
+            grep -Fq "test result: ok. 1 passed;" "$RUNNER_TEMP/pishoo-isolated-test.log"
+          done
+      - run: cargo llvm-cov report --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5

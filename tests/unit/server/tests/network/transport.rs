@@ -185,14 +185,17 @@ async fn transport_static_ranges_and_conditionals() {
             response.headers()[http::header::CONTENT_RANGE],
             "bytes */262144"
         );
-        assert!(
-            response
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .is_empty()
+        assert_eq!(
+            response.headers()[http::header::CONTENT_TYPE],
+            "application/json"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "error": "range_not_satisfiable",
+                "message": StatusCode::RANGE_NOT_SATISFIABLE.canonical_reason().unwrap(),
+            })
         );
 
         let response = client.get(uri.clone()).await.unwrap();
