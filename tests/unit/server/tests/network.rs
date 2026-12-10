@@ -1544,6 +1544,21 @@ async fn contact_direct_delivery_over_quic_and_denial_leave_no_outbound_queue() 
         )
         .unwrap()
     };
+    let wait_for_decision = async |expected: &str| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let contacts = lookup(alice, alice_owner.clone(), "list").await;
+                let status = &contacts["items"][0]["status"];
+                if status == expected {
+                    break;
+                }
+                assert_eq!(status, "recipient", "{contacts}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("contact never reached {expected}"));
+    };
     let outgoing = lookup(alice, alice_owner.clone(), "list").await;
     assert_eq!(outgoing["items"][0]["status"], "recipient");
     assert_eq!(
@@ -1591,10 +1606,7 @@ async fn contact_direct_delivery_over_quic_and_denial_leave_no_outbound_queue() 
     )
     .await;
     assert_eq!(approved.status(), StatusCode::OK);
-    assert_eq!(
-        lookup(alice, alice_owner.clone(), "list").await["items"][0]["status"],
-        "active"
-    );
+    wait_for_decision("active").await;
     assert_eq!(
         bob.access
             .list_rules_for_grantee(alice.endpoint.name().unwrap())
@@ -1657,10 +1669,7 @@ async fn contact_direct_delivery_over_quic_and_denial_leave_no_outbound_queue() 
         .status(),
         StatusCode::OK
     );
-    assert_eq!(
-        lookup(alice, alice_owner.clone(), "list").await["items"][0]["status"],
-        "rejected"
-    );
+    wait_for_decision("rejected").await;
     assert_eq!(
         contact(
             Method::POST,
