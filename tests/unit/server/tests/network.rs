@@ -824,7 +824,7 @@ async fn identity_validation_failure_skips_profile_and_loads_other_identities() 
     )
     .unwrap();
     let api = br#"{"openapi":"3.1.0","info":{"title":"Legacy fixture","version":"1.0.0"},
-        "paths":{"/profile":{"post":{}},"/native":{"get":{}},"/sys/package/list":{"get":{}}}}"#;
+        "paths":{"/profile":{"post":{}},"/native":{"get":{}},"/sys/pkg/list":{"get":{}}}}"#;
     append_openapi(&mut legacy, api);
     let wasm = profile.join("lib/std/profile.wasm.1.0.0");
     std::fs::write(&wasm, legacy).unwrap();
@@ -860,9 +860,9 @@ async fn identity_validation_failure_skips_profile_and_loads_other_identities() 
     assert!(server.listener.is_some());
     let nil = serde_json::Value::Null;
     let (status, catalog) =
-        owner_request(&server, Method::GET, "/std/sys/package/list", nil.clone()).await;
+        owner_request(&server, Method::GET, "/std/sys/pkg/list", nil.clone()).await;
     assert_eq!(status, StatusCode::OK);
-    let items = catalog["items"].as_array().unwrap();
+    let items = catalog.as_array().unwrap();
     assert_eq!(items.len(), 4);
     for item in items
         .iter()
@@ -875,7 +875,7 @@ async fn identity_validation_failure_skips_profile_and_loads_other_identities() 
     let (status, detail) = owner_request(
         &server,
         Method::GET,
-        "/std/sys/package/std/profile",
+        "/std/sys/pkg/std/profile",
         nil.clone(),
     )
     .await;
@@ -934,7 +934,7 @@ async fn identity_validation_failure_skips_profile_and_loads_other_identities() 
         .unwrap();
     let visitor = crate::test_support::identity::load("valid").await.unwrap();
     for (method, path) in [
-        (Method::DELETE, "/std/sys/package/broken"),
+        (Method::DELETE, "/std/sys/pkg/broken"),
         (Method::GET, "/std/profile"),
     ] {
         let response = visitor
@@ -1024,14 +1024,9 @@ async fn identity_validation_failure_skips_profile_and_loads_other_identities() 
     assert_eq!(review_count(), reviews_before);
 
     assert_eq!(
-        owner_request(
-            &server,
-            Method::DELETE,
-            "/std/sys/package/broken",
-            nil.clone()
-        )
-        .await
-        .0,
+        owner_request(&server, Method::DELETE, "/std/sys/pkg/broken", nil.clone())
+            .await
+            .0,
         StatusCode::NO_CONTENT
     );
     assert!(
@@ -1150,7 +1145,16 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
     let (status, saved) = owner_bytes(
         &server,
         Method::PUT,
-        "/std/sys/package/note",
+        "/std/sys/pkg/note",
+        &wasm,
+        "application/wasm",
+    )
+    .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{saved}");
+    let (status, saved) = owner_bytes(
+        &server,
+        Method::POST,
+        "/std/sys/pkg/install",
         &wasm,
         "application/wasm",
     )
@@ -1179,11 +1183,11 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
         owner_request(
             &server,
             Method::GET,
-            "/std/sys/package/list",
+            "/std/sys/pkg/list",
             serde_json::Value::Null
         )
         .await
-        .1["items"][0]["id"],
+        .1[0]["id"],
         "alice.dhttp.net/note"
     );
     assert!(server.sandbox.read().unwrap().libs.is_empty());
@@ -1353,18 +1357,18 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
         owner_request(
             &server,
             Method::GET,
-            "/std/sys/package/list",
+            "/std/sys/pkg/list",
             serde_json::Value::Null
         )
         .await
-        .1["items"][0]["id"],
+        .1[0]["id"],
         "alice.dhttp.net/note"
     );
     assert_eq!(
         owner_request(
             &server,
             Method::DELETE,
-            "/std/sys/package/note",
+            "/std/sys/pkg/note",
             serde_json::Value::Null
         )
         .await
@@ -1398,7 +1402,7 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let response = alice
         .get(
-            format!("https://{}/std/sys/package/list", server.name())
+            format!("https://{}/std/sys/pkg/list", server.name())
                 .parse()
                 .unwrap(),
         )

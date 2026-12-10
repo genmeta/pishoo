@@ -158,7 +158,7 @@ async fn phase_c_candidates_validate_and_communication_cycle_upgrades_atomically
             .collect::<Vec<_>>();
         let mut request = Request::builder()
             .method(Method::DELETE)
-            .uri("/std/sys/package")
+            .uri("/std/sys/pkg")
             .header("content-type", "application/json")
             .body(axum::body::Body::from(json!({"packages":ids}).to_string()))
             .unwrap();

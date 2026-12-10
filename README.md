@@ -124,7 +124,7 @@ account that owns the identity**, replacing `alice.smith` with its name:
 genmeta install workspace --id alice.smith
 ```
 
-The command calls the running identity's Pishoo installation API. Pishoo downloads and verifies the Workspace package and its declared exact dependencies. The page is available at `https://<identity>/app/workspace/` after installation. Selected versions must already be published to the store. Installation and updates use `POST /std/sys/pkg/install` with exactly `author`, `name` and `version`; there is no local-package upload fallback.
+The command calls the running identity's Pishoo installation API. Pishoo downloads and verifies the Workspace package and its declared exact dependencies. The page is available at `https://<identity>/app/workspace/` after installation. Selected versions must already be published to the store. Installation and updates use `POST /std/sys/pkg/install` with an exact `name` and `version` and an optional `author`. A `packages` array in the request installs or updates the requested releases in one transaction. The installed catalog is a JSON array at `GET /std/sys/pkg/list`.
 
 Pishoo package installation and startup initialize native services and databases
 without downloading business Apps or invoking gmutils. Store unavailability does

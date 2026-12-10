@@ -236,7 +236,21 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
     sandbox.load_libs(&profile).unwrap();
     let sandbox = Arc::new(RwLock::new(sandbox));
     let router = pkg_management_router(profile.clone(), endpoint(), sandbox.clone());
-    let path = "/std/sys/package/note";
+    let path = "/std/sys/pkg/note";
+    let head = router
+        .clone()
+        .oneshot(request(Method::HEAD, path, AxumBody::empty()))
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()["package-id"], "alice.dhttp.net/note");
+    assert!(
+        sandbox
+            .read()
+            .unwrap()
+            .libs
+            .contains_key("alice.dhttp.net/note")
+    );
     let response = router
         .clone()
         .oneshot(request(Method::GET, path, AxumBody::empty()))
@@ -269,11 +283,7 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
     assert!(value["openapi"]["paths"].get("/upload").is_some());
     let response = router
         .clone()
-        .oneshot(request(
-            Method::GET,
-            "/std/sys/package/list",
-            AxumBody::empty(),
-        ))
+        .oneshot(request(Method::GET, "/std/sys/pkg/list", AxumBody::empty()))
         .await
         .unwrap();
     let list: Value = serde_json::from_slice(
@@ -282,8 +292,8 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(list["items"][0]["endpoints"], serde_json::json!([]));
-    assert!(list["items"][0].get("openapi").is_none());
+    assert_eq!(list[0]["endpoints"], serde_json::json!([]));
+    assert!(list[0].get("openapi").is_none());
     let database =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     database
@@ -307,6 +317,8 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
         .execute("UPDATE package SET version='1.2.3' WHERE name='note'", [])
         .unwrap();
     for old in [
+        "/std/sys/package/list",
+        "/std/sys/package/note",
         "/std/sys/pkg/lib",
         "/std/sys/pkg/lib/note",
         "/std/sys/pkg/store-install",
@@ -392,13 +404,11 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
     ))));
     let router = pkg_management_router(profile.clone(), endpoint(), sandbox.clone());
     for (path, method, allow) in [
-        ("/std/sys/package/list", Method::POST, "GET,HEAD"),
-        ("/std/sys/package/list", Method::PUT, "GET,HEAD"),
-        (
-            "/std/sys/package/note",
-            Method::PATCH,
-            "GET,HEAD,PUT,DELETE",
-        ),
+        ("/std/sys/pkg/list", Method::POST, "GET,HEAD"),
+        ("/std/sys/pkg/install", Method::GET, "POST"),
+        ("/std/sys/pkg/install", Method::DELETE, "POST"),
+        ("/std/sys/pkg", Method::POST, "DELETE"),
+        ("/std/sys/pkg/note", Method::PUT, "GET,HEAD,DELETE"),
     ] {
         let response = router
             .clone()
@@ -414,8 +424,22 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
             allow
         );
     }
+    for (method, path) in [
+        (Method::POST, "/std/sys/package"),
+        (Method::PUT, "/std/sys/package/note"),
+    ] {
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request(method, path, AxumBody::empty()))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+        );
+    }
     for version in ["v2", "v2, v1"] {
-        let mut req = request(Method::GET, "/std/sys/package/list", AxumBody::empty());
+        let mut req = request(Method::GET, "/std/sys/pkg/list", AxumBody::empty());
         req.headers_mut()
             .insert("accept-versions", version.parse().unwrap());
         assert_eq!(
@@ -431,9 +455,9 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
         let mut req = request(
             method.clone(),
             if method == Method::POST {
-                "/std/sys/package"
+                "/std/sys/pkg/install"
             } else {
-                "/std/sys/package/note"
+                "/std/sys/pkg/note"
             },
             AxumBody::empty(),
         );
@@ -446,7 +470,7 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
             StatusCode::BAD_REQUEST
         );
     }
-    let mut trailer = request(Method::POST, "/std/sys/package", AxumBody::from("{}"));
+    let mut trailer = request(Method::POST, "/std/sys/pkg/install", AxumBody::from("{}"));
     trailer
         .headers_mut()
         .insert("trailer", "signature".parse().unwrap());
@@ -463,7 +487,7 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
             .clone()
             .oneshot(request(
                 Method::POST,
-                "/std/sys/package",
+                "/std/sys/pkg/install",
                 AxumBody::from_stream(broken)
             ))
             .await
@@ -476,7 +500,7 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
             .clone()
             .oneshot(request(
                 Method::GET,
-                "/std/sys/package/list",
+                "/std/sys/pkg/list",
                 AxumBody::from("x")
             ))
             .await
@@ -488,11 +512,7 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
     assert_eq!(
         router
             .clone()
-            .oneshot(request(
-                Method::GET,
-                "/std/sys/package/list",
-                AxumBody::empty()
-            ))
+            .oneshot(request(Method::GET, "/std/sys/pkg/list", AxumBody::empty()))
             .await
             .unwrap()
             .status(),
@@ -502,7 +522,7 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
         router
             .oneshot(request(
                 Method::DELETE,
-                "/std/sys/package/note",
+                "/std/sys/pkg/note",
                 AxumBody::empty()
             ))
             .await
@@ -510,6 +530,47 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
             .status(),
         StatusCode::FORBIDDEN
     );
+}
+
+#[tokio::test]
+async fn package_management_rejects_reserved_package_names() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = profile(root.path());
+    let runtime = Arc::new(WasmRuntime::new().unwrap());
+    let router = pkg_management_router(
+        profile,
+        endpoint(),
+        Arc::new(RwLock::new(Sandbox::new(runtime))),
+    );
+    for name in ["list", "install"] {
+        assert!(valid_id(name).is_err());
+        assert!(valid_id(&format!("alice.dhttp.net/{name}")).is_err());
+        assert!(valid_id(&format!("tools/{name}")).is_ok());
+        let release = serde_json::json!({"name":name,"version":"1.0.0"});
+        for body in [release.clone(), serde_json::json!({"packages":[release]})] {
+            let response = router
+                .clone()
+                .oneshot(request(
+                    Method::POST,
+                    "/std/sys/pkg/install",
+                    AxumBody::from(body.to_string()),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+        }
+        for path in [
+            format!("/std/sys/pkg/{name}/"),
+            format!("/std/sys/pkg/alice.dhttp.net/{name}"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(request(Method::GET, &path, AxumBody::empty()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -538,7 +599,7 @@ async fn another_authors_same_name_install_preserves_legacy_data_before_store_re
         Duration::from_secs(2),
         router.oneshot(request(
             Method::POST,
-            "/std/sys/package",
+            "/std/sys/pkg/install",
             AxumBody::from(
                 serde_json::json!({"author":"bob.dhttp.net","name":"note","version":"1.0.0"})
                     .to_string(),

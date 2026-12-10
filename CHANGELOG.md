@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Restore the package catalog and installation endpoints used by released Workspace and genmeta clients. Return a top-level array from `GET /std/sys/pkg/list` and accept both single and atomic batch installations at `POST /std/sys/pkg/install`.
+
 ## [0.9.3] - 2026-12-10
 
 - Serve precompressed JavaScript and CSS App assets to clients that accept gzip. Range reads keep the original byte offsets.
@@ -267,7 +271,7 @@ Pishoo and pishoo-common advance to 0.9.0-preview.3. The unchanged SDK remains
 ### Changed
 
 - Native services and business APIs share `/std` by actual path and method;
-  management uses `/std/sys/settings`, `/std/sys/proxies` and `/std/sys/package`.
+  native management covers settings, proxies and packages.
 - Apply enabled/listen/proxy settings and discover identities at runtime.
   Linux root services discover the global and system accounts' identity homes.
 - Keep host DEB/RPM/Homebrew packages independent of business WEBCs and gmutils;
