@@ -57,21 +57,22 @@ async fn dependent_libs_use_standard_local_http_with_real_caller_identity() {
         std::env::var_os("PISHOO_PROFILE_REPO")
             .expect("set PISHOO_PROFILE_REPO to the independent Profile checkout"),
     );
-    let message_repo = std::path::PathBuf::from(
-        std::env::var_os("PISHOO_MESSAGE_REPO")
-            .expect("set PISHOO_MESSAGE_REPO to the independent Message checkout"),
-    );
     let mut profile_doc: Value =
         serde_json::from_slice(&std::fs::read(profile_repo.join("openapi.json")).unwrap()).unwrap();
-    let publisher = "alice.dhttp.net";
-    profile_doc["x-pishoo"] = json!({"kind":"lib","publisher":publisher,"name":"profile",
+    let publisher = "dev.genmeta.tech.dhttp.net";
+    profile_doc["x-pishoo"] = json!({"kind":"lib","publisher":publisher,"name":"std/profile",
         "dependencies":[]});
-    let profile_id = format!("{publisher}/profile");
-    let probe_id = format!("{publisher}/http-probe");
+    let profile_id = format!("{publisher}/std/profile");
+    let probe_id = format!("{publisher}/std/http-probe");
     let authority = crate::package::tests::publisher(publisher, 'a');
     let profile_package = crate::package::tests::package_fixture(
         &profile_doc,
-        &std::fs::read(profile_repo.join("dist/lib.wasm")).unwrap(),
+        &std::fs::read(
+            std::env::var_os("PISHOO_PROFILE_COMPONENT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| profile_repo.join("dist/lib.wasm")),
+        )
+        .expect("build Profile with matching OpenAPI first"),
         std::collections::BTreeMap::new(),
         &authority,
     );
@@ -82,19 +83,31 @@ async fn dependent_libs_use_standard_local_http_with_real_caller_identity() {
                 "tests/fixtures/lib-http-probe/target/wasm32-wasip2/release/lib_http_probe.wasm",
             )
         });
-    let probe_doc = json!({"openapi":"3.1.0","info":{"title":"HTTP probe","description":"Probe local Lib calls","version":"0.1.0","license":{"name":"MIT"}},"x-pishoo":{"kind":"lib","publisher":publisher,"name":"http-probe","dependencies":[{"publisher":publisher,"name":"profile","version":profile_doc["info"]["version"]}]},"paths":{"/call":{"get":{"operationId":"call","summary":"Call dependency"}}}});
-    let probe = crate::package::tests::package_fixture(
-        &probe_doc,
-        &std::fs::read(probe_path).expect("build lib-http-probe first"),
+    let probe_wasm = std::fs::read(probe_path).expect("build lib-http-probe first");
+    let inspector_doc = json!({
+        "openapi":"3.1.0",
+        "info":{"title":"HTTP inspector","description":"Report local service caller","version":"0.1.0","license":{"name":"MIT"}},
+        "x-pishoo":{"kind":"lib","publisher":publisher,"name":"std/http-inspector","dependencies":[]},
+        "paths":{"/http-inspector/identity":{"get":{"operationId":"inspect","summary":"Report caller"}}}
+    });
+    let inspector = crate::package::tests::package_fixture(
+        &inspector_doc,
+        &probe_wasm,
         std::collections::BTreeMap::new(),
         &authority,
     );
-    let mut chat_doc: Value =
-        serde_json::from_slice(&std::fs::read(message_repo.join("openapi.json")).unwrap()).unwrap();
-    chat_doc["x-pishoo"] = json!({"kind":"lib","publisher":publisher,"name":"message","dependencies":[],"access-groups":{"message":{"title":"1v1聊天","operations":["receiveMessage"]}}});
-    let chat = crate::package::tests::package_fixture(
-        &chat_doc,
-        &std::fs::read(message_repo.join("dist/lib.wasm")).expect("build message-lib first"),
+    let probe_doc = json!({
+        "openapi":"3.1.0",
+        "info":{"title":"HTTP probe","description":"Probe local Lib calls","version":"0.1.0","license":{"name":"MIT"}},
+        "x-pishoo":{"kind":"lib","publisher":publisher,"name":"std/http-probe","dependencies":[
+            {"publisher":publisher,"name":"std/profile","version":profile_doc["info"]["version"]},
+            {"publisher":publisher,"name":"std/http-inspector","version":"0.1.0"}
+        ]},
+        "paths":{"/http-probe/call":{"get":{"operationId":"call","summary":"Call dependencies"}}}
+    });
+    let probe = crate::package::tests::package_fixture(
+        &probe_doc,
+        &probe_wasm,
         std::collections::BTreeMap::new(),
         &authority,
     );
@@ -102,8 +115,13 @@ async fn dependent_libs_use_standard_local_http_with_real_caller_identity() {
     std::fs::create_dir_all(profile.join("lib")).unwrap();
     load_server_config(&profile).unwrap();
     let runtime = Arc::new(WasmRuntime::new().unwrap());
-    crate::package::install_lib(&profile, &format!("{publisher}/message"), &chat, &runtime)
-        .unwrap();
+    crate::package::install_lib(
+        &profile,
+        &format!("{publisher}/std/http-inspector"),
+        &inspector,
+        &runtime,
+    )
+    .unwrap();
     crate::package::install_lib(&profile, &profile_id, &profile_package, &runtime).unwrap();
     crate::package::install_lib(&profile, &probe_id, &probe, &runtime).unwrap();
     let mut server = load_server(profile.clone(), runtime).await.unwrap();
@@ -111,19 +129,9 @@ async fn dependent_libs_use_standard_local_http_with_real_caller_identity() {
         .access
         .set_rule(
             access_control::Method::Specified(Method::GET),
-            "/http-probe/call",
+            "/std/http-probe/call",
             access_control::Effect::Allow,
             access_control::Grantee::Named,
-        )
-        .await
-        .unwrap();
-    server
-        .access
-        .set_rule(
-            access_control::Method::Specified(Method::GET),
-            "/profile/profile/context",
-            access_control::Effect::Allow,
-            access_control::Grantee::All,
         )
         .await
         .unwrap();
@@ -140,20 +148,27 @@ async fn dependent_libs_use_standard_local_http_with_real_caller_identity() {
         .unwrap();
     let alice = server.endpoint.clone();
     let bob = crate::test_support::identity::load("bob").await.unwrap();
-    let (status, owner) = call(&alice, "/http-probe/call").await;
-    assert_eq!(status, 200);
-    assert_eq!(owner["status"], 200);
-    assert_eq!(owner["caller"][0], "alice.dhttp.net");
-    assert_eq!(owner["response"]["identity_name"], "alice.dhttp.net");
-    let (status, visitor) = call(&bob, "/http-probe/call").await;
-    assert_eq!(status, 200);
-    assert_eq!(visitor["caller"][0], "bob.dhttp.net");
-    assert_eq!(
-        visitor["status"], 200,
-        "the public context preserves the guest identity"
-    );
-    assert_eq!(visitor["response"]["viewer_name"], "bob.dhttp.net");
-    assert_eq!(visitor["response"]["is_owner"], false);
+    for endpoint in [&alice, &bob] {
+        let authority = endpoint.local_authority().unwrap().unwrap();
+        let subject = dhttp_identity::identity::extract_dhttp_subject_key_identifier(
+            authority.certificates(),
+        )
+        .unwrap();
+        let origin = json!({"name":authority.name(),"subject":subject.owner_hash().as_str()});
+        let (status, output) = call(endpoint, "/std/http-probe/call").await;
+        assert_eq!(status, 200);
+        assert_eq!(output["caller"], origin);
+        assert_eq!(
+            output["profile"],
+            json!({"status":200,"body":{
+                "nickname":null,"introduction":null,"updated_at":0,"has_avatar":false
+            }}),
+        );
+        assert_eq!(
+            output["inspector"],
+            json!({"status":200,"body":{"service":"std/http-probe","origin":origin}}),
+        );
+    }
     server.close().await.unwrap();
     drop(listener);
 }
