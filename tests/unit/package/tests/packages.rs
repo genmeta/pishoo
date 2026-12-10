@@ -300,6 +300,7 @@ fn root_package_installs_and_updates_belong_to_identity_owner() {
             );
             install_app(&profile, &format!("{name}/hello"), &app).unwrap();
             document["x-pishoo"]["kind"] = json!("lib");
+            document["x-pishoo"]["name"] = json!("hello-lib");
             document["x-pishoo"]
                 .as_object_mut()
                 .unwrap()
@@ -312,7 +313,14 @@ fn root_package_installs_and_updates_belong_to_identity_owner() {
                 std::collections::BTreeMap::new(),
                 &publisher(name, 'a'),
             );
-            install_lib(&profile, &format!("{name}/hello"), &lib, &runtime).unwrap();
+            install_lib(&profile, &format!("{name}/hello-lib"), &lib, &runtime).unwrap();
+            for package in ["hello", "hello-lib"] {
+                let id = format!("{name}/{package}");
+                assert_eq!(
+                    installed_packages(&profile, Some(&id)).unwrap()["version"],
+                    version
+                );
+            }
             for kind in ["app", "lib"] {
                 let mut pending = vec![profile.join(kind)];
                 while let Some(path) = pending.pop() {
