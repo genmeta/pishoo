@@ -134,7 +134,7 @@ pub(crate) fn pkg_management_router(
     endpoint: dhttp::Endpoint,
     sandbox: Arc<RwLock<Sandbox>>,
 ) -> axum::Router {
-    use axum::routing::{get, post};
+    use axum::routing::{delete, get, post};
     let handler = move |request: http::Request<axum::body::Body>| {
         let (profile, endpoint, sandbox) = (profile.clone(), endpoint.clone(), sandbox.clone());
         async move {
@@ -171,15 +171,10 @@ pub(crate) fn pkg_management_router(
         }
     };
     axum::Router::new()
-        .route("/std/sys/package/list", get(handler.clone()))
-        .route(
-            "/std/sys/package",
-            post(handler.clone()).delete(handler.clone()),
-        )
-        .route(
-            "/std/sys/package/{*name}",
-            get(handler.clone()).put(handler.clone()).delete(handler),
-        )
+        .route("/std/sys/pkg/list", get(handler.clone()))
+        .route("/std/sys/pkg/install", post(handler.clone()))
+        .route("/std/sys/pkg", delete(handler.clone()))
+        .route("/std/sys/pkg/{*name}", get(handler.clone()).delete(handler))
 }
 
 async fn pkg_management_request(
@@ -206,10 +201,10 @@ async fn pkg_management_request(
     let path = request.uri().path();
     let method = request.method().clone();
     let id = path
-        .strip_prefix("/std/sys/package/")
-        .filter(|name| *name != "list")
+        .strip_prefix("/std/sys/pkg/")
+        .filter(|name| !matches!(*name, "list" | "install"))
         .map(str::to_owned);
-    let installing = matches!(method, Method::POST | Method::PUT);
+    let installing = method == Method::POST;
     let batch_remove = method == Method::DELETE && id.is_none();
     let reads_json = installing || batch_remove;
     if request.uri().query().is_some() {
@@ -316,98 +311,61 @@ async fn pkg_management_request(
     if installing {
         let input: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|_| Error::BadRequest("invalid store installation JSON".into()))?;
-        if method == Method::POST
-            && input
-                .as_object()
-                .is_some_and(|v| v.len() == 1 && v.contains_key("packages"))
+        let release = |value: &serde_json::Value| {
+            if value.as_object().is_none_or(|fields| {
+                fields
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "author" | "name" | "version"))
+            }) {
+                return Err(Error::BadRequest("invalid package release fields".into()));
+            }
+            let text = |key: &str| {
+                value[key]
+                    .as_str()
+                    .ok_or_else(|| Error::BadRequest(format!("missing or invalid {key}")))
+            };
+            let name = text("name")?;
+            valid_id(name)?;
+            if package_name(name) != name {
+                return Err(Error::BadRequest(
+                    "name must be a local package name".into(),
+                ));
+            }
+            let author = match value.get("author") {
+                None => "",
+                Some(_) => {
+                    let author = text("author")?;
+                    if crate::identity::normalize_name(author).as_deref() != Some(author) {
+                        return Err(Error::BadRequest("invalid author".into()));
+                    }
+                    author
+                }
+            };
+            Ok((
+                author.to_owned(),
+                name.to_owned(),
+                text("version")?.to_owned(),
+            ))
+        };
+        if input
+            .as_object()
+            .is_some_and(|v| v.len() == 1 && v.contains_key("packages"))
         {
             let items = input["packages"]
                 .as_array()
-                .filter(|items| !items.is_empty() && items.len() <= 100)
+                .filter(|items| (1..=100).contains(&items.len()))
                 .ok_or_else(|| Error::BadRequest("packages requires 1 to 100 releases".into()))?;
-            let mut roots = Vec::new();
-            for item in items {
-                if item.as_object().is_none_or(|v| {
-                    v.len() != 2 + usize::from(v.contains_key("author"))
-                        || v.keys()
-                            .any(|k| !matches!(k.as_str(), "author" | "name" | "version"))
-                }) {
-                    return Err(Error::BadRequest("invalid installation root".into()));
-                }
-                let name = item["name"]
-                    .as_str()
-                    .ok_or_else(|| Error::BadRequest("missing name".into()))?;
-                valid_id(name)?;
-                if name.split('/').next().is_some_and(|part| {
-                    crate::identity::normalize_name(part).as_deref() == Some(part)
-                }) {
-                    return Err(Error::BadRequest("name must be a package name".into()));
-                }
-                let author = match item.get("author") {
-                    None => "",
-                    Some(v) => v
-                        .as_str()
-                        .filter(|v| crate::identity::normalize_name(v).as_deref() == Some(*v))
-                        .ok_or_else(|| Error::BadRequest("invalid author".into()))?,
-                };
-                let version = item["version"]
-                    .as_str()
-                    .ok_or_else(|| Error::BadRequest("missing version".into()))?;
-                roots.push((author.to_owned(), name.to_owned(), version.to_owned()));
-            }
+            let roots = items.iter().map(release).collect::<Result<Vec<_>>>()?;
             let values =
                 store::install_store_packages(&profile, &endpoint, &roots, &sandbox).await?;
             return Ok(axum::Json(serde_json::json!({"packages":values})).into_response());
         }
-        if input.as_object().is_none_or(|fields| {
-            fields
-                .keys()
-                .any(|key| !matches!(key.as_str(), "author" | "name" | "version"))
-        }) {
-            return Err(Error::BadRequest("invalid package release fields".into()));
-        }
-        let text = |key: &str| {
-            input
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| Error::BadRequest(format!("missing or invalid {key}")))
-        };
-        let name = match (id.as_deref(), input.get("name")) {
-            (Some(name), None) => name,
-            (Some(name), Some(value)) if value == name => name,
-            (None, Some(_)) => text("name")?,
-            _ => {
-                return Err(Error::BadRequest(
-                    "package name must match the resource".into(),
-                ));
-            }
-        };
-        valid_id(name)?;
-        if name
-            .split('/')
-            .next()
-            .is_some_and(|part| crate::identity::normalize_name(part).as_deref() == Some(part))
-        {
-            return Err(Error::BadRequest(
-                "name must be a package short name".into(),
-            ));
-        }
-        let value = install_store_package(
-            &profile,
-            &endpoint,
-            if input.get("author").is_some() {
-                text("author")?
-            } else {
-                ""
-            },
-            name,
-            text("version")?,
-            &sandbox,
-        )
-        .await?;
+        let (author, name, version) = release(&input)?;
+        let value =
+            install_store_package(&profile, &endpoint, &author, &name, &version, &sandbox).await?;
         return Ok(axum::Json(value).into_response());
     }
-    if method == Method::GET {
+    if matches!(method, Method::GET | Method::HEAD) {
         let detail = id.is_some();
         let (mut value, loaded) = tokio::task::spawn_blocking(move || -> Result<_> {
             let sandbox = sandbox.read().unwrap();
@@ -458,12 +416,7 @@ async fn pkg_management_request(
             .map(http::HeaderValue::from_str)
             .transpose()
             .map_err(|_| Error::InvalidConfig("invalid installed package ID".into()))?;
-        let mut response = axum::Json(if detail {
-            value
-        } else {
-            serde_json::json!({"items":value})
-        })
-        .into_response();
+        let mut response = axum::Json(value).into_response();
         if let Some(id) = package_id {
             response.headers_mut().insert("package-id", id);
         }
@@ -496,12 +449,7 @@ async fn pkg_management_request(
             return Ok(());
         };
         valid_id(&registered)?;
-        if registered
-            .split_once('/')
-            .map(|(_, name)| name)
-            .or(Some(&registered[..]))
-            != Some(name)
-        {
+        if package_name(&registered) != name {
             return Err(Error::InvalidConfig(
                 "invalid installed package name".into(),
             ));

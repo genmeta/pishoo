@@ -167,7 +167,8 @@ pub(crate) fn move_identity_resource(
 
 pub(crate) fn valid_id(id: &str) -> Result<()> {
     let name = package_name(id);
-    if name.len() > 63
+    if matches!(name, "list" | "install")
+        || name.len() > 63
         || !name.split('/').all(|segment| {
             segment.len() <= 63
                 && segment

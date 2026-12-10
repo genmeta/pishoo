@@ -297,7 +297,7 @@ async fn batch_removal_of_a_cycle_checks_external_dependents_and_rolls_back_reso
     let delete = |suffix: &str, body: Body| {
         let mut request = Request::builder()
             .method(Method::DELETE)
-            .uri(format!("/std/sys/package{suffix}"))
+            .uri(format!("/std/sys/pkg{suffix}"))
             .header("content-type", "application/json")
             .body(body)
             .unwrap();

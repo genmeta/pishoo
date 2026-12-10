@@ -63,10 +63,15 @@ async fn mount_and_listen_remain_owner_only_under_explicit_path_acl() {
             "/std/sys/mount",
             r#"{"location":"/delegated","proxy_pass":"127.0.0.1:8080"}"#,
         ),
-        (Method::GET, "/std/sys/package/list", ""),
-        (Method::GET, "/std/sys/package/echo", ""),
-        (Method::POST, "/std/sys/package", "{}"),
-        (Method::DELETE, "/std/sys/package/echo", ""),
+        (Method::GET, "/std/sys/pkg/list", ""),
+        (Method::GET, "/std/sys/pkg/echo", ""),
+        (Method::POST, "/std/sys/pkg/install", "{}"),
+        (Method::DELETE, "/std/sys/pkg/echo", ""),
+        (
+            Method::DELETE,
+            "/std/sys/pkg",
+            r#"{"packages":["alice.dhttp.net/echo"]}"#,
+        ),
     ];
     for (method, path, body) in &operations {
         assert_eq!(
@@ -118,10 +123,11 @@ async fn mount_and_listen_remain_owner_only_under_explicit_path_acl() {
         (Method::PATCH, "/std/sys/listen"),
         (Method::GET, "/std/sys/mount/list"),
         (Method::PUT, "/std/sys/mount"),
-        (Method::GET, "/std/sys/package/list"),
-        (Method::GET, "/std/sys/package/echo"),
-        (Method::POST, "/std/sys/package"),
-        (Method::DELETE, "/std/sys/package/echo"),
+        (Method::GET, "/std/sys/pkg/list"),
+        (Method::GET, "/std/sys/pkg/echo"),
+        (Method::POST, "/std/sys/pkg/install"),
+        (Method::DELETE, "/std/sys/pkg/echo"),
+        (Method::DELETE, "/std/sys/pkg"),
     ] {
         server
             .access
@@ -134,8 +140,15 @@ async fn mount_and_listen_remain_owner_only_under_explicit_path_acl() {
             .await
             .unwrap();
     }
-    for (method, path, body) in &operations[..7] {
-        let expected = if path.starts_with("/std/sys/listen") || path.starts_with("/std/sys/mount")
+    // Exercise the single-package deletion separately, after verifying that the
+    // explicitly granted batch deletion still requires the identity owner.
+    for (method, path, body) in operations
+        .iter()
+        .filter(|(method, path, _)| *method != Method::DELETE || *path != "/std/sys/pkg/echo")
+    {
+        let expected = if path.starts_with("/std/sys/listen")
+            || path.starts_with("/std/sys/mount")
+            || *path == "/std/sys/pkg"
         {
             StatusCode::FORBIDDEN
         } else if *method == Method::POST {
@@ -156,8 +169,11 @@ async fn mount_and_listen_remain_owner_only_under_explicit_path_acl() {
     let config = crate::setup::load_server_config(&server.profile).unwrap();
     assert_ne!(config.listen, "external");
     assert!(config.proxy_locations.is_empty());
+    let installed = crate::package::installed_packages(&server.profile, None).unwrap();
+    assert_eq!(installed.as_array().unwrap().len(), 1);
+    assert_eq!(installed[0]["id"], "alice.dhttp.net/echo");
     for remote in [None, Some(&stranger)] {
-        let mut forged = request(&local, remote, Method::GET, "/std/sys/package/list", "");
+        let mut forged = request(&local, remote, Method::GET, "/std/sys/pkg/list", "");
         forged
             .extensions_mut()
             .insert(Visitor::new(local.name(), subject.clone()));
@@ -196,7 +212,7 @@ async fn mount_and_listen_remain_owner_only_under_explicit_path_acl() {
                 &local,
                 Some(&delegate),
                 Method::DELETE,
-                "/std/sys/package/echo",
+                "/std/sys/pkg/echo",
                 ""
             ))
             .await

@@ -1553,7 +1553,7 @@ async fn singular_host_resources_route_acl_and_personal_files_through_the_normal
     };
 
     for path in [
-        "/std/sys/package/list",
+        "/std/sys/pkg/list",
         "/std/sys/identity/agent/list",
         "/std/sys/listen",
         "/std/sys/mount/list",
