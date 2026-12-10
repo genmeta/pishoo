@@ -67,6 +67,19 @@ async fn wait_for_renewal(delay: Duration, now: impl Fn() -> SystemTime) {
 
 pub(crate) fn cache_ocsp(profile: &IdentityProfile, response: &[u8]) -> Result<()> {
     cache_atomic(profile, response)?;
+    if rustix::process::geteuid().is_root() {
+        use rustix::fs::{Mode, OFlags, open};
+
+        let cache = std::fs::File::from(
+            open(
+                profile.ocsp_path(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        );
+        crate::fs::inherit_owner(&cache, &profile.path().symlink_metadata()?)?;
+    }
     Ok(())
 }
 
