@@ -4,19 +4,20 @@ use std::{io, sync::Arc};
 use tokio::sync::{Notify, mpsc};
 
 use super::{
-    reconcile::Reconciler,
+    reconcile::{Reconciler, account_homes_for_scope},
     refresh::{RefreshState, refresh_network},
 };
 use crate::{
     Error, Result,
-    identity::{HomeScope, IdentityHome},
+    identity::{IdentityHome, service_home_scope},
     sandbox::WasmRuntime,
 };
 
 pub async fn run() -> Result<()> {
     let mut signals = Signals::new()?;
-    let home = IdentityHome::load(HomeScope::User)
-        .map_err(|error| Error::InvalidConfig(error.to_string()))?;
+    let scope = service_home_scope();
+    let home =
+        IdentityHome::load(scope).map_err(|error| Error::InvalidConfig(error.to_string()))?;
     let runtime = Arc::new(WasmRuntime::new()?);
     let database = crate::system::open(&home)?;
     let (commands, mut control) = mpsc::channel(8);
@@ -28,7 +29,8 @@ pub async fn run() -> Result<()> {
     let result: Result<bool> = async {
         let resolver =
             resolver.insert(ddns::Resolver::new(dhttp::Scopes::ALL).map_err(io::Error::other)?);
-        servers.reconcile().await?;
+        let user_homes = account_homes_for_scope(scope)?;
+        servers.reconcile(user_homes.as_deref()).await?;
         let mut refresh = RefreshState::new();
         let network = || refresh_network(resolver);
         loop {
@@ -50,7 +52,11 @@ pub async fn run() -> Result<()> {
                     continue;
                 }
             }
-            if let Err(error) = servers.reconcile().await {
+            let discovery = match account_homes_for_scope(scope) {
+                Ok(user_homes) => servers.reconcile(user_homes.as_deref()).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = discovery {
                 tracing::warn!(%error, "Server discovery failed; retaining active identities");
             }
         }

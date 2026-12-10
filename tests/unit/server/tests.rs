@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
 
-use super::{local_profiles, ocsp::renew_ocsp, *};
+use super::{
+    ocsp::renew_ocsp,
+    reconcile::{discover_profiles, parse_account_homes},
+    *,
+};
 use crate::{Error, identity::IdentityHome, setup::load_server_config};
 
 #[path = "../../common/server_reconciliation.rs"]
 mod reconciliation;
-use reconciliation::reconcile_profiles;
+use reconciliation::{reconcile_profiles, reconcile_profiles_in_homes};
 
 #[tokio::test]
 async fn old_static_files_are_not_exposed_and_proxy_paths_stay_separate() {
@@ -1134,9 +1138,150 @@ fn discovery_uses_only_the_selected_home_and_skips_symlinked_profiles() {
     std::fs::create_dir_all(outside.join("alice/ssl")).unwrap();
     std::fs::create_dir_all(home.join("bob/ssl")).unwrap();
     std::os::unix::fs::symlink(outside.join("alice"), home.join("alice")).unwrap();
-    let profiles = local_profiles(&home).unwrap();
+    let profiles = discover_profiles(&home, None).unwrap();
     assert_eq!(profiles.len(), 1);
     assert_eq!(profiles[0].path(), home.join("bob"));
+}
+
+#[test]
+fn discovery_combines_system_and_user_homes_and_rescans_new_users() {
+    let root = tempfile::tempdir().unwrap();
+    let home = IdentityHome::new(root.path().join("etc/.dhttp"));
+    let users = root.path().join("home");
+    assert!(
+        discover_profiles(
+            &home,
+            Some(&[users.join("alice"), users.join("bob"), users.join("late")])
+        )
+        .unwrap()
+        .is_empty()
+    );
+    for path in [
+        home.join("system/ssl"),
+        users.join("alice/.dhttp/alice/ssl"),
+        users.join("bob/.dhttp/bob/ssl"),
+        users.join("empty"),
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let profiles = discover_profiles(
+        &home,
+        Some(&[users.join("alice"), users.join("bob"), users.join("late")]),
+    )
+    .unwrap();
+    assert_eq!(
+        profiles.iter().map(|p| p.name()).collect::<Vec<_>>(),
+        ["alice.dhttp.net", "bob.dhttp.net", "system.dhttp.net"]
+    );
+    assert_eq!(profiles[0].path(), users.join("alice/.dhttp/alice"));
+    assert_eq!(profiles[2].path(), home.join("system"));
+    std::fs::create_dir_all(users.join("late/.dhttp/late/ssl")).unwrap();
+    assert_eq!(
+        discover_profiles(
+            &home,
+            Some(&[users.join("alice"), users.join("bob"), users.join("late")])
+        )
+        .unwrap()
+        .len(),
+        4
+    );
+    std::fs::remove_dir_all(users.join("bob")).unwrap();
+    assert_eq!(
+        discover_profiles(
+            &home,
+            Some(&[users.join("alice"), users.join("bob"), users.join("late")])
+        )
+        .unwrap()
+        .len(),
+        3
+    );
+    // Ordinary user runs retain single-home behavior and discovery errors.
+    assert_eq!(discover_profiles(&home, None).unwrap().len(), 1);
+    assert!(discover_profiles(&IdentityHome::new(root.path().join("missing")), None).is_err());
+}
+
+#[test]
+fn duplicate_identity_across_homes_reports_both_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let home = IdentityHome::new(root.path().join("etc/.dhttp"));
+    let users = root.path().join("home");
+    let system = home.join("alice");
+    let user = users.join("alice/.dhttp/alice");
+    std::fs::create_dir_all(system.join("ssl")).unwrap();
+    std::fs::create_dir_all(user.join("ssl")).unwrap();
+    let error = discover_profiles(&home, Some(&[users.join("alice")]))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("alice.dhttp.net"), "{error}");
+    assert!(error.contains(system.to_str().unwrap()), "{error}");
+    assert!(error.contains(user.to_str().unwrap()), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn multiuser_discovery_skips_symlinked_homes_and_profiles() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let home = IdentityHome::new(root.path().join("etc/.dhttp"));
+    let users = root.path().join("home");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(outside.join(".dhttp/alice/ssl")).unwrap();
+    std::fs::create_dir_all(users.join("bob/.dhttp")).unwrap();
+    std::fs::create_dir_all(users.join("carol")).unwrap();
+    symlink(&outside, users.join("alice")).unwrap();
+    symlink(outside.join(".dhttp"), users.join("carol/.dhttp")).unwrap();
+    symlink(outside.join(".dhttp/alice"), users.join("bob/.dhttp/alice")).unwrap();
+    assert!(
+        discover_profiles(
+            &home,
+            Some(&[users.join("alice"), users.join("bob"), users.join("carol")])
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn multiuser_discovery_conflict_preserves_running_server() {
+    let root = tempfile::tempdir().unwrap();
+    let server = server(root.path()).await;
+    let runtime = server.sandbox.read().unwrap().runtime.clone();
+    let mut servers = BTreeMap::from([(server.name().to_owned(), server)]);
+    let users = root.path().join("home");
+    std::fs::create_dir_all(users.join("other/.dhttp/alice/ssl")).unwrap();
+    assert!(
+        reconcile_profiles_in_homes(
+            &IdentityHome::new(root.path().to_path_buf()),
+            Some(&[users.join("other")]),
+            &mut servers,
+            runtime
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(servers.len(), 1);
+    assert_eq!(
+        servers["alice.dhttp.net"].profile.path(),
+        root.path().join("alice")
+    );
+    servers
+        .get_mut("alice.dhttp.net")
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+}
+
+#[test]
+fn account_database_uses_actual_homes_across_distributions() {
+    let homes = parse_account_homes(
+        "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\nbob:x:1001:1001::/var/home/bob:/bin/sh\ncustom:x:1002:1002::/srv/users/custom:/bin/sh\nshared:x:1003:1003::/srv/users/custom:/bin/sh\ninvalid:x:1004:1004::relative:/bin/sh\n",
+    );
+    assert_eq!(
+        homes,
+        ["/home/alice", "/root", "/srv/users/custom", "/var/home/bob"]
+            .map(std::path::PathBuf::from)
+    );
 }
 
 #[tokio::test]

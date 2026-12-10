@@ -12,6 +12,15 @@ pub(super) async fn reconcile_profiles(
     servers: &mut BTreeMap<String, Server>,
     runtime: Arc<WasmRuntime>,
 ) -> Result<()> {
+    reconcile_profiles_in_homes(home, None, servers, runtime).await
+}
+
+pub(super) async fn reconcile_profiles_in_homes(
+    home: &IdentityHome,
+    user_homes: Option<&[std::path::PathBuf]>,
+    servers: &mut BTreeMap<String, Server>,
+    runtime: Arc<WasmRuntime>,
+) -> Result<()> {
     // Discovery tests deliberately remove or invalidate the home being scanned.
     let device = tempfile::tempdir()?;
     let database = crate::system::open(&IdentityHome::new(device.path().into()))?;
@@ -24,7 +33,7 @@ pub(super) async fn reconcile_profiles(
         Arc::new(tokio::sync::Notify::new()),
     );
     reconciler.servers = std::mem::take(servers);
-    let result = reconciler.reconcile().await;
+    let result = reconciler.reconcile(user_homes).await;
     *servers = reconciler.servers;
     result
 }
