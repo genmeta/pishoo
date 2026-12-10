@@ -266,7 +266,12 @@ async fn store_app_updates_exact_dependencies_through_the_management_api() {
         String::from_utf8_lossy(&body)
     );
     let conflict: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(conflict["error"]["code"], "dependency_version_conflict");
+    assert_eq!(conflict["error"], "dependency_version_conflict");
+    assert!(
+        conflict["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty())
+    );
     assert_eq!(
         crate::package::installed_packages(&profile, None).unwrap(),
         before

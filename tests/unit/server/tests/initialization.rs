@@ -2,6 +2,79 @@ use access_control::SubjectId;
 
 use super::*;
 
+#[test]
+#[ignore = "requires root; run in an isolated filesystem"]
+fn root_initialization_repairs_identity_directories_and_existing_packages() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    assert!(rustix::process::geteuid().is_root());
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join(".dhttp");
+    let profile = IdentityProfile::try_from(home.join("alice")).unwrap();
+    std::fs::create_dir_all(profile.path()).unwrap();
+    let sibling = home.join("bob");
+    std::fs::create_dir(&sibling).unwrap();
+    let root = std::fs::File::open(profile.path()).unwrap();
+    rustix::fs::fchown(
+        &root,
+        Some(rustix::fs::Uid::from_raw(10001)),
+        Some(rustix::fs::Gid::from_raw(10002)),
+    )
+    .unwrap();
+
+    let outside = temp.path().join("outside");
+    std::fs::write(&outside, b"untouched").unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o640)).unwrap();
+    initialize_directories(&profile).unwrap();
+    let installed = profile.join("app/index.html");
+    std::fs::write(&installed, b"installed page").unwrap();
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::hard_link(&outside, profile.join("lib/hardlink")).unwrap();
+    symlink(&outside, profile.join("app/symlink")).unwrap();
+
+    for directory in [
+        "",
+        ".volume",
+        ".volume/sys",
+        ".volume/std",
+        "file",
+        "lib",
+        "lib/std",
+        "app",
+        "log",
+    ] {
+        let metadata = profile.join(directory).metadata().unwrap();
+        assert_eq!(
+            (metadata.uid(), metadata.gid()),
+            (10001, 10002),
+            "{directory}"
+        );
+    }
+    initialize_directories(&profile).unwrap();
+    assert_eq!(installed.metadata().unwrap().uid(), 0);
+    assert_eq!(
+        installed.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(std::fs::read(installed).unwrap(), b"installed page");
+    assert_eq!(
+        std::fs::read_link(profile.join("app/symlink")).unwrap(),
+        outside
+    );
+    assert_eq!(
+        profile.join("lib/hardlink").metadata().unwrap().ino(),
+        outside.metadata().unwrap().ino()
+    );
+    assert_eq!(outside.metadata().unwrap().uid(), 0);
+    assert_eq!(
+        outside.metadata().unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(std::fs::read(outside).unwrap(), b"untouched");
+    assert_eq!(home.metadata().unwrap().uid(), 0);
+    assert_eq!(sibling.metadata().unwrap().uid(), 0);
+}
+
 fn profile(root: &std::path::Path, name: &str) -> IdentityProfile {
     let profile = IdentityProfile::try_from(root.join(name)).unwrap();
     std::fs::create_dir_all(profile.path()).unwrap();

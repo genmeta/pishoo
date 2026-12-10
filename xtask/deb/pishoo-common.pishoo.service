@@ -1,5 +1,5 @@
-# Root discovers the DHTTP global home and system-account homes by default.
-# Administrator service overrides remain authoritative.
+# Pishoo uses one DHTTP_HOME and defaults to ~/.dhttp for the service account.
+# Set DHTTP_HOME in a systemd override to use a different identity home.
 [Unit]
 Description=A modern, secure, QUIC-powered, peer-to-peer web/proxy engine
 After=network-online.target remote-fs.target nss-lookup.target
