@@ -195,7 +195,9 @@ fn profile_database_rename_preserves_committed_wal_rows() {
     Lib::load(
         Arc::new(WasmRuntime::new().unwrap()),
         "std.dhttp.net/std/profile".into(),
-        &component(READ),
+        &component(include_bytes!(
+            "../../../../fixtures/pishoo-host-client.wasm"
+        )),
         &volume,
     )
     .unwrap();

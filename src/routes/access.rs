@@ -236,32 +236,39 @@ pub(crate) async fn authorize(
     let standard_read = service.is_some_and(|lib| standard(&lib.id))
         && request.method() == http::Method::GET
         && request.uri().path().starts_with("/std/");
-    let service_authorized_provider = service
-        .and_then(|_| {
-            request
-                .extensions()
-                .get::<Arc<std::sync::RwLock<crate::sandbox::Sandbox>>>()
-        })
-        .zip(request.extensions().get::<dhttp::Endpoint>())
-        .and_then(|(sandbox, endpoint)| {
-            crate::sandbox::select_library(&sandbox.read().unwrap(), endpoint, &request)
-                .ok()
-                .map(|(lib, _)| lib)
-        })
-        .filter(|lib| {
-            standard_read && standard(&lib.id)
-                || lib
-                    .openapi
-                    .extensions
-                    .get("pishoo-service-authorization")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-        });
-    if let Some(provider) = service_authorized_provider.filter(|_| !probe) {
-        request
-            .extensions_mut()
-            .insert(crate::sandbox::AuthorizedProvider(provider));
-        return next.run(request).await;
+    if !probe
+        && service.is_some()
+        && let Some((sandbox, endpoint)) = request
+            .extensions()
+            .get::<Arc<std::sync::RwLock<crate::sandbox::Sandbox>>>()
+            .zip(request.extensions().get::<dhttp::Endpoint>())
+    {
+        let selected = crate::sandbox::select_library(&sandbox.read().unwrap(), endpoint, &request);
+        match selected {
+            Ok((provider, _))
+                if standard_read && standard(&provider.id)
+                    || provider
+                        .openapi
+                        .extensions
+                        .get("pishoo-service-authorization")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true) =>
+            {
+                request
+                    .extensions_mut()
+                    .insert(crate::sandbox::AuthorizedProvider(provider));
+                return next.run(request).await;
+            }
+            Err(
+                error @ Error::PackagePolicy {
+                    code: "package_load_failed",
+                    ..
+                },
+            ) if standard_read => {
+                return reject(error);
+            }
+            _ => {}
+        }
     }
     // A frontend is one read-only resource. Keep the original URI for routing,
     // while pages, assets and deep links share its root GET authorization.

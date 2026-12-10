@@ -121,7 +121,7 @@ pub(super) fn package_document(db: &Connection, name: &str) -> Result<Value> {
         })
         .ok_or(Error::RouteNotFound)?;
     let mut statement = db.prepare(
-        "SELECT p.name,p.author,d.version FROM package_dependency d
+        "SELECT p.name,coalesce(d.expected_author,p.author),d.version FROM package_dependency d
          JOIN package p ON d.dependency_name=p.name WHERE d.package_name=?1 ORDER BY p.name",
     )?;
     let dependencies = statement.query_map([name], |row| Ok(json!({

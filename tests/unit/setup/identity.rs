@@ -547,3 +547,203 @@ fn migration_archives_retired_files_and_normalizes_the_active_legacy_filename() 
         b"retired"
     );
 }
+
+#[test]
+fn legacy_inactive_dependency_is_preserved_and_reported_without_rebinding() {
+    use serde_json::{Value, json};
+
+    for historical_author in ["std.dhttp.net", "mallory.dhttp.net"] {
+        let (root, profile) = profile();
+        old_db(
+            &profile,
+            "setting",
+            "CREATE TABLE setting(key,value); CREATE TABLE proxy_location(location,proxy_pass);",
+        );
+        let legacy = old_db(&profile, "pkg",
+            "CREATE TABLE package(name,author,version,has_lib,has_app,title,description,license,repository,installed_at,upgraded_at,author_owner_hash,package_sha256,signer_leaf_fingerprint_sha256);
+             CREATE TABLE package_active(name,version);
+             CREATE TABLE package_root(name,version);
+             CREATE TABLE package_dependency(package_name,package_version,dependency_name,version,expected_author);
+             INSERT INTO package VALUES
+                ('std/profile','std.dhttp.net','0.3.1',1,0,NULL,NULL,NULL,NULL,1,NULL,NULL,NULL,NULL),
+                ('std/profile','std.dhttp.net','0.3.2',1,0,NULL,NULL,NULL,NULL,1,NULL,NULL,NULL,NULL),
+                ('introduction','std.dhttp.net','0.1.4',0,1,NULL,NULL,NULL,NULL,1,NULL,NULL,NULL,NULL),
+                ('workspace','std.dhttp.net','0.3.14',0,1,NULL,NULL,NULL,NULL,1,NULL,NULL,NULL,NULL);
+             INSERT INTO package_active VALUES ('std/profile','0.3.2'),('introduction','0.1.4'),('workspace','0.3.14');
+             INSERT INTO package_root VALUES ('std/profile','0.3.2'),('workspace','0.3.14');
+             INSERT INTO package_dependency VALUES
+                ('introduction','0.1.4','std/profile','0.3.1','std.dhttp.net'),
+                ('workspace','0.3.14','std/profile','0.3.2',NULL),
+                ('workspace','0.3.14','introduction','0.1.4',NULL);");
+        legacy
+            .execute(
+                "UPDATE package SET author=?1 WHERE name='std/profile' AND version='0.3.1'",
+                [historical_author],
+            )
+            .unwrap();
+        legacy
+            .execute("UPDATE package SET author_owner_hash=?1", ["a".repeat(64)])
+            .unwrap();
+        drop(legacy);
+
+        if historical_author == "mallory.dhttp.net" {
+            let error = initialize_config(&profile).unwrap_err().to_string();
+            assert!(
+                error.contains("introduction 0.1.4 by std.dhttp.net requires std/profile 0.3.1 by mallory.dhttp.net"),
+                "{error}"
+            );
+            assert!(
+                error.contains("active std/profile is 0.3.2 by std.dhttp.net"),
+                "{error}"
+            );
+            assert!(profile.join(".volume/sys/pkg/database").is_file());
+            assert!(!profile.join(".volume/sys/database").exists());
+            continue;
+        }
+        let source = root.path().join("profile-wal-fixture");
+        let live = Connection::open(&source).unwrap();
+        live.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE retained(value); INSERT INTO retained VALUES ('from WAL');",
+        )
+        .unwrap();
+        let data = profile.join(".volume/std/profile");
+        std::fs::create_dir_all(&data).unwrap();
+        let profile_db = data.join("profile.db");
+        let profile_wal = data.join("profile.db-wal");
+        std::fs::copy(source, &profile_db).unwrap();
+        std::fs::copy(root.path().join("profile-wal-fixture-wal"), &profile_wal).unwrap();
+        let original_db = std::fs::read(&profile_db).unwrap();
+        let original_wal = std::fs::read(&profile_wal).unwrap();
+
+        initialize_config(&profile).unwrap();
+        let catalog = crate::package::installed_packages(&profile, None).unwrap();
+        let items = catalog.as_array().unwrap();
+        let find = |name| items.iter().find(|item| item["name"] == name).unwrap();
+        assert_eq!(find("std/profile")["version"], "0.3.2");
+        assert_eq!(find("introduction")["dependencies"][0]["version"], "0.3.1");
+        assert_eq!(find("workspace")["dependencies"][1]["version"], "0.3.2");
+        let archive = profile.join(".volume/sys/.legacy-backup-identity-v1/pkg/database");
+        assert!(archive.is_file());
+        let mut sandbox =
+            crate::sandbox::Sandbox::new(std::sync::Arc::new(crate::WasmRuntime::new().unwrap()));
+        sandbox.load_libs(&profile).unwrap();
+        let mut introduction = find("introduction").clone();
+        sandbox.failures.describe(&mut introduction);
+        assert!(
+            introduction["load_errors"]["app"]
+                .as_str()
+                .unwrap()
+                .contains("0.3.1; active version is 0.3.2")
+        );
+        initialize_config(&profile).unwrap();
+        assert_eq!(
+            crate::package::installed_packages(&profile, None).unwrap(),
+            catalog
+        );
+        assert!(
+            sandbox
+                .failures
+                .contains("std.dhttp.net/std/profile", "0.3.2")
+        );
+
+        let author = crate::package::tests::publisher("std.dhttp.net", 'a');
+        let release = |name, version: &str, frontend, dependencies: &[Value]| {
+            let spec = json!({
+                "openapi":"3.1.0",
+                "info":{"title":name,"version":version,"description":"Migration repair","license":{"name":"MIT"}},
+                "x-pishoo":{"kind":if frontend {"app"} else {"lib"},"publisher":author.name(),
+                            "name":name,"dependencies":dependencies},
+                "paths":{"/profile":{"get":{"operationId":"readProfile","summary":"Read profile"}}}
+            });
+            let public = if frontend {
+                std::collections::BTreeMap::from([(
+                    "index.html".into(),
+                    version.as_bytes().to_vec(),
+                )])
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            (
+                format!("{}/{name}", author.name()),
+                crate::package::tests::package_fixture(
+                    &spec,
+                    include_bytes!("../../fixtures/pishoo-host-client.wasm"),
+                    public,
+                    &author,
+                ),
+            )
+        };
+        let profile_update = release("std/profile", "0.3.3", false, &[]);
+        let error = crate::package::tests::install_fixture_packages(
+            &profile,
+            std::slice::from_ref(&profile_update),
+            &mut sandbox,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                crate::Error::PackagePolicy {
+                    code: "dependency_version_conflict",
+                    status: http::StatusCode::CONFLICT,
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&profile_db).unwrap(), original_db);
+        assert_eq!(std::fs::read(&profile_wal).unwrap(), original_wal);
+        assert!(!data.join("profile.db-shm").exists());
+        assert!(!data.join("database").exists());
+        assert_eq!(
+            crate::package::installed_packages(&profile, None).unwrap(),
+            catalog
+        );
+        assert!(
+            sandbox
+                .failures
+                .contains("std.dhttp.net/std/profile", "0.3.2")
+        );
+        assert!(
+            sandbox
+                .failures
+                .contains("std.dhttp.net/introduction", "0.1.4")
+        );
+
+        let profile_dep = json!({"name":"std/profile","version":"0.3.3","publisher":author.name()});
+        let intro_dep = json!({"name":"introduction","version":"0.1.5","publisher":author.name()});
+        crate::package::tests::install_fixture_packages(
+            &profile,
+            &[
+                profile_update,
+                release(
+                    "introduction",
+                    "0.1.5",
+                    true,
+                    std::slice::from_ref(&profile_dep),
+                ),
+                release("workspace", "0.3.15", true, &[profile_dep, intro_dep]),
+            ],
+            &mut sandbox,
+        )
+        .unwrap();
+        assert!(sandbox.failures.is_empty());
+        assert_eq!(
+            sandbox.libs["std.dhttp.net/std/profile"]
+                .openapi
+                .info
+                .version,
+            "0.3.3"
+        );
+        assert_eq!(sandbox.apps["std.dhttp.net/introduction"].0, "0.1.5");
+        assert_eq!(sandbox.apps["std.dhttp.net/workspace"].0, "0.3.15");
+        assert!(!profile_db.exists());
+        let database =
+            Connection::open_with_flags(data.join("database"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let retained: String = database
+            .query_row("SELECT value FROM retained", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(retained, "from WAL");
+    }
+}

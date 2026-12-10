@@ -1,7 +1,7 @@
 //! Import released host data through independent SQLite connections.
 use std::{io::ErrorKind, path::Path};
 
-use rusqlite::{Connection, OpenFlags, params_from_iter, types::Value};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params_from_iter, types::Value};
 
 use super::{connect, real_directory};
 use crate::Result;
@@ -67,6 +67,44 @@ pub(super) fn import(sys: &Path, destination: &Connection) -> Result<()> {
 }
 
 fn import_packages(source: &Connection, destination: &Connection) -> Result<()> {
+    // Released hosts could retain an exact dependency on a non-active version.
+    // Preserve that edge and the active choice. Only accept version divergence
+    // when the required historical release is present with the same publisher.
+    let conflict = source.query_row(
+        "SELECT d.package_name, root.author, d.package_version, d.dependency_name, d.version,
+                CASE WHEN active.version<>d.version AND historical.version IS NOT NULL
+                           AND historical.author IS NOT active.author THEN historical.author
+                     ELSE coalesce(d.expected_author,historical.author) END,
+                active.version, active.author
+         FROM package_dependency d
+         JOIN package_active parent ON parent.name=d.package_name AND parent.version=d.package_version
+         JOIN package root ON root.name=parent.name AND root.version=parent.version
+         LEFT JOIN package_active target ON target.name=d.dependency_name
+         LEFT JOIN package active ON active.name=target.name AND active.version=target.version
+         LEFT JOIN package historical ON historical.name=d.dependency_name AND historical.version=d.version
+         WHERE active.version IS NULL
+            OR (d.expected_author IS NOT NULL AND d.expected_author IS NOT active.author)
+            OR (active.version<>d.version AND (historical.version IS NULL OR historical.author IS NOT active.author))
+         ORDER BY d.package_name,d.package_version,d.dependency_name,d.version LIMIT 1",
+        [],
+        |row| Ok((
+            row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+            row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?, row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(7)?,
+        )),
+    ).optional()?;
+    if let Some((name, author, version, target, expected, publisher, actual, actual_author)) =
+        conflict
+    {
+        let author = author.as_deref().unwrap_or("<unknown>");
+        let publisher = publisher.as_deref().unwrap_or("<unknown>");
+        let actual = actual.as_deref().unwrap_or("<missing>");
+        let actual_author = actual_author.as_deref().unwrap_or("<unknown>");
+        return Err(crate::Error::InvalidConfig(format!(
+            "legacy dependency conflict: {name} {version} by {author} requires {target} {expected} by {publisher}; active {target} is {actual} by {actual_author}"
+        )));
+    }
     copy(
         source, destination,
         "SELECT p.name,p.author,p.version,p.has_lib,p.has_app,
@@ -83,16 +121,6 @@ fn import_packages(source: &Connection, destination: &Connection) -> Result<()> 
          JOIN package_active a ON a.name=d.package_name AND a.version=d.package_version",
         "INSERT INTO package_dependency VALUES (?1,?2,?3,?4)",
     )?;
-    let incompatible: bool = destination.query_row(
-        "SELECT EXISTS(SELECT 1 FROM package_dependency d JOIN package p ON p.name=d.dependency_name
-         WHERE p.version<>d.version OR (d.expected_author IS NOT NULL AND p.author IS NOT d.expected_author))",
-        [], |row| row.get(0),
-    )?;
-    if incompatible {
-        return Err(crate::Error::InvalidConfig(
-            "legacy active packages require conflicting versions or publishers".into(),
-        ));
-    }
     Ok(())
 }
 

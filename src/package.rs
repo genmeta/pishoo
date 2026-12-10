@@ -409,44 +409,48 @@ async fn pkg_management_request(
     }
     if method == Method::GET {
         let detail = id.is_some();
-        let mut value =
-            tokio::task::spawn_blocking(move || installed_catalog(&profile, id.as_deref()))
-                .await??;
-        if detail {
-            let loaded = {
-                let sandbox = sandbox.read().unwrap();
-                let id = value["id"].as_str().unwrap();
-                sandbox.libs.get(id).cloned()
+        let (mut value, loaded) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let sandbox = sandbox.read().unwrap();
+            let mut value = installed_catalog(&profile, id.as_deref())?;
+            let loaded = if detail {
+                sandbox.failures.describe(&mut value);
+                sandbox.libs.get(value["id"].as_str().unwrap()).cloned()
+            } else {
+                for item in value.as_array_mut().unwrap() {
+                    sandbox.failures.describe(item);
+                }
+                None
             };
-            if let Some(lib) = loaded {
-                let id = value["id"].as_str().unwrap();
-                let prefix =
-                    if crate::package::is_standard_author(id.split('/').next().unwrap_or("")) {
-                        "/std".to_owned()
-                    } else {
-                        format!("/{}", id.split_once('/').map_or(id, |(_, name)| name))
-                    };
-                let mut endpoints = Vec::new();
-                if let Some(paths) = &lib.openapi.paths {
-                    for (path, item) in paths {
-                        for (method, operation) in item.methods() {
-                            endpoints.push(serde_json::json!({
+            Ok((value, loaded))
+        })
+        .await??;
+        if let Some(lib) = loaded {
+            let id = value["id"].as_str().unwrap();
+            let prefix = if crate::package::is_standard_author(id.split('/').next().unwrap_or("")) {
+                "/std".to_owned()
+            } else {
+                format!("/{}", id.split_once('/').map_or(id, |(_, name)| name))
+            };
+            let mut endpoints = Vec::new();
+            if let Some(paths) = &lib.openapi.paths {
+                for (path, item) in paths {
+                    for (method, operation) in item.methods() {
+                        endpoints.push(serde_json::json!({
                                 "method": method.as_str(), "path": format!("{prefix}{path}"),
                                 "description": operation.summary.as_deref().or(operation.description.as_deref()),
                             }));
-                        }
                     }
                 }
-                endpoints.sort_by(|a, b| {
-                    a["path"]
-                        .as_str()
-                        .cmp(&b["path"].as_str())
-                        .then_with(|| a["method"].as_str().cmp(&b["method"].as_str()))
-                });
-                value["openapi"] = serde_json::to_value(&lib.openapi)
-                    .map_err(|error| Error::InvalidComponent(error.to_string()))?;
-                value["endpoints"] = endpoints.into();
             }
+            endpoints.sort_by(|a, b| {
+                a["path"]
+                    .as_str()
+                    .cmp(&b["path"].as_str())
+                    .then_with(|| a["method"].as_str().cmp(&b["method"].as_str()))
+            });
+            value["openapi"] = serde_json::to_value(&lib.openapi)
+                .map_err(|error| Error::InvalidComponent(error.to_string()))?;
+            value["endpoints"] = endpoints.into();
         }
         let package_id = value
             .get("id")
@@ -511,6 +515,7 @@ async fn pkg_management_request(
 }
 
 fn retire_package(sandbox: &mut Sandbox, id: &str) {
+    sandbox.failures.remove(id);
     sandbox.apps.remove(id);
     if let Some(old) = sandbox.libs.remove(id) {
         old.stream_retired.cancel();

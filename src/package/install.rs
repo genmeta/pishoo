@@ -127,25 +127,11 @@ pub(super) fn install_precompiled(
     for (index, (id, release, metadata, requested)) in verified.into_iter().enumerate() {
         let version = metadata["version"].as_str().unwrap();
         registry::save_package(&tx, id, &metadata, requested)?;
-        let lib = if metadata["has_lib"] == true {
-            let component = compiled.remove(id).ok_or_else(expanded_error)?;
-            let lib = Lib::load_precompiled(
-                sandbox.runtime.clone(),
-                id.clone(),
-                component,
-                &lib_data_path(profile, id),
-            )?;
-            if lib.openapi.info.version != version {
-                return Err(Error::InvalidComponent(format!(
-                    "{id} {version} declares runtime version {}",
-                    lib.openapi.info.version
-                )));
-            }
-            register_routes(&mut routes, &lib.id, &lib.openapi)?;
-            Some(lib)
-        } else {
-            None
-        };
+        if metadata["has_lib"] == true {
+            let component = compiled.get(id).ok_or_else(expanded_error)?;
+            component.check_version(id, version)?;
+            register_routes(&mut routes, id, &component.openapi)?;
+        }
 
         let mut resources = Vec::new();
         for kind in ["lib", "app"] {
@@ -168,10 +154,10 @@ pub(super) fn install_precompiled(
                 leaf,
             });
         }
-        staged.push((id, metadata, lib, resources));
+        staged.push((id, metadata, resources));
     }
 
-    for (id, metadata, _, _) in &staged {
+    for (id, metadata, _) in &staged {
         registry::save_dependencies(&tx, id, metadata)?;
     }
     registry::check_dependencies(&tx)?;
@@ -194,13 +180,23 @@ pub(super) fn install_precompiled(
     }
     let config = crate::setup::read_config(&tx)?;
     crate::setup::check_proxy_mounts(&tx, &config.proxy_locations)?;
+    // Loading a Lib can migrate its persistent volume. Validate the proposed
+    // catalog and mounts before opening any of the new Libs.
     let mut pending_libs = HashMap::new();
     let mut pending_apps: Apps = HashMap::new();
-    for (id, metadata, lib, resources) in &mut staged {
-        if let Some(lib) = lib {
-            lib.author_owner_hash = metadata["author_owner_hash"].as_str().map(str::to_owned);
+    for (id, metadata, resources) in &staged {
+        if metadata["has_lib"] == true {
             let document = registry::package_document(&tx, package_name(id))?;
+            let component = compiled.remove(*id).ok_or_else(expanded_error)?;
+            let mut lib = Lib::load_precompiled(
+                sandbox.runtime.clone(),
+                (*id).clone(),
+                component,
+                &lib_data_path(profile, id),
+            )?;
+            lib.author_owner_hash = metadata["author_owner_hash"].as_str().map(str::to_owned);
             lib.dependencies = super::runtime_dependencies(&document);
+            pending_libs.insert((*id).clone(), lib);
         }
         if metadata["has_app"] == true {
             let app = resources
@@ -221,7 +217,7 @@ pub(super) fn install_precompiled(
     let result = (|| {
         // A same-version replacement needs its own backup. New-version paths do
         // not displace a resource named by the previous database snapshot.
-        for (_, _, _, resources) in &staged {
+        for (_, _, resources) in &staged {
             for resource in resources {
                 if guess_exists(&resource.target, &resource.leaf)? {
                     let backup = format!("backup-{}", moves.len());
@@ -242,7 +238,7 @@ pub(super) fn install_precompiled(
                 )?;
             }
         }
-        for (id, metadata, _, _) in &staged {
+        for (id, metadata, _) in &staged {
             let Some(old) = previous.iter().find(|entry| entry["id"] == id.as_str()) else {
                 continue;
             };
@@ -255,8 +251,8 @@ pub(super) fn install_precompiled(
                 }
             }
         }
-        for (id, metadata, lib, _) in &mut staged {
-            if let Some(lib) = lib {
+        for (id, metadata, _) in &staged {
+            if let Some(lib) = pending_libs.get_mut(*id) {
                 let parent = runtime_parent(&root, id, "lib", false)?;
                 lib.fingerprint = Some(regular_fingerprint(
                     &parent,
@@ -271,18 +267,14 @@ pub(super) fn install_precompiled(
         return Err(rollback(stage, moves, error));
     }
 
-    for (id, _, _, _) in &staged {
-        if let Some(lib) = sandbox.libs.remove(*id) {
-            lib.stream_retired.cancel();
-        }
-        sandbox.apps.remove(*id);
+    for (id, _, _) in &staged {
+        super::retire_package(sandbox, id);
     }
-    for (id, _, lib, _) in staged {
-        if let Some(lib) = lib {
-            pending_libs.insert(id.clone(), Arc::new(lib));
-        }
-    }
-    sandbox.libs.extend(pending_libs);
+    sandbox.libs.extend(
+        pending_libs
+            .into_iter()
+            .map(|(id, lib)| (id, Arc::new(lib))),
+    );
     sandbox.apps.extend(pending_apps);
     Ok(())
 }
@@ -545,12 +537,8 @@ pub(crate) fn register_routes(
     } else {
         format!("/{}", package_name(id))
     };
-    for path in openapi
-        .paths
-        .as_ref()
-        .into_iter()
-        .flat_map(|paths| paths.keys())
-    {
+    let paths = openapi.paths.iter().flat_map(|paths| paths.keys());
+    for path in paths.clone() {
         if (standard && crate::routes::reserved_standard_path(path))
             || (!standard && (crate::routes::reserved(&prefix) || prefix == "/app"))
         {
@@ -569,8 +557,8 @@ pub(crate) fn register_routes(
                 status: http::StatusCode::CONFLICT,
             });
         }
-        routes.insert(path, id.to_owned());
     }
+    routes.extend(paths.map(|path| (format!("{prefix}{path}"), id.to_owned())));
     Ok(())
 }
 

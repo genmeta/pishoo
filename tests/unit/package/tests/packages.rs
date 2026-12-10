@@ -723,9 +723,10 @@ fn backend_dependencies_are_multiple_pinned_persistent_and_allow_cycles() {
         [],
     )
     .unwrap();
-    // Startup trusts installation; it does not audit out-of-band DB edits.
+    // Preserving an exact edge must not silently bind it to a different version.
     sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.libs.len(), 3);
+    assert_eq!(sandbox.libs.len(), 2);
+    assert!(sandbox.failures.contains("alice.dhttp.net/parent", "1.0.0"));
     db.execute(
         "UPDATE package_dependency SET version='1.0.0' WHERE dependency_name='first'",
         [],

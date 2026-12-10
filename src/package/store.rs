@@ -164,6 +164,7 @@ pub(crate) async fn install_store_package(
             let app = guard.apps.get(id).filter(|(current, _)| current == version);
             if (package["has_lib"] != true || lib.is_some())
                 && (package["has_app"] != true || app.is_some())
+                && !dependency_load_failed(&tx, name, &guard.failures)?
             {
                 if let Some(lib) = lib {
                     package["openapi"] =
@@ -184,6 +185,33 @@ pub(crate) async fn install_store_package(
     )
     .await?;
     Ok(result[0].clone())
+}
+
+fn dependency_load_failed(
+    db: &rusqlite::Connection,
+    name: &str,
+    failures: &crate::sandbox::PackageFailures,
+) -> Result<bool> {
+    if failures.is_empty() {
+        return Ok(false);
+    }
+    let mut statement = db.prepare(
+        "WITH RECURSIVE dependencies(name) AS (
+            SELECT dependency_name FROM package_dependency WHERE package_name=?1
+            UNION
+            SELECT d.dependency_name FROM package_dependency d JOIN dependencies ON d.package_name=dependencies.name
+         )
+         SELECT coalesce(p.author||'/'||p.name,p.name),p.version FROM dependencies JOIN package p USING(name)",
+    )?;
+    let mut rows = statement.query([name])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let version: String = row.get(1)?;
+        if failures.contains(&id, &version) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) async fn install_store_packages(
@@ -213,94 +241,133 @@ pub(super) async fn install_store_packages(
         }
         roots.push((id, author, name.clone(), version.clone()));
     }
-    let installed = installed_packages(profile, None)?;
+    let (installed, failures) = tokio::task::spawn_blocking({
+        let profile = profile.clone();
+        let sandbox = sandbox.clone();
+        move || {
+            let sandbox = sandbox.read().unwrap();
+            Ok::<_, Error>((
+                installed_packages(&profile, None)?,
+                sandbox.failures.clone(),
+            ))
+        }
+    })
+    .await??;
     let installed_versions = installed.as_array().unwrap();
+    let mut selected_versions = roots
+        .iter()
+        .map(|(_, _, name, version)| (name.clone(), version.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
     let mut pending = roots
         .iter()
         .rev()
         .map(|(_, author, name, version)| (author.clone(), name.clone(), version.clone()))
         .collect::<Vec<_>>();
     let mut resources: Vec<(String, Vec<u8>, Value)> = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+    let mut reused = Vec::new();
     while let Some((publisher, name, version)) = pending.pop() {
         let id = format!("{publisher}/{name}");
-        if resources
-            .iter()
-            .any(|(key, _, proof)| key == &id && proof["version"] == version)
-        {
+        if !visited.insert((id.clone(), version.clone())) {
             continue;
         }
-        if !roots
+        let requested = roots
             .iter()
-            .any(|(root, _, _, wanted)| root == &id && wanted == &version)
-            && installed_versions
+            .any(|(root, _, _, wanted)| root == &id && wanted == &version);
+        let dependencies = if !requested
+            && !failures.contains(&id, &version)
+            && let Some(entry) = installed_versions
                 .iter()
-                .any(|entry| entry["id"] == id && entry["version"] == version)
+                .find(|entry| entry["id"] == id && entry["version"] == version)
         {
-            continue;
-        }
-        if resources.len() >= 100 {
-            return Err(Error::BadRequest(
-                "installation exceeds 100 packages".into(),
-            ));
-        }
-        if resources.iter().any(|(other, _, _)| {
-            other != &id
-                && other
-                    .split_once('/')
-                    .map(|(_, name)| name)
-                    .or(Some(&other[..]))
-                    == Some(name.as_str())
-        }) {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "conflicting package authors",
-            )));
-        }
-        if installed
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["name"] == name && entry["id"] != id)
-        {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("package {name} is already installed by another author"),
-            )));
-        }
-        let (bytes, mut proof) = download_release(
-            endpoint,
-            &publisher,
-            &name,
-            &version,
-            resolved
-                .get(&(name.clone(), version.clone()))
-                .filter(|m| m["author"] == publisher),
-        )
-        .await?;
-        proof.as_object_mut().unwrap().remove("_requested");
-        if let Some(current) = installed.as_array().unwrap().iter().find(|p| p["id"] == id)
-            && current["author_owner_hash"].is_null()
-        {
-            let old_version = current["version"].as_str().ok_or_else(|| {
-                super::signing::policy("publisher_ownership_conflict", http::StatusCode::CONFLICT)
-            })?;
-            let (_, previous) =
-                match download_release(endpoint, &publisher, &name, old_version, None).await {
-                    Ok(release) => release,
-                    Err(Error::SigningStatusUnavailable) => {
-                        return Err(Error::SigningStatusUnavailable);
-                    }
-                    Err(_) => {
-                        return Err(super::signing::policy(
-                            "publisher_ownership_conflict",
-                            http::StatusCode::CONFLICT,
-                        ));
-                    }
-                };
-            proof["_previous_release"] = previous;
-        }
-        // verify_release already matched these exact dependencies to the signed manifest.
-        for dep in proof["dependencies"].as_array().unwrap() {
+            // An available release can still depend on a failed one.
+            reused.push((id, version));
+            &entry["dependencies"]
+        } else {
+            if resources.len() >= 100 {
+                return Err(Error::BadRequest(
+                    "installation exceeds 100 packages".into(),
+                ));
+            }
+            if resources.iter().any(|(other, _, _)| {
+                other != &id
+                    && other
+                        .split_once('/')
+                        .map(|(_, name)| name)
+                        .or(Some(&other[..]))
+                        == Some(name.as_str())
+            }) {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "conflicting package authors",
+                )));
+            }
+            if installed
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["name"] == name && entry["id"] != id)
+            {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("package {name} is already installed by another author"),
+                )));
+            }
+            let (bytes, mut proof) = download_release(
+                endpoint,
+                &publisher,
+                &name,
+                &version,
+                resolved
+                    .get(&(name.clone(), version.clone()))
+                    .filter(|m| m["author"] == publisher),
+            )
+            .await?;
+            proof.as_object_mut().unwrap().remove("_requested");
+            if let Some(current) = installed.as_array().unwrap().iter().find(|p| p["id"] == id)
+                && current["author_owner_hash"].is_null()
+            {
+                let old_version = current["version"].as_str().ok_or_else(|| {
+                    super::signing::policy(
+                        "publisher_ownership_conflict",
+                        http::StatusCode::CONFLICT,
+                    )
+                })?;
+                let (_, previous) =
+                    match download_release(endpoint, &publisher, &name, old_version, None).await {
+                        Ok(release) => release,
+                        Err(Error::SigningStatusUnavailable) => {
+                            return Err(Error::SigningStatusUnavailable);
+                        }
+                        Err(_) => {
+                            return Err(super::signing::policy(
+                                "publisher_ownership_conflict",
+                                http::StatusCode::CONFLICT,
+                            ));
+                        }
+                    };
+                proof["_previous_release"] = previous;
+            }
+            if requested {
+                proof["_requested"] = true.into();
+            }
+            resources.push((id, bytes, proof));
+            &resources.last().unwrap().2["dependencies"]
+        };
+        for dep in dependencies.as_array().unwrap() {
+            let name = dep["name"].as_str().unwrap();
+            let version = dep["version"].as_str().unwrap();
+            if selected_versions
+                .entry(name.to_owned())
+                .or_insert_with(|| version.to_owned())
+                .as_str()
+                != version
+            {
+                return Err(super::signing::policy(
+                    "dependency_version_conflict",
+                    http::StatusCode::CONFLICT,
+                ));
+            }
             let author = match dep["author"].as_str() {
                 Some(author) => author.to_owned(),
                 None => match installed_versions
@@ -311,30 +378,11 @@ pub(super) async fn install_store_packages(
                     .and_then(|entry| entry["author"].as_str())
                 {
                     Some(author) => author.to_owned(),
-                    None => {
-                        resolve_author(
-                            endpoint,
-                            dep["name"].as_str().unwrap(),
-                            dep["version"].as_str().unwrap(),
-                            &mut resolved,
-                        )
-                        .await?
-                    }
+                    None => resolve_author(endpoint, name, version, &mut resolved).await?,
                 },
             };
-            pending.push((
-                author,
-                dep["name"].as_str().unwrap().to_owned(),
-                dep["version"].as_str().unwrap().to_owned(),
-            ));
+            pending.push((author, name.to_owned(), version.to_owned()));
         }
-        if roots
-            .iter()
-            .any(|(root, _, _, wanted)| root == &id && wanted == &version)
-        {
-            proof["_requested"] = true.into();
-        }
-        resources.push((id, bytes, proof));
     }
     let ordered = order_packages(resources, installed_versions)?;
     let runtime = sandbox.read().unwrap().runtime.clone();
@@ -362,6 +410,15 @@ pub(super) async fn install_store_packages(
         let mut sandbox = sandbox.write().unwrap();
         if sandbox.tasks.is_closed() {
             return Err(Error::Denied);
+        }
+        if reused
+            .iter()
+            .any(|(id, version)| sandbox.failures.contains(id, version))
+        {
+            return Err(super::signing::policy(
+                "package_load_failed",
+                http::StatusCode::SERVICE_UNAVAILABLE,
+            ));
         }
         super::install::install_precompiled(&profile, &ordered, compiled, &mut sandbox)?;
         Ok(Value::Array(result))

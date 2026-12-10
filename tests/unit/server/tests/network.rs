@@ -254,6 +254,7 @@ impl Resolve for PeerResolver {
                     | "usopp.li.dhttp.net"
                     | "late.dhttp.net"
                     | "broken.dhttp.net"
+                    | "bad-lib.dhttp.net"
             );
             Ok(futures::stream::iter(peer.then_some((Source::System, self.0))).boxed())
         }
@@ -804,21 +805,288 @@ async fn identity_validation_failure_skips_profile_and_loads_other_identities() 
         load_profile(config, runtime.clone()).await,
         Err(Error::InvalidConfig(_))
     ));
-    let lib = profile(root.path(), "bad-lib");
-    crate::configure(&lib, Some("all"), false).unwrap();
-    crate::setup::open_config(&lib, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+    let profile = profile(root.path(), "bad-lib");
+    crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .unwrap()
-        .execute(
-            "INSERT INTO package(has_lib,has_app,name,author,version,installed_at,updated_at) VALUES(1,0,'broken','alice.dhttp.net','1.0.0',1,1)",
-            [],
-        )
+        .execute_batch(
+            "INSERT INTO setting VALUES ('listen','loopback') ON CONFLICT(key) DO UPDATE SET value='loopback';
+             INSERT INTO package(has_lib,has_app,name,author,version,installed_at,updated_at) VALUES
+             (1,0,'broken','alice.dhttp.net','1.0.0',1,1),
+             (1,0,'std/profile','std.dhttp.net','1.0.0',1,1),
+             (1,0,'std/health-probe','std.dhttp.net','1.0.0',1,1),
+             (0,1,'tools/broken','alice.dhttp.net','1.0.0',1,1);",
+        ).unwrap();
+    std::fs::create_dir_all(profile.join("lib/std")).unwrap();
+    std::fs::write(profile.join("lib/broken.wasm.1.0.0"), b"not WASM").unwrap();
+    let mut legacy = wat::parse_str(
+        r#"(component
+        (import "pishoo:identity/request-identity@0.2.0" (instance (export "context" (func)))))"#,
+    )
+    .unwrap();
+    let api = br#"{"openapi":"3.1.0","info":{"title":"Legacy fixture","version":"1.0.0"},
+        "paths":{"/profile":{"post":{}},"/native":{"get":{}},"/sys/package/list":{"get":{}}}}"#;
+    append_openapi(&mut legacy, api);
+    let wasm = profile.join("lib/std/profile.wasm.1.0.0");
+    std::fs::write(&wasm, legacy).unwrap();
+    let mut probe = include_bytes!("../../../fixtures/pishoo-host-client.wasm").to_vec();
+    append_openapi(
+        &mut probe,
+        br#"{"openapi":"3.1.0","info":{"title":"Standard read probe","version":"1.0.0"},"paths":{"/health-probe":{"get":{}}}}"#,
+    );
+    std::fs::write(profile.join("lib/std/health-probe.wasm.1.0.0"), probe).unwrap();
+    let data = profile.join(".volume/std/profile");
+    std::fs::create_dir_all(data.join(".file")).unwrap();
+    let old_db = data.join("profile.db");
+    rusqlite::Connection::open(&old_db)
+        .unwrap()
+        .execute_batch("CREATE TABLE test(value); INSERT INTO test VALUES (42);")
         .unwrap();
-    std::fs::create_dir_all(lib.join("lib")).unwrap();
-    std::fs::write(lib.join("lib/broken.wasm.1.0.0"), b"not WASM").unwrap();
-    assert!(matches!(
-        load_profile(lib, runtime).await,
-        Err(Error::InvalidComponent(_))
-    ));
+    let before = std::fs::read(&old_db).unwrap();
+    std::fs::write(data.join(".file/legacy"), b"legacy bytes").unwrap();
+
+    dhttp::init().await.unwrap();
+    qtls::RootCerts::set([dhttp::CertificateDer::from(
+        std::fs::read(root.path().join("ca.der")).unwrap(),
+    )])
+    .unwrap();
+    let socket = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    qdns::NameService::add(Arc::new(PeerResolver(EndpointAddr::direct(
+        socket.socket().address(),
+    ))));
+    let mut server = load_server(profile.clone(), runtime).await.unwrap();
+    server.listen().unwrap();
+    assert!(server.listener.is_some());
+    let nil = serde_json::Value::Null;
+    let (status, catalog) =
+        owner_request(&server, Method::GET, "/std/sys/package/list", nil.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let items = catalog["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    for item in items
+        .iter()
+        .filter(|item| item["name"] != "std/health-probe")
+    {
+        assert_eq!(item["load_status"], "failed");
+        assert_eq!(item["version"], "1.0.0");
+        assert!(item["id"].as_str().unwrap().contains('/'));
+    }
+    let (status, detail) = owner_request(
+        &server,
+        Method::GET,
+        "/std/sys/package/std/profile",
+        nil.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        detail["load_errors"]["lib"]
+            .as_str()
+            .unwrap()
+            .contains("request-identity@0.2.0"),
+        "{detail}"
+    );
+    for path in ["/std/profile", "/broken/"] {
+        let (status, body) = owner_request(&server, Method::GET, path, nil.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(body["error"], "package_load_failed");
+    }
+    let app = server
+        .endpoint
+        .get(
+            format!("https://{}/app/tools/broken/deep", server.name())
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(app.version(), http::Version::HTTP_3);
+    assert_eq!(app.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.headers()[http::header::CACHE_CONTROL], "no-store");
+    let body = axum::body::to_bytes(AxumBody::new(app.into_body()), 4096)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "package_load_failed");
+    for path in [
+        "/std/acl/permission/list",
+        "/std/sys/listen",
+        "/std/contact/list",
+    ] {
+        assert_eq!(
+            owner_request(&server, Method::GET, path, nil.clone())
+                .await
+                .0,
+            StatusCode::OK,
+            "{path}"
+        );
+    }
+    server
+        .access
+        .set_rule(
+            access_control::Method::Specified(Method::GET),
+            "/std/profile",
+            access_control::Effect::Deny,
+            access_control::Grantee::Named,
+        )
+        .await
+        .unwrap();
+    let visitor = crate::test_support::identity::load("valid").await.unwrap();
+    for (method, path) in [
+        (Method::DELETE, "/std/sys/package/broken"),
+        (Method::GET, "/std/profile"),
+    ] {
+        let response = visitor
+            .send(
+                Request::builder()
+                    .method(method)
+                    .uri(format!("https://{}{}", server.name(), path))
+                    .body(http_body_util::Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+
+    use access_control::{Effect, Grantee, Method as AccessMethod};
+    let read = AccessMethod::Specified(Method::GET);
+    server
+        .access
+        .set_rule(
+            read.clone(),
+            "/std/health-probe",
+            Effect::Allow,
+            Grantee::Named,
+        )
+        .await
+        .unwrap();
+    let config =
+        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let review_count = || {
+        config
+            .query_row("SELECT count(*) FROM access_review", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let reviews_before = review_count();
+    for effect in [Effect::Deny, Effect::Review] {
+        server
+            .access
+            .set_rule(read.clone(), "/std/native", effect, Grantee::Named)
+            .await
+            .unwrap();
+        let response = visitor
+            .get(
+                format!("https://{}/std/health-probe", server.name())
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(AxumBody::new(response.into_body()), 4096)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["error"], "status 503", "{result}");
+        assert_eq!(review_count(), reviews_before);
+    }
+    let local = server.endpoint.local_authority().unwrap().unwrap();
+    let caller = visitor.local_authority().unwrap().unwrap();
+    let remote = credentials::remote_authority(&caller, &local);
+    let source = server.sandbox.read().unwrap().libs["std.dhttp.net/std/health-probe"].clone();
+    let response = server
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/std/native")
+                .extension(dhttp::HandshakeSummary {
+                    local: Some(local),
+                    remote: Some(remote),
+                    alpn: None,
+                })
+                .extension(source)
+                .body(AxumBody::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(result["error"], "package_load_failed");
+    assert_eq!(review_count(), reviews_before);
+
+    assert_eq!(
+        owner_request(
+            &server,
+            Method::DELETE,
+            "/std/sys/package/broken",
+            nil.clone()
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        !server
+            .sandbox
+            .read()
+            .unwrap()
+            .failures
+            .contains("alice.dhttp.net/broken", "1.0.0")
+    );
+    assert_eq!(std::fs::read(&old_db).unwrap(), before);
+    assert!(!data.join("database").exists());
+    assert_eq!(
+        std::fs::read(data.join(".file/legacy")).unwrap(),
+        b"legacy bytes"
+    );
+
+    // This replacement serves WASI HTTP without importing host db or fs.
+    let mut modern =
+        include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm").to_vec();
+    let api = br#"{"openapi":"3.1.0","info":{"title":"HTTP fixture","version":"1.0.0"},"paths":{"/profile":{"post":{}}}}"#;
+    append_openapi(&mut modern, api);
+    std::fs::write(wasm, modern).unwrap();
+    let database = data.join("database");
+    // An attempted native avatar migration would open this malformed database.
+    std::fs::write(&database, b"unreadable database").unwrap();
+    Sandbox::refresh_running(&server.sandbox, &profile, true).unwrap();
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("x-request-trailer", "preserved".parse().unwrap());
+    let body = http_body_util::StreamBody::new(futures::stream::iter([
+        Ok::<_, std::convert::Infallible>(http_body::Frame::data(Bytes::from_static(
+            b"hello-hello-hello-hello-hello-hello-hello-hello",
+        ))),
+        Ok(http_body::Frame::trailers(trailers)),
+    ]));
+    let response = server
+        .endpoint
+        .send(
+            Request::post(format!("https://{}/std/profile", server.name()))
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    axum::body::to_bytes(AxumBody::new(response.into_body()), 1024)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&database).unwrap(), b"unreadable database");
+    assert_eq!(std::fs::read(old_db).unwrap(), before);
+    assert_eq!(
+        std::fs::read(data.join(".file/legacy")).unwrap(),
+        b"legacy bytes"
+    );
+    server.close().await.unwrap();
 }
 
 #[tokio::test]
