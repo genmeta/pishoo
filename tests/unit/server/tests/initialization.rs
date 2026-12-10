@@ -8,71 +8,69 @@ fn root_initialization_repairs_identity_directories_and_existing_packages() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     assert!(rustix::process::geteuid().is_root());
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join(".dhttp");
-    let profile = IdentityProfile::try_from(home.join("alice")).unwrap();
-    std::fs::create_dir_all(profile.path()).unwrap();
-    let sibling = home.join("bob");
-    std::fs::create_dir(&sibling).unwrap();
-    let root = std::fs::File::open(profile.path()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    std::fs::create_dir_all(profile.join("app/hello")).unwrap();
+    std::fs::create_dir_all(profile.join("lib/std/hello")).unwrap();
+    let index = profile.join("app/hello/index.html");
+    std::fs::write(&index, b"page").unwrap();
+    std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let outside = root.path().join("outside");
+    std::fs::write(&outside, b"untouched").unwrap();
+    symlink(&outside, profile.join("app/symlink")).unwrap();
+    std::fs::hard_link(&outside, profile.join("lib/hardlink")).unwrap();
+    let identity = std::fs::File::open(profile.path()).unwrap();
     rustix::fs::fchown(
-        &root,
+        &identity,
         Some(rustix::fs::Uid::from_raw(10001)),
         Some(rustix::fs::Gid::from_raw(10002)),
     )
     .unwrap();
 
-    let outside = temp.path().join("outside");
-    std::fs::write(&outside, b"untouched").unwrap();
-    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o640)).unwrap();
-    initialize_directories(&profile).unwrap();
-    let installed = profile.join("app/index.html");
-    std::fs::write(&installed, b"installed page").unwrap();
-    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o600)).unwrap();
-    std::fs::hard_link(&outside, profile.join("lib/hardlink")).unwrap();
-    symlink(&outside, profile.join("app/symlink")).unwrap();
-
-    for directory in [
-        "",
-        ".volume",
-        ".volume/sys",
-        ".volume/std",
-        "file",
-        "lib",
-        "lib/std",
-        "app",
-        "log",
-    ] {
-        let metadata = profile.join(directory).metadata().unwrap();
+    for _ in 0..2 {
+        initialize_directories(&profile).unwrap();
+        for name in [
+            "",
+            ".volume",
+            ".volume/sys",
+            ".volume/std",
+            "file",
+            "lib",
+            "lib/std",
+            "lib/std/hello",
+            "app",
+            "app/hello",
+            "app/hello/index.html",
+            "log",
+        ] {
+            let metadata = profile.join(name).metadata().unwrap();
+            assert_eq!((metadata.uid(), metadata.gid()), (10001, 10002), "{name}");
+        }
         assert_eq!(
-            (metadata.uid(), metadata.gid()),
-            (10001, 10002),
-            "{directory}"
+            profile
+                .join("app/hello/index.html")
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
         );
+        assert_eq!(
+            std::fs::read(profile.join("app/hello/index.html")).unwrap(),
+            b"page"
+        );
+        assert_eq!(outside.metadata().unwrap().uid(), 0);
+        assert_eq!(
+            std::fs::read_link(profile.join("app/symlink")).unwrap(),
+            outside
+        );
+        assert_eq!(
+            profile.join("lib/hardlink").metadata().unwrap().ino(),
+            outside.metadata().unwrap().ino()
+        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
     }
-    initialize_directories(&profile).unwrap();
-    assert_eq!(installed.metadata().unwrap().uid(), 0);
-    assert_eq!(
-        installed.metadata().unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(std::fs::read(installed).unwrap(), b"installed page");
-    assert_eq!(
-        std::fs::read_link(profile.join("app/symlink")).unwrap(),
-        outside
-    );
-    assert_eq!(
-        profile.join("lib/hardlink").metadata().unwrap().ino(),
-        outside.metadata().unwrap().ino()
-    );
-    assert_eq!(outside.metadata().unwrap().uid(), 0);
-    assert_eq!(
-        outside.metadata().unwrap().permissions().mode() & 0o777,
-        0o640
-    );
-    assert_eq!(std::fs::read(outside).unwrap(), b"untouched");
-    assert_eq!(home.metadata().unwrap().uid(), 0);
-    assert_eq!(sibling.metadata().unwrap().uid(), 0);
 }
 
 fn profile(root: &std::path::Path, name: &str) -> IdentityProfile {
@@ -154,6 +152,151 @@ async fn native_resource_handles_keep_the_personal_account_owner() {
         );
     }
     drop((access, log));
+}
+
+#[tokio::test]
+#[ignore = "requires root; run in an isolated filesystem"]
+async fn root_personal_home_repairs_initially_root_owned_native_resources() {
+    use std::{
+        io::Write,
+        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    };
+    assert!(rustix::process::geteuid().is_root());
+    let root = tempfile::tempdir().unwrap();
+    let account = root.path().join("account");
+    let profile = IdentityProfile::try_from(account.join(".dhttp/alice")).unwrap();
+    std::fs::create_dir_all(profile.ssl_dir()).unwrap();
+    for directory in ["log", "cache", "browser-only/ssl"] {
+        std::fs::create_dir_all(account.join(".dhttp").join(directory)).unwrap();
+    }
+    for relative in [
+        "log/error.log",
+        "cache/catalogue",
+        "browser-only/ssl/fullchain.crt",
+        "browser-only/ssl/privkey.pem",
+    ] {
+        std::fs::write(
+            account.join(".dhttp").join(relative),
+            b"retained account data",
+        )
+        .unwrap();
+    }
+    std::fs::set_permissions(
+        account.join(".dhttp/browser-only/ssl/privkey.pem"),
+        std::fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    std::fs::write(
+        profile.ssl_dir().join("fullchain.crt"),
+        b"retained credentials",
+    )
+    .unwrap();
+    let outside = root.path().join("outside");
+    std::fs::write(&outside, b"untouched").unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::create_dir_all(profile.join("file")).unwrap();
+    symlink(&outside, profile.join("file/symlink")).unwrap();
+    std::fs::hard_link(&outside, profile.join("file/hardlink")).unwrap();
+    let outside_owner = outside.metadata().unwrap();
+    let account_file = std::fs::File::open(&account).unwrap();
+    rustix::fs::fchown(
+        &account_file,
+        Some(rustix::fs::Uid::from_raw(10001)),
+        Some(rustix::fs::Gid::from_raw(10002)),
+    )
+    .unwrap();
+    assert_eq!(profile.path().metadata().unwrap().uid(), 0);
+    initialize_directories(&profile).unwrap();
+    load_server_config(&profile).unwrap();
+    let config =
+        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    config.pragma_update(None, "journal_mode", "WAL").unwrap();
+    crate::setup::config_database(
+        &profile,
+        &http::Method::PATCH,
+        &http::Uri::from_static("/std/sys/listen"),
+        Some(serde_json::json!({"listen":"external"})),
+    )
+    .unwrap();
+    let access = load_access(&profile, &SubjectId::parse(&"a".repeat(64)).unwrap())
+        .await
+        .unwrap();
+    let mut log = open_access_log(&profile).unwrap();
+    writeln!(log, "owned access log").unwrap();
+    cache_ocsp(&profile, b"owned cached response").unwrap();
+    for relative in [
+        "",
+        ".volume",
+        ".volume/sys",
+        "file",
+        "ssl",
+        "ssl/fullchain.crt",
+        crate::setup::IDENTITY_DATABASE,
+        "log/access.log",
+    ] {
+        let metadata = profile.join(relative).metadata().unwrap();
+        assert_eq!(
+            (metadata.uid(), metadata.gid()),
+            (10001, 10002),
+            "{relative}"
+        );
+    }
+    for service in ["setting", "pkg", "access", "contact"] {
+        for name in ["database-wal", "database-shm", "database-journal"] {
+            let path = profile.join(format!(".volume/sys/{service}/{name}"));
+            if let Ok(metadata) = path.metadata() {
+                assert_eq!(
+                    (metadata.uid(), metadata.gid()),
+                    (10001, 10002),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    }
+    for relative in [
+        "log",
+        "cache",
+        "browser-only",
+        "browser-only/ssl",
+        "log/error.log",
+        "cache/catalogue",
+        "browser-only/ssl/fullchain.crt",
+        "browser-only/ssl/privkey.pem",
+    ] {
+        let path = account.join(".dhttp").join(relative);
+        let metadata = path.metadata().unwrap();
+        assert_eq!(
+            (metadata.uid(), metadata.gid()),
+            (10001, 10002),
+            "{relative}"
+        );
+        if metadata.is_file() {
+            assert_eq!(std::fs::read(path).unwrap(), b"retained account data");
+        }
+    }
+    assert_eq!(
+        account
+            .join(".dhttp/browser-only/ssl/privkey.pem")
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o400
+    );
+    let metadata = profile.ocsp_path().metadata().unwrap();
+    assert_eq!((metadata.uid(), metadata.gid()), (10001, 10002));
+    let metadata = account.join(".dhttp").metadata().unwrap();
+    assert_eq!((metadata.uid(), metadata.gid()), (10001, 10002));
+    let metadata = outside.metadata().unwrap();
+    assert_eq!(
+        (metadata.uid(), metadata.gid()),
+        (outside_owner.uid(), outside_owner.gid())
+    );
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+    assert_eq!(std::fs::read(outside).unwrap(), b"untouched");
+    drop((config, access, log));
 }
 
 #[test]
@@ -261,4 +404,60 @@ fn ownership_traversal_preserves_permissions_and_skips_links_outside_the_identit
         );
         assert_eq!(std::fs::read(&external).unwrap(), b"outside identity");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn ownership_traversal_preserves_another_identity_sqlite_lock() {
+    use rusqlite::{Connection, Error, ErrorCode, OpenFlags};
+
+    const PROBE: &str = "PISHOO_TEST_OWNERSHIP_LOCK_DATABASE";
+    if let Some(path) = std::env::var_os(PROBE) {
+        let connection =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        connection.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert!(matches!(
+            connection.execute_batch("BEGIN IMMEDIATE"),
+            Err(Error::SqliteFailure(error, _)) if error.code == ErrorCode::DatabaseBusy
+        ));
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("bob/.volume/std/sample");
+    std::fs::create_dir_all(&data).unwrap();
+    let path = data.join("database");
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE retained(value);
+             BEGIN IMMEDIATE;
+             INSERT INTO retained VALUES ('retained');",
+        )
+        .unwrap();
+    let assert_locked = || {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server::tests::initialization::ownership_traversal_preserves_another_identity_sqlite_lock",
+            ])
+            .env(PROBE, &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+    };
+    assert_locked();
+    let home = std::fs::File::open(root.path()).unwrap();
+    crate::fs::repair_ownership(&home, &home.metadata().unwrap()).unwrap();
+    assert_locked();
+    connection.execute_batch("COMMIT").unwrap();
+    let retained: String = connection
+        .query_row("SELECT value FROM retained", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(retained, "retained");
 }

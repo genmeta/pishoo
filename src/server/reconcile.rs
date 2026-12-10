@@ -1,5 +1,5 @@
-//! Reconcile the hosted identities in one identity home.
-use std::{collections::BTreeMap, sync::Arc};
+//! Discover and reconcile hosted identities across the configured homes.
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use axum::Router;
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -8,14 +8,103 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use super::Server;
 use crate::{
     Error, Result,
-    identity::{IdentityHome, IdentityProfile},
+    identity::{HomeScope, IdentityHome, IdentityProfile, service_home_scope},
     sandbox::{Sandbox, WasmRuntime},
     setup::{ServerConfig, load_enabled_config},
     system,
 };
 
+// getent uses the distribution's configured account sources (including NSS).
+// Minimal systems without getent still have their local passwd database.
+#[cfg(target_os = "linux")]
+fn account_homes() -> Result<Vec<PathBuf>> {
+    let records = match std::process::Command::new("getent").arg("passwd").output() {
+        Ok(output) if output.status.success() => String::from_utf8(output.stdout)
+            .map_err(|error| Error::InvalidConfig(format!("invalid account database: {error}")))?,
+        Ok(output) => {
+            return Err(Error::InvalidConfig(format!(
+                "account discovery failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::read_to_string("/etc/passwd")?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(parse_account_homes(&records))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_account_homes(records: &str) -> Vec<PathBuf> {
+    let mut homes = records
+        .lines()
+        .filter_map(|line| line.split(':').nth(5))
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .collect::<Vec<_>>();
+    homes.sort();
+    homes.dedup();
+    homes
+}
+
+// Paths and discovery results are local to each scan; Server retains the actual profile.
+pub(super) fn discover_profiles(
+    home: &IdentityHome,
+    user_homes: Option<&[PathBuf]>,
+) -> Result<Vec<IdentityProfile>> {
+    let Some(user_homes) = user_homes else {
+        return home.discover_identity_profiles().map_err(Into::into);
+    };
+    let mut homes = vec![home.clone()];
+    for user_home in user_homes {
+        match user_home.symlink_metadata() {
+            Ok(metadata) if metadata.file_type().is_dir() => {
+                homes.push(IdentityHome::for_user_home_dir(user_home));
+            }
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    homes.sort_by(|a, b| a.as_path().cmp(b.as_path()));
+    homes.dedup_by(|a, b| a.as_path() == b.as_path());
+    let mut profiles = BTreeMap::<String, IdentityProfile>::new();
+    for home in homes {
+        match home.as_path().symlink_metadata() {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+        for profile in home.discover_identity_profiles()? {
+            if let Some(previous) = profiles.get(profile.name()) {
+                return Err(Error::InvalidConfig(format!(
+                    "duplicate identity {} in {} and {}",
+                    profile.name(),
+                    previous.path().display(),
+                    profile.path().display()
+                )));
+            }
+            profiles.insert(profile.name().to_owned(), profile);
+        }
+    }
+    Ok(profiles.into_values().collect())
+}
+
+pub(super) fn account_homes_for_scope(scope: HomeScope) -> Result<Option<Vec<PathBuf>>> {
+    #[cfg(target_os = "linux")]
+    if scope == HomeScope::Global {
+        return Ok(Some(account_homes()?));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = scope;
+    Ok(None)
+}
+
 pub(crate) fn local_profiles(home: &IdentityHome) -> Result<Vec<IdentityProfile>> {
-    Ok(home.discover_identity_profiles()?)
+    let user_homes = account_homes_for_scope(service_home_scope())?;
+    discover_profiles(home, user_homes.as_deref())
 }
 
 pub(super) struct Reconciler {
@@ -47,18 +136,20 @@ impl Reconciler {
         }
     }
 
-    pub(super) async fn reconcile(&mut self) -> Result<()> {
+    pub(super) async fn reconcile(&mut self, user_homes: Option<&[PathBuf]>) -> Result<()> {
         system::recover(&self.database).await?;
         // Finish discovery before removing any running server.
-        let profiles: BTreeMap<_, _> = local_profiles(&self.home)?
+        let profiles: BTreeMap<_, _> = discover_profiles(&self.home, user_homes)?
             .into_iter()
             .map(|profile| (profile.name().to_owned(), profile))
             .collect();
         let removed: Vec<_> = self
             .servers
-            .keys()
-            .filter(|name| !profiles.contains_key(*name))
-            .cloned()
+            .iter()
+            .filter(|(name, server)| {
+                profiles.get(*name).map(IdentityProfile::path) != Some(server.profile.path())
+            })
+            .map(|(name, _)| name.clone())
             .collect();
         for name in removed {
             self.stop(&name).await;

@@ -69,10 +69,19 @@ sudo apt update
 sudo apt install pishoo gmutils
 ```
 
-The Linux package runs `pishoo.service` as root. By default the service uses
-`~/.dhttp` for the account running it. To host an existing identity home, set
-`DHTTP_HOME` in a systemd service override. For example, use `/etc/dhttp` to
-continue hosting identities already stored there.
+The Linux package runs `pishoo.service` as root. It loads the DHTTP global home
+(default `/etc/dhttp`) and `.dhttp` under each account's actual home from the
+system account database. This supports `/root`, `/home`, `/var/home` and custom
+home locations across distributions. Account discovery uses `getent passwd`
+(NSS), with `/etc/passwd` as the fallback on systems without `getent`.
+
+Each identity keeps its configuration, credentials and data in its original
+directory. Reloading the service configuration discovers new accounts and identities.
+Duplicate normalized identity names are rejected with both paths in the diagnostic.
+Upgrades remove the previous unmodified package-generated single-user override.
+Administrator unit files and customized overrides are preserved. An explicit
+`DHTTP_HOME` in a service override selects that home for hosting and process
+logging. No `dhttp` group membership is required.
 
 #### macOS
 
@@ -154,7 +163,7 @@ Submit a contact application with `POST /std/contact/{name}`. Local submissions 
 Communication rules use the canonical short name of the peer or the complete group name in one URL segment, such as `POST /std/comm/message/zero.ai` or `PUT /std/comm/group/usopp.li~%23dev/member/zero.ai`. Full identity names disambiguate reserved literal routes such as `/std/comm/message/history.dhttp.net`. The host normalizes communication paths before dispatch and authorization. File reads and metadata checks have independent GET and HEAD permissions. Within an executing Lib, the host serves those operations on private native files at `/std/file/{id}` with the same range and ETag semantics as the original file reader. An invitation or a friendship grant never confers the ability to speak for the workspace owner.
 
 
-Existing daccess schema v0 databases are backed up through SQLite before the library upgrades them through schema v3. The older 0.8.2 `location_rule_sets/location_rules` format is unsupported and stops startup with the original database preserved; it is never silently replaced with new defaults. Missing, corrupt, incomplete, and unsupported databases are distinguished. Pishoo does not create identity credentials, `server.conf`, or an instance configuration file. Linux packages use `User=root` without setting `DHTTP_HOME`. Existing manual overrides remain authoritative; custom deployments can set them in `/etc/systemd/system/pishoo.service.d/`.
+Existing daccess schema v0 databases are backed up through SQLite before the library upgrades them through schema v3. The older 0.8.2 `location_rule_sets/location_rules` format is unsupported and stops startup with the original database preserved; it is never silently replaced with new defaults. Missing, corrupt, incomplete, and unsupported databases are distinguished. Pishoo does not create identity credentials, `server.conf`, or an instance configuration file. Linux packages use `User=root` and discover global and account identity homes by default. Set an explicit `DHTTP_HOME` in `/etc/systemd/system/pishoo.service.d/` to select one home.
 
 `<identity-home>/<identity>/file/` is the personal file library. It has no static HTTP endpoint; explicit business actions copy verified content into it. `/std/file` is an internal per-Lib storage capability only. Ordinary `/file/*` paths still use configured proxies.
 
@@ -189,7 +198,7 @@ Per-identity loading, configuration and listener failures are logged.
 The next reconciliation can retry the affected identity while healthy
 identities continue serving.
 
-The `pishoo` executable appends Nginx-style runtime diagnostics (`YYYY/MM/DD HH:MM:SS.mmm [level] pid#tid: target: message, key: value`) to `<identity-home>/log/error.log` and also writes them to stderr. This process-wide log includes shared network diagnostics and identity failures. The default level is `warn`; set `RUST_LOG=debug` for more detail in the same file. New log directories and files use permissions 0700 and 0600 on Unix. Failure to open the log stops startup with a stderr diagnostic. Each listening identity appends Nginx-combined style request records (`<peer|-> - [<time>] "<method> <path> <version>" <status> <bytes|-> "<referer|->" "<user-agent|->" <request_time>`) to its own `log/access.log`, recording the verified DHTTP peer identity (or `-` when anonymous) instead of a client IP. Both `error.log` and `access.log` rotate automatically at 10 MiB, keeping up to 5 historical files (`*.1`..`*.5`). Access records are written when response headers are ready, independently of `RUST_LOG`; request bodies and query strings (including `Referer` queries) are not logged. HTTP 5xx responses and access-log write failures also produce diagnostics in the global `error.log`. Failure to open an identity’s access log fails its listener setup. Per-identity `log/cert.log` remains the certificate-operation history written by gmutils.
+The `pishoo` executable appends Nginx-style runtime diagnostics (`YYYY/MM/DD HH:MM:SS.mmm [level] pid#tid: target: message, key: value`) to `<identity-home>/log/error.log` and also writes them to stderr. Linux root uses `/etc/dhttp/log/error.log` by default. This process-wide log includes shared network diagnostics and identity failures. The default level is `warn`; set `RUST_LOG=debug` for more detail in the same file. New log directories and files use permissions 0700 and 0600 on Unix. Failure to open the log stops startup with a stderr diagnostic. Each listening identity appends Nginx-combined style request records (`<peer|-> - [<time>] "<method> <path> <version>" <status> <bytes|-> "<referer|->" "<user-agent|->" <request_time>`) to its own `log/access.log`, recording the verified DHTTP peer identity (or `-` when anonymous) instead of a client IP. Both `error.log` and `access.log` rotate automatically at 10 MiB, keeping up to 5 historical files (`*.1`..`*.5`). Access records are written when response headers are ready, independently of `RUST_LOG`; request bodies and query strings (including `Referer` queries) are not logged. HTTP 5xx responses and access-log write failures also produce diagnostics in the global `error.log`. Failure to open an identity’s access log fails its listener setup. Per-identity `log/cert.log` remains the certificate-operation history written by gmutils.
 
 For an interactive Echo over QUIC, use an already running Pishoo endpoint and a configured local DHTTP identity:
 

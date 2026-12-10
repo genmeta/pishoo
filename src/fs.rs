@@ -30,47 +30,56 @@ pub(crate) fn inherit_owner(file: &std::fs::File, owner: &std::fs::Metadata) -> 
 pub(crate) fn repair_ownership(directory: &std::fs::File, owner: &std::fs::Metadata) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    use rustix::fs::{Mode, OFlags, openat};
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat};
 
-    let device = directory.metadata()?.dev();
+    let device = fstat(directory).map_err(std::io::Error::from)?.st_dev;
     let mut directories = vec![directory.try_clone()?];
     while let Some(directory) = directories.pop() {
         let directory = cap_std::fs::Dir::from_std_file(directory);
         for entry in directory.entries()? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if !kind.is_dir() && !kind.is_file() {
+            let name = entry?.file_name();
+            let stat = match statat(&directory, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(error) => return Err(std::io::Error::from(error).into()),
+            };
+            if stat.st_dev != device {
                 continue;
             }
-            let file = std::fs::File::from(
-                openat(
-                    &directory,
-                    entry.file_name(),
-                    OFlags::RDONLY
-                        | OFlags::NOFOLLOW
-                        | OFlags::NONBLOCK
-                        | OFlags::CLOEXEC
-                        | if kind.is_dir() {
-                            OFlags::DIRECTORY
-                        } else {
-                            OFlags::empty()
-                        },
-                    Mode::empty(),
-                )
-                .map_err(std::io::Error::from)?,
-            );
-            let metadata = file.metadata()?;
-            // A linked file may also belong to a path outside the identity. Do not
-            // change that inode, or descend into a different mounted filesystem.
-            if metadata.dev() != device || (!metadata.is_dir() && metadata.nlink() != 1) {
+            let kind = match FileType::from_raw_mode(stat.st_mode) {
+                FileType::Directory => OFlags::DIRECTORY,
+                FileType::RegularFile if stat.st_nlink == 1 => {
+                    // Closing an extra descriptor can release this process's
+                    // POSIX locks on another identity's open SQLite files.
+                    if (stat.st_uid, stat.st_gid) == (owner.uid(), owner.gid()) {
+                        continue;
+                    }
+                    OFlags::empty()
+                }
+                _ => continue,
+            };
+            let file = match openat(
+                &directory,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | kind,
+                Mode::empty(),
+            ) {
+                Ok(fd) => std::fs::File::from(fd),
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(error) => return Err(std::io::Error::from(error).into()),
+            };
+            let opened = fstat(&file).map_err(std::io::Error::from)?;
+            // Recheck the opened inode to retain link and filesystem boundaries.
+            if opened.st_dev != device {
                 continue;
             }
-            if !metadata.is_file() && !metadata.is_dir() {
-                continue;
-            }
-            inherit_owner(&file, owner)?;
-            if metadata.is_dir() {
-                directories.push(file);
+            match FileType::from_raw_mode(opened.st_mode) {
+                FileType::Directory => {
+                    inherit_owner(&file, owner)?;
+                    directories.push(file);
+                }
+                FileType::RegularFile if opened.st_nlink == 1 => inherit_owner(&file, owner)?,
+                _ => (),
             }
         }
     }

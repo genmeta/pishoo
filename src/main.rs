@@ -13,7 +13,7 @@ async fn main() {
         }
         return;
     }
-    let subscriber = pishoo::identity::IdentityHome::load(pishoo::identity::HomeScope::User)
+    let subscriber = pishoo::identity::IdentityHome::load(pishoo::identity::service_home_scope())
         .map_err(std::io::Error::other)
         .and_then(|home| logging(&home));
     match subscriber {
