@@ -1,4 +1,5 @@
 //! Opt-in acceptance against the independent, freshly built Message component.
+use http::Method;
 use serde_json::{Value, json};
 
 use super::*;
@@ -494,15 +495,83 @@ async fn message_chat_real_wasm_http_poll_isolates_slow_contact_and_refills_slot
 }
 
 #[tokio::test]
-#[ignore = "run alone with freshly built Message; legacy inline image delivery through the subscription"]
+#[ignore = "run alone with freshly built Message; inline image delivery through the subscription"]
 async fn message_inline_image_subscription_delivery() {
     verify_message_delivery(true, false).await;
 }
 
 #[tokio::test]
-#[ignore = "run alone with freshly built Message; disconnect cancels pending delivery and reconnect resumes"]
-async fn message_chat_subscription_drop_returns_inflight_lease_and_resumes() {
+#[ignore = "run alone with freshly built Message; disconnect cancels delivery and reconnect resumes after lease expiry"]
+async fn message_chat_subscription_resumes_after_inflight_lease_expires() {
     verify_message_delivery(false, true).await;
+}
+
+fn seed_delivery(
+    db: &rusqlite::Connection,
+    id: i64,
+    conversation: &str,
+    subjects: (&str, &str),
+    media_type: &str,
+    content: &str,
+) {
+    db.execute(
+        "INSERT INTO chat_message (
+            id,client_message_id,conversation,conversation_sid,speaker,speaker_sid,
+            media_type,content,created_at,revision,state,next_attempt_at
+         ) VALUES (?1,?2,?3,?4,'alice.dhttp.net',?5,?6,?7,1,?1,'queued',1)",
+        rusqlite::params![
+            id,
+            id.to_string(),
+            conversation,
+            subjects.0,
+            subjects.1,
+            media_type,
+            content
+        ],
+    )
+    .unwrap();
+}
+
+async fn delivery_ack(
+    request: Request<Body>,
+    recipient: &str,
+    sender_subject: &str,
+    expect_image: bool,
+) -> std::result::Result<http::Response<axum::body::Body>, dhttp::BoxError> {
+    if request.uri().path() == "/std/acl/permission/list" {
+        assert_eq!(request.method(), Method::GET);
+        return Ok(http::Response::new(axum::body::Body::from("[]")));
+    }
+    assert_eq!(request.method(), Method::POST);
+    assert_eq!(request.uri().host(), Some(recipient));
+    assert_eq!(request.uri().path(), "/std/comm/message/alice.dhttp.net");
+    let mut body: Value =
+        serde_json::from_slice(&request.into_body().collect().await?.to_bytes()).unwrap();
+    assert_eq!(body["conversation"], "alice.dhttp.net");
+    assert_eq!(body["speaker_sid"], sender_subject);
+    // The image case also queues a text record after the subscriptions close.
+    let is_image = expect_image && body["client_message_id"] == "1";
+    assert_eq!(
+        body["media_type"],
+        if is_image { "image/png" } else { "text/plain" }
+    );
+    if is_image {
+        let encoded = body["content"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:image/png;base64,")
+            .unwrap();
+        let png =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).unwrap();
+        assert_eq!(png.len(), 512 * 1024);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+    body["id"] = json!(1);
+    body["conversation_sid"] = json!(sender_subject);
+    body["state"] = json!("received");
+    Ok(http::Response::new(axum::body::Body::from(
+        body.to_string(),
+    )))
 }
 
 async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
@@ -582,23 +651,20 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
             dhttp::Scope::Loopback.into(),
             tower::service_fn({
                 let sent = sent.clone();
+                let local_hash = local_hash.clone();
                 move |request: Request<Body>| {
                     let sent = sent.clone();
+                    let local_hash = local_hash.clone();
                     async move {
-                        let mut body: Value = serde_json::from_slice(
-                            &request.into_body().collect().await.unwrap().to_bytes(),
-                        )
-                        .unwrap();
-                        sent.send("slow-started").unwrap();
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        if body["type"] == "text" && body.get("media_type").is_none() {
-                            body["media_type"] = "text/plain".into();
+                        let is_message = request.method() == Method::POST;
+                        let ack =
+                            delivery_ack(request, "slow.dhttp.net", &local_hash, false).await?;
+                        if is_message {
+                            sent.send("slow-started").unwrap();
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            sent.send("slow-finished").unwrap();
                         }
-                        body["index"] = json!(1);
-                        sent.send("slow-finished").unwrap();
-                        Ok::<_, std::convert::Infallible>(http::Response::new(
-                            axum::body::Body::from(body.to_string()),
-                        ))
+                        Ok::<_, dhttp::BoxError>(ack)
                     }
                 }
             }),
@@ -609,21 +675,18 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
             dhttp::Scope::Loopback.into(),
             tower::service_fn({
                 let sent = sent.clone();
+                let local_hash = local_hash.clone();
                 move |request: Request<Body>| {
                     let sent = sent.clone();
+                    let local_hash = local_hash.clone();
                     async move {
-                        let mut body: Value = serde_json::from_slice(
-                            &request.into_body().collect().await.unwrap().to_bytes(),
-                        )
-                        .unwrap();
-                        if body["type"] == "text" && body.get("media_type").is_none() {
-                            body["media_type"] = "text/plain".into();
+                        let is_message = request.method() == Method::POST;
+                        let ack = delivery_ack(request, "fast.dhttp.net", &local_hash, large_image)
+                            .await?;
+                        if is_message {
+                            sent.send("fast").unwrap();
                         }
-                        body["index"] = json!(2);
-                        sent.send("fast").unwrap();
-                        Ok::<_, std::convert::Infallible>(http::Response::new(
-                            axum::body::Body::from(body.to_string()),
-                        ))
+                        Ok::<_, dhttp::BoxError>(ack)
                     }
                 }
             }),
@@ -640,43 +703,48 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
         let db = rusqlite::Connection::open(data.join("database")).unwrap();
         db.execute_batch(&std::fs::read_to_string(repo.join("src/sql/schema.sql")).unwrap())
             .unwrap();
+        db.pragma_update(None, "user_version", 9).unwrap();
+        let (media_type, content) = if large_image {
+            let mut image = vec![0; 512 * 1024];
+            image[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            (
+                "image/png",
+                format!(
+                    "data:image/png;base64,{}",
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, image)
+                ),
+            )
+        } else {
+            ("text/plain", "你".repeat(4000))
+        };
         for id in 1..=if large_image || cancel_early { 1 } else { 34 } {
             let target = if !large_image && id == 1 {
                 "slow.dhttp.net"
             } else {
                 "fast.dhttp.net"
             };
-            db.execute("INSERT INTO chat_messages(id,contact_name,client_message_id,direction,state,sender_name,recipient_name,text,sender_subject,recipient_subject,created_at,updated_at) VALUES(?1,?2,?1,'outgoing','queued','alice.dhttp.net',?2,?5,?3,?4,1,1)",rusqlite::params![id,target,local_hash,peers[target],"你".repeat(4000)]).unwrap();
-            db.execute(
-                "UPDATE chat_messages SET delivery_target=?2,next_attempt_at=1 WHERE id=?1",
-                rusqlite::params![id, target],
-            )
-            .unwrap();
-            if large_image {
-                let mut image = vec![0; 512 * 1024];
-                image[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-                let content = format!(
-                    "data:image/png;base64,{}",
-                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, image)
-                );
-                db.execute("UPDATE chat_messages SET text='[image]',media_type='image/png',image_content=?1 WHERE id=?2",rusqlite::params![content,id]).unwrap();
-            }
+            seed_delivery(
+                &db,
+                id,
+                target,
+                (&peers[target], &local_hash),
+                media_type,
+                &content,
+            );
         }
     }
-    let _access = Arc::new(
-        crate::test_support::access(
-            "sqlite::memory:",
-            endpoint.name().unwrap(),
-            &access_control::SubjectId::parse(&local_hash).unwrap(),
-        )
-        .await
-        .unwrap(),
+    let api = axum::Router::new().route(
+        "/std/contact/{name}",
+        axum::routing::get({
+            let peers = peers.clone();
+            move |axum::extract::Path(name): axum::extract::Path<String>| {
+                let peers = peers.clone();
+                async move {
+                    axum::Json(json!({"name":name,"status":"active","subject_id":peers[&name]}))
+                }
+            }
+        }),
     );
-    let api_peers = peers.clone();
-    let api=axum::Router::new().route("/std/contact",axum::routing::get(move |axum::extract::Query(query):axum::extract::Query<std::collections::HashMap<String,String>>| {
-        let peers=api_peers.clone();
-        async move { axum::Json(json!({"name":query["name"],"status":"active","subject_id":peers[&query["name"]]})) }
-    }));
     let bytes = std::fs::read(std::env::var_os("PISHOO_MESSAGE_COMPONENT").unwrap()).unwrap();
     let lib = load(&bytes, &data);
     assert!(
@@ -748,52 +816,26 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
         })
         .await
         .unwrap();
-        let db = rusqlite::Connection::open_with_flags_and_vfs(
-            data.join("database"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-            "unix-dotfile",
-        )
-        .unwrap();
+        let db = rusqlite::Connection::open(data.join("database")).unwrap();
         db.busy_timeout(Duration::ZERO).unwrap();
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM chat_messages WHERE state='sending'",
+        let (state, lease): (String, i64) = db
+            .query_row(
+                "SELECT state,next_attempt_at FROM chat_message WHERE id=1",
                 [],
-                |r| r.get::<_, i64>(0)
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .unwrap(),
-            0
-        );
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(
-            db.query_row("SELECT state FROM chat_messages WHERE id=1", [], |r| r
-                .get::<_, String>(
-                0
-            ))
-            .unwrap(),
-            "queued"
-        );
+            .unwrap();
+        assert_eq!(state, "queued");
+        assert!(lease > chrono::Utc::now().timestamp());
+        // Advance only this fixture's lease so the reconnect needn't wait five minutes.
+        assert_eq!(db.execute(
+            "UPDATE chat_message SET next_attempt_at=1 WHERE id=1 AND state='queued' AND next_attempt_at=?1",
+            [lease],
+        ).unwrap(), 1);
         let resumed = scopeguard::guard(subscribe().await, |task| task.abort());
-        tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                if db
-                    .query_row("SELECT state FROM chat_messages WHERE id=1", [], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .ok()
-                    .as_deref()
-                    == Some("sent")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_sent(&db, 1).await;
         drop(resumed);
         reaped(&tasks).await;
-        assert!(!data.join("database.lock").exists());
         return;
     }
     let started = std::time::Instant::now();
@@ -815,12 +857,7 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
         "MESSAGE_SUBSCRIPTION_FAST_DELIVERY_MS={}",
         started.elapsed().as_millis()
     );
-    let db = rusqlite::Connection::open_with_flags_and_vfs(
-        data.join("database"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        "unix-dotfile",
-    )
-    .unwrap();
+    let db = rusqlite::Connection::open(data.join("database")).unwrap();
     // Do not block this single-threaded async test while a guest is yielding
     // inside its short transaction; retry observation asynchronously instead.
     db.busy_timeout(Duration::ZERO).unwrap();
@@ -828,7 +865,7 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
     let settled = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let count = db.query_row(
-                "SELECT count(*) FROM chat_messages WHERE state='sent'",
+                "SELECT count(*) FROM chat_message WHERE state='sent'",
                 [],
                 |r| r.get::<_, i64>(0),
             );
@@ -841,7 +878,7 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
     .await;
     if settled.is_err() {
         let diagnostic = rusqlite::Connection::open(data.join("database")).unwrap();
-        let states = diagnostic.prepare("SELECT state,count(*),coalesce(error_message,'') FROM chat_messages GROUP BY state,error_message").unwrap()
+        let states = diagnostic.prepare("SELECT state,count(*),coalesce(error_message,'') FROM chat_message GROUP BY state,error_message").unwrap()
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap();
         panic!(
@@ -870,26 +907,19 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
     })
     .await
     .unwrap();
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM chat_messages WHERE state='sending'",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        0
-    );
     // New queue work remains untouched after the last connection closes.
-    db.execute("INSERT INTO chat_messages(id,contact_name,client_message_id,direction,state,sender_name,recipient_name,text,sender_subject,recipient_subject,created_at,updated_at) VALUES(100,'fast.dhttp.net','resume','outgoing','queued','alice.dhttp.net','fast.dhttp.net','after closing',?1,?2,1,1)",rusqlite::params![local_hash,peers["fast.dhttp.net"]]).unwrap();
-    db.execute(
-        "UPDATE chat_messages SET delivery_target=recipient_name,next_attempt_at=1 WHERE id=100",
-        [],
-    )
-    .unwrap();
+    seed_delivery(
+        &db,
+        100,
+        "fast.dhttp.net",
+        (&peers["fast.dhttp.net"], &local_hash),
+        "text/plain",
+        "after closing",
+    );
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(received.try_recv().is_err());
     assert_eq!(
-        db.query_row("SELECT state FROM chat_messages WHERE id=100", [], |r| {
+        db.query_row("SELECT state FROM chat_message WHERE id=100", [], |r| {
             r.get::<_, String>(0)
         })
         .unwrap(),
@@ -903,9 +933,25 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
             .unwrap(),
         "fast"
     );
+    wait_for_sent(&db, 100).await;
     drop(resumed);
     reaped(&tasks).await;
-    assert!(!data.join("database.lock").exists());
+}
+
+async fn wait_for_sent(db: &rusqlite::Connection, id: i64) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let state = db.query_row("SELECT state FROM chat_message WHERE id=?1", [id], |row| {
+                row.get::<_, String>(0)
+            });
+            if state.as_deref().ok() == Some("sent") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 fn process_usage() -> (u64, f64) {
