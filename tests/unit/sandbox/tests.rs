@@ -33,6 +33,7 @@ pub(crate) fn api_router(sandbox: &Sandbox, endpoint: dhttp::Endpoint) -> axum::
         Arc::new(RwLock::new(Sandbox {
             libs: sandbox.libs.clone(),
             apps: sandbox.apps.clone(),
+            failures: sandbox.failures.clone(),
             runtime: sandbox.runtime.clone(),
             tasks: sandbox.tasks.clone(),
         })),

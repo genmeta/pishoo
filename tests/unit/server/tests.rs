@@ -749,14 +749,10 @@ async fn lib_root_symlink_does_not_grant_a_foreign_directory() {
     let path = server.profile.join("lib");
     std::fs::rename(&path, server.profile.join("real-lib")).unwrap();
     std::os::unix::fs::symlink(server.profile.join("real-lib"), &path).unwrap();
-    assert!(
-        server
-            .sandbox
-            .write()
-            .unwrap()
-            .load_libs(&server.profile)
-            .is_err()
-    );
+    let mut sandbox = server.sandbox.write().unwrap();
+    sandbox.load_libs(&server.profile).unwrap();
+    assert!(sandbox.libs.is_empty());
+    assert!(sandbox.failures.contains("alice.dhttp.net/echo", "1.0.0"));
 }
 
 #[tokio::test]

@@ -112,33 +112,44 @@ fn startup_reads_raw_components_while_inputs_require_source_signatures() {
 }
 
 #[test]
-fn invalid_candidate_rejects_reload_and_retains_the_published_version() {
+fn invalid_candidate_is_isolated_and_a_repaired_file_reloads() {
     let directory = tempfile::tempdir().unwrap();
     let profile = profile(directory.path());
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     sandbox.load_libs(&profile).unwrap();
     let original = sandbox.libs["alice.dhttp.net/alpha"].clone();
-    std::fs::write(profile.join("lib/alpha.wasm.1.0.0"), b"invalid wasm").unwrap();
-    assert!(matches!(
-        sandbox.load_libs(&profile),
-        Err(Error::InvalidComponent(_))
-    ));
-    assert!(Arc::ptr_eq(
-        &original,
-        &sandbox.libs["alice.dhttp.net/alpha"]
-    ));
-    assert!(!original.stream_retired.is_cancelled());
+    let beta = sandbox.libs["alice.dhttp.net/beta"].clone();
+    let path = profile.join("lib/alpha.wasm.1.0.0");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"invalid wasm").unwrap();
+    let sandbox = RwLock::new(sandbox);
+    Sandbox::refresh_running(&sandbox, &profile, true).unwrap();
+    {
+        let live = sandbox.read().unwrap();
+        assert!(!live.libs.contains_key("alice.dhttp.net/alpha"));
+        assert!(live.failures.contains("alice.dhttp.net/alpha", "1.0.0"));
+        assert!(Arc::ptr_eq(&beta, &live.libs["alice.dhttp.net/beta"]));
+        assert!(original.stream_retired.is_cancelled());
+    }
+    std::fs::write(path, bytes).unwrap();
+    Sandbox::refresh_running(&sandbox, &profile, true).unwrap();
+    let live = sandbox.read().unwrap();
+    assert!(live.libs.contains_key("alice.dhttp.net/alpha"));
+    assert!(!live.failures.contains("alice.dhttp.net/alpha", "1.0.0"));
+    assert!(Arc::ptr_eq(&beta, &live.libs["alice.dhttp.net/beta"]));
 }
 
 #[test]
-fn missing_registered_files_reject_reload_and_keep_loaded_libs() {
+fn missing_registered_files_are_reported_as_failed() {
     let directory = tempfile::tempdir().unwrap();
     let profile = profile(directory.path());
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     sandbox.load_libs(&profile).unwrap();
     std::fs::remove_dir_all(profile.join("lib")).unwrap();
-    assert!(sandbox.load_libs(&profile).is_err());
-    assert_eq!(sandbox.libs.len(), 2);
+    sandbox.load_libs(&profile).unwrap();
+    assert!(sandbox.libs.is_empty());
+    assert!(sandbox.failures.contains("alice.dhttp.net/alpha", "1.0.0"));
+    assert!(sandbox.failures.contains("alice.dhttp.net/beta", "1.0.0"));
 }
 
 #[test]
@@ -163,16 +174,19 @@ fn database_registration_selects_the_only_active_filename() {
     assert!(profile.join("lib/beta.wasm.1.0.0").is_file());
     db.execute("UPDATE package SET version='2.0.0' WHERE name='alpha'", [])
         .unwrap();
-    assert!(sandbox.load_libs(&profile).is_err());
+    sandbox.load_libs(&profile).unwrap();
+    assert!(sandbox.failures.contains("alice.dhttp.net/alpha", "2.0.0"));
     std::fs::rename(
         profile.join("lib/alpha.wasm.1.0.0"),
         profile.join("lib/alpha.wasm"),
     )
     .unwrap();
-    assert!(sandbox.load_libs(&profile).is_err());
+    sandbox.load_libs(&profile).unwrap();
+    assert!(sandbox.failures.contains("alice.dhttp.net/alpha", "2.0.0"));
     db.execute("UPDATE package SET version='1.0.0' WHERE name='alpha'", [])
         .unwrap();
-    assert!(sandbox.load_libs(&profile).is_err());
+    sandbox.load_libs(&profile).unwrap();
+    assert!(sandbox.failures.contains("alice.dhttp.net/alpha", "1.0.0"));
     std::fs::rename(
         profile.join("lib/alpha.wasm"),
         profile.join("lib/alpha.wasm.1.0.0"),

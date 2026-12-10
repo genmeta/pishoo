@@ -1,7 +1,7 @@
 //! Per-identity WASM components, host capabilities, and execution resources.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     os::unix::fs::MetadataExt,
     sync::{Arc, RwLock},
     time::Duration,
@@ -38,6 +38,7 @@ pub(crate) struct AuthorizedProvider(pub(crate) Arc<Lib>);
 pub(crate) struct Sandbox {
     pub(crate) libs: HashMap<String, Arc<Lib>>,
     pub(crate) apps: HashMap<String, (String, Arc<std::fs::File>)>,
+    pub(crate) failures: PackageFailures,
     pub(crate) runtime: Arc<WasmRuntime>,
     pub(crate) tasks: TaskTracker,
 }
@@ -45,6 +46,79 @@ pub(crate) struct Sandbox {
 struct RuntimePackages {
     libs: HashMap<String, Arc<Lib>>,
     apps: HashMap<String, (String, Arc<std::fs::File>)>,
+    failures: PackageFailures,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct PackageFailures {
+    libs: HashMap<String, LoadFailure>,
+    apps: HashMap<String, LoadFailure>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LoadFailure {
+    version: String,
+    reason: String,
+    standard_paths: Vec<String>,
+}
+
+impl LoadFailure {
+    fn record(profile: &IdentityProfile, id: &str, version: &str, error: Error) -> Self {
+        tracing::warn!(identity = profile.name(), package_id = id, version, %error, "Package could not be loaded");
+        Self {
+            version: version.to_owned(),
+            reason: error.to_string(),
+            standard_paths: Vec::new(),
+        }
+    }
+}
+
+impl PackageFailures {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.libs.is_empty() && self.apps.is_empty()
+    }
+
+    pub(crate) fn contains(&self, id: &str, version: &str) -> bool {
+        self.for_release(id, version)
+            .into_iter()
+            .any(|(_, failure)| failure.is_some())
+    }
+
+    pub(crate) fn describe(&self, package: &mut serde_json::Value) {
+        let id = package["id"].as_str().unwrap();
+        let version = package["version"].as_str().unwrap();
+        let errors: serde_json::Map<_, _> = self
+            .for_release(id, version)
+            .into_iter()
+            .filter_map(|(kind, failure)| Some((kind.to_owned(), failure?.reason.clone().into())))
+            .collect();
+        if !errors.is_empty() {
+            package["load_status"] = "failed".into();
+            package["load_errors"] = errors.into();
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: &str) {
+        self.libs.remove(id);
+        self.apps.remove(id);
+    }
+
+    fn for_release(&self, id: &str, version: &str) -> [(&'static str, Option<&LoadFailure>); 2] {
+        [
+            (
+                "lib",
+                self.libs
+                    .get(id)
+                    .filter(|failure| failure.version == version),
+            ),
+            (
+                "app",
+                self.apps
+                    .get(id)
+                    .filter(|failure| failure.version == version),
+            ),
+        ]
+    }
 }
 
 pub struct WasmRuntime {
@@ -110,6 +184,7 @@ impl Sandbox {
         Self {
             libs: HashMap::new(),
             apps: HashMap::new(),
+            failures: PackageFailures::default(),
             runtime,
             tasks: TaskTracker::new(),
         }
@@ -124,6 +199,7 @@ impl Sandbox {
         self.tasks.close();
         self.libs.clear();
         self.apps.clear();
+        self.failures = PackageFailures::default();
     }
 
     /// A timeout leaves unfinished executions owning their Store.
@@ -156,6 +232,7 @@ impl Sandbox {
             Self {
                 libs: current.libs.clone(),
                 apps: current.apps.clone(),
+                failures: current.failures.clone(),
                 runtime: current.runtime.clone(),
                 tasks: current.tasks.clone(),
             }
@@ -167,6 +244,7 @@ impl Sandbox {
         if !current.tasks.is_closed()
             && current.libs.len() == snapshot.libs.len()
             && current.apps.len() == snapshot.apps.len()
+            && current.failures == snapshot.failures
             && current.libs.iter().all(|(id, lib)| {
                 snapshot
                     .libs
@@ -194,7 +272,25 @@ impl Sandbox {
         let mut libs = HashMap::new();
         let mut apps = HashMap::new();
         let mut mounts = std::collections::HashSet::new();
-        for entry in registrations.as_array().unwrap() {
+        let mut routes = BTreeMap::new();
+        let mut failures = PackageFailures::default();
+        let mut entries = registrations.as_array().unwrap().iter().collect::<Vec<_>>();
+        let releases = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry["id"].as_str().unwrap(),
+                    entry["version"].as_str().unwrap(),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        // When repairing resources on disk, newly loaded routes must preserve
+        // the providers that were already serving the identity.
+        entries.sort_by_key(|entry| {
+            let id = entry["id"].as_str().unwrap();
+            (!self.libs.contains_key(id), !self.apps.contains_key(id))
+        });
+        for entry in entries {
             let id = entry["id"]
                 .as_str()
                 .ok_or_else(|| Error::InvalidConfig("missing installed identity".into()))?;
@@ -206,44 +302,113 @@ impl Sandbox {
                     "invalid installed package name".into(),
                 ));
             }
-            if entry["has_lib"] == true
-                && let Some(lib) = available(
-                    refresh,
-                    self.registered_lib(profile, &root, id, version, entry, refresh),
-                )?
-            {
-                libs.insert(id.to_owned(), lib);
+            let dependencies = runtime_dependencies(entry);
+            let unavailable = dependencies
+                .iter()
+                .filter(|(_, (provider, expected))| {
+                    releases.get(provider.as_str()).copied() != Some(expected.as_str())
+                })
+                .min_by_key(|(name, _)| *name);
+            let dependency_error = || -> Result<()> {
+                if let Some((_, (provider, expected))) = unavailable {
+                    let actual = releases
+                        .get(provider.as_str())
+                        .copied()
+                        .unwrap_or("<missing>");
+                    return Err(Error::InvalidConfig(format!(
+                        "requires {provider} {expected}; active version is {actual}"
+                    )));
+                }
+                Ok(())
+            };
+            if entry["has_lib"] == true {
+                let loaded = dependency_error().and_then(|()| {
+                    self.registered_lib(profile, &root, entry, refresh, &mut routes)
+                });
+                match loaded {
+                    Ok(lib) => {
+                        libs.insert(id.to_owned(), lib);
+                    }
+                    Err(error) => {
+                        let mut failure = LoadFailure::record(profile, id, version, error);
+                        if standard_author(id) {
+                            failure.standard_paths = self.standard_paths(&root, id, entry);
+                        }
+                        failures.libs.insert(id.to_owned(), failure);
+                    }
+                }
             }
             if entry["has_app"] == true {
                 let mount = crate::package::app_name(id);
-                if !mounts.insert(mount) {
-                    return Err(Error::InvalidConfig(format!(
-                        "duplicate App mount /app/{mount}"
-                    )));
-                }
-                if let Some(directory) = available(refresh, self.registered_app(&root, id, entry))?
-                {
-                    apps.insert(id.to_owned(), (version.to_owned(), directory));
+                let loaded = dependency_error()
+                    .and_then(|()| self.registered_app(&root, id, entry))
+                    .and_then(|directory| {
+                        if !mounts.insert(mount) {
+                            return Err(Error::InvalidConfig(format!(
+                                "duplicate App mount /app/{mount}"
+                            )));
+                        }
+                        Ok(directory)
+                    });
+                match loaded {
+                    Ok(directory) => {
+                        apps.insert(id.to_owned(), (version.to_owned(), directory));
+                    }
+                    Err(error) => {
+                        failures.apps.insert(
+                            id.to_owned(),
+                            LoadFailure::record(profile, id, version, error),
+                        );
+                    }
                 }
             }
         }
-        if refresh
-            && (libs.len() != self.libs.len()
-                || libs.iter().any(|(id, lib)| {
-                    self.libs
-                        .get(id)
-                        .is_none_or(|previous| !Arc::ptr_eq(previous, lib))
-                }))
-        {
-            let mut routes = std::collections::BTreeMap::new();
-            for lib in libs.values() {
-                crate::package::install::register_routes(&mut routes, &lib.id, &lib.openapi)?;
-            }
-        }
-        Ok(RuntimePackages { libs, apps })
+        Ok(RuntimePackages {
+            libs,
+            apps,
+            failures,
+        })
     }
 
-    fn replace_packages(&mut self, RuntimePackages { libs, apps }: RuntimePackages) {
+    fn standard_paths(
+        &self,
+        root: &std::fs::File,
+        id: &str,
+        entry: &serde_json::Value,
+    ) -> Vec<String> {
+        let read = || {
+            let root = resource_directory(root, "lib", false)?;
+            let bytes = read_runtime_wasm(registered_wasm_file(&root, id, entry)?)?;
+            runtime::runtime_openapi(&bytes)
+        };
+        read()
+            .ok()
+            .or_else(|| {
+                self.libs
+                    .get(id)
+                    .filter(|lib| entry["version"] == lib.openapi.info.version)
+                    .map(|lib| lib.openapi.clone())
+            })
+            .and_then(|api| api.paths)
+            .map(|paths| paths.into_iter().map(|(path, _)| path).collect())
+            .or_else(|| {
+                self.failures
+                    .libs
+                    .get(id)
+                    .filter(|failure| entry["version"] == failure.version)
+                    .map(|failure| failure.standard_paths.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    fn replace_packages(
+        &mut self,
+        RuntimePackages {
+            libs,
+            apps,
+            failures,
+        }: RuntimePackages,
+    ) {
         for (id, lib) in &self.libs {
             if libs.get(id).is_none_or(|next| !Arc::ptr_eq(lib, next)) {
                 lib.stream_retired.cancel();
@@ -251,17 +416,19 @@ impl Sandbox {
         }
         self.libs = libs;
         self.apps = apps;
+        self.failures = failures;
     }
 
     fn registered_lib(
         &self,
         profile: &IdentityProfile,
         root: &std::fs::File,
-        id: &str,
-        version: &str,
         entry: &serde_json::Value,
         refresh: bool,
+        routes: &mut BTreeMap<String, String>,
     ) -> Result<Arc<Lib>> {
+        let id = entry["id"].as_str().unwrap();
+        let version = entry["version"].as_str().unwrap();
         let root = resource_directory(root, "lib", false)?;
         let fingerprint = registered_wasm_fingerprint(&root, id, entry)?;
         let subject = entry["author_owner_hash"].as_str();
@@ -273,24 +440,26 @@ impl Sandbox {
             && lib.author_owner_hash.as_deref() == subject
             && lib.dependencies == dependencies
         {
+            crate::package::install::register_routes(routes, id, &lib.openapi)?;
             return Ok(lib.clone());
         }
 
         let file = registered_wasm_file(&root, id, entry)?;
         let fingerprint = FileFingerprint::from(file.metadata()?);
         let bytes = read_runtime_wasm(file)?;
-        let mut lib = Lib::load(
+        let compiled = self.runtime.compile_lib(id, &bytes)?;
+        compiled.check_version(id, version)?;
+        crate::package::install::register_routes(routes, id, &compiled.openapi)?;
+        let loaded = Lib::load_precompiled(
             self.runtime.clone(),
             id.to_owned(),
-            &bytes,
+            compiled,
             &lib_data_path(profile, id),
-        )?;
-        if lib.openapi.info.version != version {
-            return Err(Error::InvalidComponent(format!(
-                "installed {id} {version} has runtime version {}",
-                lib.openapi.info.version
-            )));
+        );
+        if loaded.is_err() {
+            routes.retain(|_, owner| owner != id);
         }
+        let mut lib = loaded?;
         lib.author_owner_hash = subject.map(str::to_owned);
         lib.dependencies = dependencies;
         lib.fingerprint = Some(fingerprint);
@@ -308,10 +477,13 @@ impl Sandbox {
         if let Some((_, directory)) = self.apps.get(id) {
             let current = directory.metadata()?;
             if inode == (current.dev(), current.ino()) {
+                app_file(directory, "index.html")?;
                 return Ok(directory.clone());
             }
         }
-        Ok(Arc::new(installed_app_directory(&root, id, entry)?))
+        let directory = installed_app_directory(&root, id, entry)?;
+        app_file(&directory, "index.html")?;
+        Ok(Arc::new(directory))
     }
 
     pub(crate) async fn dispatch(
@@ -431,13 +603,23 @@ impl Sandbox {
         result.unwrap_or_else(reject_api)
     }
 
-    pub(crate) fn mounted_app(&self, tail: &str) -> Option<(&str, &str, &Arc<std::fs::File>)> {
-        self.apps
-            .iter()
-            .filter_map(|(id, (_, directory))| {
+    pub(crate) fn mounted_app(
+        &self,
+        tail: &str,
+    ) -> Option<(&str, &str, Option<&Arc<std::fs::File>>)> {
+        self.failures
+            .apps
+            .keys()
+            .map(|id| (id, None))
+            .chain(
+                self.apps
+                    .iter()
+                    .map(|(id, (_, directory))| (id, Some(directory))),
+            )
+            .filter_map(|(id, directory)| {
                 crate::package::app_mount(id, tail).map(|mount| (id.as_str(), mount, directory))
             })
-            .max_by_key(|(_, mount, _)| mount.len())
+            .max_by_key(|(_, mount, directory)| (mount.len(), directory.is_some()))
     }
 
     pub(crate) async fn route_request(
@@ -454,15 +636,17 @@ impl Sandbox {
                 .read()
                 .unwrap()
                 .mounted_app(tail)
-                .map(|(_, mount, directory)| (directory.clone(), tail[mount.len()..].to_owned()));
+                .map(|(_, mount, directory)| (directory.cloned(), tail[mount.len()..].to_owned()));
             if let Some((directory, suffix)) = app {
-                return tokio::task::spawn_blocking(move || {
-                    app_response(&directory, &suffix, &request)
-                })
-                .await
-                .map_err(Error::from)
-                .and_then(|response| response)
-                .unwrap_or_else(|error| {
+                let result = if let Some(directory) = directory {
+                    tokio::task::spawn_blocking(move || app_response(&directory, &suffix, &request))
+                        .await
+                        .map_err(Error::from)
+                        .and_then(|response| response)
+                } else {
+                    Err(package_unavailable())
+                };
+                return result.unwrap_or_else(|error| {
                     use axum::response::IntoResponse;
                     (
                         [(http::header::CACHE_CONTROL, "no-store")],
@@ -508,14 +692,21 @@ impl Sandbox {
     }
 }
 
-fn available<T>(refresh: bool, result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(resource) => Ok(Some(resource)),
-        Err(Error::Io(error)) if refresh && error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error),
+fn package_unavailable() -> Error {
+    Error::PackagePolicy {
+        code: "package_load_failed",
+        status: http::StatusCode::SERVICE_UNAVAILABLE,
     }
+}
+
+fn standard_author(id: &str) -> bool {
+    id.split_once('/')
+        .is_some_and(|(author, _)| crate::package::is_standard_author(author))
+}
+
+fn package_prefix(tail: &str, prefix: &str) -> bool {
+    tail.strip_prefix(prefix)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
 pub(crate) fn requested_version(request: &http::Request<axum::body::Body>) -> Result<Option<&str>> {
@@ -558,7 +749,7 @@ pub(crate) fn select_library(
     let mut providers = std::collections::BTreeSet::new();
     for (id, lib) in candidates {
         let matches = if standard {
-            crate::package::is_standard_author(id.split('/').next().unwrap_or(""))
+            standard_author(id)
                 && (legacy_provider == Some(package_name(id))
                     || lib.openapi.paths.as_ref().is_some_and(|paths| {
                         paths
@@ -566,13 +757,37 @@ pub(crate) fn select_library(
                             .any(|pattern| crate::package::api_path_matches(pattern, standard_path))
                     }))
         } else {
-            !crate::package::is_standard_author(id.split('/').next().unwrap_or(""))
-                && tail
-                    .strip_prefix(package_name(id))
-                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+            !standard_author(id) && package_prefix(tail, package_name(id))
         };
         if matches {
             providers.insert(id.to_owned());
+        }
+    }
+    if standard
+        && providers.is_empty()
+        && !crate::routes::reserved_standard_path(standard_path)
+        && sandbox.failures.libs.iter().any(|(id, failure)| {
+            standard_author(id)
+                && (legacy_provider == Some(package_name(id))
+                    || failure
+                        .standard_paths
+                        .iter()
+                        .any(|pattern| crate::package::api_path_matches(pattern, standard_path))
+                    || package_prefix(tail, package_name(id)))
+        })
+    {
+        return Err(package_unavailable());
+    }
+    if !standard && !crate::routes::reserved(path) {
+        for id in sandbox
+            .failures
+            .libs
+            .keys()
+            .filter(|id| !standard_author(id))
+        {
+            if package_prefix(tail, package_name(id)) {
+                providers.insert(id.clone());
+            }
         }
     }
     let requested = if standard || !providers.is_empty() {
@@ -596,6 +811,9 @@ pub(crate) fn select_library(
     .ok_or(Error::RouteNotFound)?;
     let dependency = source.and_then(|lib| lib.dependencies.get(package_name(&id)));
     let self_call = source.filter(|lib| lib.id == id);
+    if self_call.is_none() && sandbox.failures.libs.contains_key(&id) {
+        return Err(package_unavailable());
+    }
     let bound_version = self_call
         .map(|lib| lib.openapi.info.version.as_str())
         .or_else(|| dependency.map(|(_, version)| version.as_str()));

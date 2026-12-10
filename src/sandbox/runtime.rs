@@ -189,48 +189,61 @@ impl WasmRuntime {
 
 pub(crate) struct CompiledLib {
     component: Component,
-    openapi: oas3::OpenApiV3Spec,
+    pub(crate) openapi: oas3::OpenApiV3Spec,
+}
+
+impl CompiledLib {
+    pub(crate) fn check_version(&self, id: &str, version: &str) -> Result<()> {
+        if self.openapi.info.version != version {
+            return Err(Error::InvalidComponent(format!(
+                "{id} {version} declares runtime version {}",
+                self.openapi.info.version
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl WasmRuntime {
     pub(crate) fn compile_lib(&self, id: &str, bytes: &[u8]) -> Result<CompiledLib> {
         valid_id(id).map_err(|_| Error::InvalidComponent("invalid Lib id".into()))?;
-        if bytes.len() > 64 * 1024 * 1024 {
-            return Err(Error::InvalidComponent("component exceeds 64 MiB".into()));
-        }
-        // Installation already authenticated the component. Borrow its embedded
-        // metadata directly; no container serialization, copy, or retained archive.
-        let mut document = None;
-        let mut depth = 0;
-        for payload in wasmparser::Parser::new(0).parse_all(bytes) {
-            match payload.map_err(|error| Error::InvalidComponent(error.to_string()))? {
-                wasmparser::Payload::ModuleSection { .. }
-                | wasmparser::Payload::ComponentSection { .. } => depth += 1,
-                wasmparser::Payload::End(_) if depth > 0 => depth -= 1,
-                wasmparser::Payload::CustomSection(section)
-                    if section.name() == "pishoo:openapi" =>
-                {
-                    if depth != 0 || document.is_some() || section.data().len() > 1024 * 1024 {
-                        return Err(Error::InvalidComponent(
-                            "OpenAPI must be a unique bounded top-level section".into(),
-                        ));
-                    }
-                    document = Some(section.data());
-                }
-                _ => {}
-            }
-        }
-        let openapi = serde_json::from_slice(
-            document
-                .ok_or_else(|| Error::InvalidComponent("missing pishoo:openapi section".into()))?,
-        )
-        .map_err(|error| Error::InvalidComponent(error.to_string()))?;
+        let openapi = runtime_openapi(bytes)?;
         let component = self.compile(bytes)?;
         Ok(CompiledLib { component, openapi })
     }
 }
 
+pub(super) fn runtime_openapi(bytes: &[u8]) -> Result<oas3::OpenApiV3Spec> {
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err(Error::InvalidComponent("component exceeds 64 MiB".into()));
+    }
+    // Installation already authenticated the component. Borrow its embedded
+    // metadata directly; no container serialization, copy, or retained archive.
+    let mut document = None;
+    let mut depth = 0;
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        match payload.map_err(|error| Error::InvalidComponent(error.to_string()))? {
+            wasmparser::Payload::ModuleSection { .. }
+            | wasmparser::Payload::ComponentSection { .. } => depth += 1,
+            wasmparser::Payload::End(_) if depth > 0 => depth -= 1,
+            wasmparser::Payload::CustomSection(section) if section.name() == "pishoo:openapi" => {
+                if depth != 0 || document.is_some() || section.data().len() > 1024 * 1024 {
+                    return Err(Error::InvalidComponent(
+                        "OpenAPI must be a unique bounded top-level section".into(),
+                    ));
+                }
+                document = Some(section.data());
+            }
+            _ => {}
+        }
+    }
+    crate::package::validate_openapi(
+        document.ok_or_else(|| Error::InvalidComponent("missing pishoo:openapi section".into()))?,
+    )
+}
+
 impl Lib {
+    #[cfg(test)]
     pub(crate) fn load(
         runtime: Arc<WasmRuntime>,
         id: String,
@@ -349,32 +362,32 @@ impl Lib {
                 "Lib data resolves outside its directory".into(),
             ));
         }
-        if super::package_name(&id) == "std/profile"
-            || (super::package_name(&id) == "profile"
-                && id
-                    .split_once('/')
-                    .is_some_and(|(author, _)| crate::package::is_standard_author(author)))
+        let component_type = component.component_type();
+        let imports = |interface| {
+            component_type
+                .imports(&runtime.engine)
+                .any(|(name, _)| name.split('@').next() == Some(interface))
+        };
+        let host_db = imports("pishoo:host/db");
+        let host_fs = imports("pishoo:host/fs");
+        if host_db
+            && (super::package_name(&id) == "std/profile"
+                || (super::package_name(&id) == "profile"
+                    && id
+                        .split_once('/')
+                        .is_some_and(|(author, _)| crate::package::is_standard_author(author))))
         {
             migrate_profile_database(&data)?;
         }
         let mut builder = WasiCtx::builder();
-        let host_managed = component
-            .component_type()
-            .imports(&runtime.engine)
-            .any(|(name, _)| {
-                matches!(
-                    name.split('@').next(),
-                    Some("pishoo:host/db" | "pishoo:host/fs")
-                )
-            });
-        if !host_managed {
+        if !host_db && !host_fs {
             builder
                 .preopened_dir(&data, "/db", wasmtime_wasi::FsPerms::ReadWrite)
                 .map_err(Error::Guest)?;
         }
         let filesystem = builder.build().filesystem().clone();
         let database = Arc::new(Pool::new(data.join("database")));
-        let files = if let Some(identity) = volume.and_then(Path::parent) {
+        let files = if host_fs && let Some(identity) = volume.and_then(Path::parent) {
             let profile = crate::identity::IdentityProfile::try_from(identity.to_path_buf())
                 .map_err(|error| Error::InvalidIdentity(error.to_string()))?;
             let storage = Storage::new(profile, super::package_name(&id).into(), &data)?;

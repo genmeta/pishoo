@@ -127,7 +127,9 @@ fn disk_catalog_reports_invalid_components_and_rejects_layout_escapes() {
     std::fs::remove_file(&target).unwrap();
     std::os::unix::fs::symlink(outside.join("content"), &target).unwrap();
     let mut sandbox = Sandbox::new(Arc::new(runtime));
-    assert!(sandbox.load_libs(&profile).is_err());
+    sandbox.load_libs(&profile).unwrap();
+    assert!(sandbox.libs.is_empty());
+    assert!(sandbox.failures.contains("alice.dhttp.net/note", "1.0.0"));
     assert_eq!(
         std::fs::read(outside.join("content")).unwrap(),
         b"do not change"

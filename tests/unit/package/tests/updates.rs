@@ -352,7 +352,24 @@ async fn batch_removal_of_a_cycle_checks_external_dependents_and_rolls_back_reso
 
     let data = profile.join(".volume/message/database");
     std::fs::write(&data, b"messages").unwrap();
+    std::fs::write(&wasm, b"corrupt").unwrap();
+    std::fs::remove_file(group_parent.join("group.wasm.1.0.0")).unwrap();
+    Sandbox::refresh_running(&sandbox, &profile, true).unwrap();
+    {
+        let live = sandbox.read().unwrap();
+        assert!(live.failures.contains(&packages[0].0, "1.0.0"));
+        assert!(live.failures.contains(&packages[1].0, "1.0.0"));
+    }
+    assert_eq!(
+        delete("/message", Body::empty()).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
     assert_eq!(batch().await.unwrap().status(), StatusCode::NO_CONTENT);
+    {
+        let live = sandbox.read().unwrap();
+        assert!(!live.failures.contains(&packages[0].0, "1.0.0"));
+        assert!(!live.failures.contains(&packages[1].0, "1.0.0"));
+    }
     assert_eq!(facts(&profile), json!([]));
     assert!(!wasm.exists());
     assert!(!group_parent.join("group.wasm.1.0.0").exists());
