@@ -270,7 +270,7 @@ async fn root_guest_error_and_cancellation_repair_actual_preopened_directory() {
             Some(rustix::fs::Gid::from_raw(10002)),
         )
         .unwrap();
-        let lib = super::host_client::host_lib(&data);
+        let lib = load(if cancelled { STREAM } else { OUTGOING }, &data);
         let mut filesystem = lib.filesystem.clone();
         let mut table = ResourceTable::new();
         let mut view = WasiFilesystemCtxView {
@@ -278,9 +278,12 @@ async fn root_guest_error_and_cancellation_repair_actual_preopened_directory() {
             table: &mut table,
         };
         let directories = Host::get_directories(&mut view).unwrap();
+        assert_eq!(directories.len(), 1);
+        let (directory, mount) = directories.into_iter().next().unwrap();
+        assert_eq!(mount, "/db");
         let file = view
             .open_at(
-                Resource::new_borrow(directories[0].0.rep()),
+                directory,
                 PathFlags::empty(),
                 "created".into(),
                 OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
@@ -307,36 +310,27 @@ async fn root_guest_error_and_cancellation_repair_actual_preopened_directory() {
         symlink(&outside, saved.join("symlink")).unwrap();
         std::fs::hard_link(&outside, saved.join("hardlink")).unwrap();
         let tasks = TaskTracker::new();
-        let endpoint = crate::test_support::identity::endpoint("alice.dhttp.net");
-        let outgoing = if cancelled {
-            let _access = Arc::new(
-                crate::test_support::access(
-                    "sqlite::memory:",
-                    endpoint.name().unwrap(),
-                    &access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
-                )
-                .await
-                .unwrap(),
-            );
-            let api = axum::Router::new().route(
-                "/std/native",
-                axum::routing::get(|| async { std::future::pending::<&'static str>().await }),
-            );
-            tokio::time::pause();
-            Outgoing::Granted {
-                profile: None,
-                source: None,
-                endpoint: endpoint.clone(),
-
-                api,
-            }
-        } else {
-            Outgoing::Denied
-        };
-        let result = Invocation::run(lib, endpoint, tasks.clone(), outgoing).await;
+        let invocation = invoke(lib, &tasks).await;
         if cancelled {
-            assert!(matches!(result, Err(Error::Deadline)));
+            let mut response = invocation
+                .execute(request("/cancel", empty()))
+                .await
+                .unwrap();
+            assert!(
+                response
+                    .body_mut()
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_data()
+            );
+            assert_eq!(tasks.len(), 1);
+            drop(response);
         } else {
+            let result = invocation
+                .execute(request("/absent/small/normal?probe=1", empty()))
+                .await;
             assert!(result.is_err());
         }
         reaped(&tasks).await;
