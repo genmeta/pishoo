@@ -298,7 +298,8 @@ pub fn migrate(plan: &MigrationPlan<'_>) -> Result<(), MigrateError> {
     migrate_with(&HostDb, plan)
 }
 
-pub fn migrate_with(db: &impl Database, plan: &MigrationPlan<'_>) -> Result<(), MigrateError> {
+/// Validate every declared upgrade path without opening a database.
+pub fn validate_plan(plan: &MigrationPlan<'_>) -> Result<(), MigrateError> {
     if plan.target <= 0
         || plan
             .upgrades
@@ -310,6 +311,25 @@ pub fn migrate_with(db: &impl Database, plan: &MigrationPlan<'_>) -> Result<(), 
             "expected ordered upgrades to a positive target version".into(),
         ));
     }
+    // Every edge moves forward and every origin is unique. Checking that each
+    // nonterminal destination has a successor proves all chains terminate.
+    for &(_, to, _) in plan.upgrades {
+        if to != plan.target
+            && plan
+                .upgrades
+                .binary_search_by_key(&to, |edge| edge.0)
+                .is_err()
+        {
+            return Err(MigrateError::InvalidPlan(format!(
+                "missing upgrade from version {to}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn migrate_with(db: &impl Database, plan: &MigrationPlan<'_>) -> Result<(), MigrateError> {
+    validate_plan(plan)?;
     let read_version = |executor: &dyn Executor| -> Result<i32, DbError> {
         Ok(executor.query_one("PRAGMA user_version", &[])?.get(0)?)
     };
