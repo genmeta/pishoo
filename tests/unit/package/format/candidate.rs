@@ -21,7 +21,7 @@ const PROFILE: &str = "std/profile";
 fn candidate(root: &Path, slug: &str, name: &str, version: &str) -> PackageFiles {
     let path = root.join(format!("{slug}.waz"));
     let files = waz_read(&std::fs::read(&path).unwrap()).unwrap();
-    let meta =
+    let (meta, _) =
         validate_contents(&files).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     assert_eq!(waz_manifest(&files).unwrap()["format"], "waz/2");
     assert_eq!(meta["name"], name);

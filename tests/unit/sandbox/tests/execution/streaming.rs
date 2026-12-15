@@ -122,7 +122,14 @@ async fn large_echo_reports_fuel_exhaustion() {
     .unwrap();
     let mut store = Store::new(
         &lib.runtime.engine,
-        StoreData::for_lib(&lib, Outgoing::Denied, authority("alice.dhttp.net"), None).unwrap(),
+        StoreData::for_lib(
+            &lib,
+            lib.admit(&TaskTracker::new()).unwrap(),
+            Outgoing::Denied,
+            authority("alice.dhttp.net"),
+            None,
+        )
+        .unwrap(),
     );
     store.limiter(|data| &mut data.memory);
     store.set_epoch_deadline(1);

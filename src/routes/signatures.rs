@@ -70,6 +70,8 @@ const SIGNED_FIELDS: &[&str] = &[
     "if-reviewed",
     "accept",
     "accept-versions",
+    #[cfg(feature = "multi-version")]
+    "accept-version",
     "pishoo-package-version",
     "expected-package-id",
     "prefer",

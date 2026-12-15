@@ -20,8 +20,14 @@ async fn identity_signatures_enforce_bounds_and_handshake_scope() {
     };
     let directory = tempfile::tempdir().unwrap();
     let lib = load(READ, directory.path());
-    let mut store =
-        StoreData::for_lib(&lib, Outgoing::Denied, authority("alice.dhttp.net"), None).unwrap();
+    let mut store = StoreData::for_lib(
+        &lib,
+        lib.admit(&TaskTracker::new()).unwrap(),
+        Outgoing::Denied,
+        authority("alice.dhttp.net"),
+        None,
+    )
+    .unwrap();
     let data = b"message".to_vec();
     let domain = "message.v1".to_owned();
     let signature = store.sign(domain.clone(), data.clone()).await.unwrap();
@@ -140,8 +146,14 @@ async fn sqlite_caps_query_results_and_consumes_transaction_handles() {
 
     let directory = tempfile::tempdir().unwrap();
     let lib = load(READ, directory.path());
-    let mut store =
-        StoreData::for_lib(&lib, Outgoing::Denied, authority("alice.dhttp.net"), None).unwrap();
+    let mut store = StoreData::for_lib(
+        &lib,
+        lib.admit(&TaskTracker::new()).unwrap(),
+        Outgoing::Denied,
+        authority("alice.dhttp.net"),
+        None,
+    )
+    .unwrap();
     assert!(matches!(
         Host::execute_batch(&mut store, "ATTACH ':memory:' AS other".into()).await,
         Err(DbError::Denied(_))

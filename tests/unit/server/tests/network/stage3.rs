@@ -11,6 +11,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::package::tests::released;
+
+#[path = "stage3/message_transition.rs"]
+pub(super) mod message_transition;
+#[path = "stage3/receipts.rs"]
+mod receipts;
+use receipts::{Deliveries, Loss};
+
+const GROUP_MESSAGES: &str = "/std/comm/message/alice~%23stage3";
 
 fn load_wave2(server: &Server, name: &str, project: &str) {
     let host = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -130,6 +139,77 @@ async fn allow(server: &Server, peer: &Server, method: Method, path: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "run alone with the Wave 2 artifacts; owns isolated QUIC listeners and process-wide TLS roots"]
 async fn stage3_real_components_across_two_identities() {
+    exercise_components(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run alone with PISHOO_RELEASE_FIXTURES; temporary identities, loopback QUIC and test TLS"]
+async fn archived_packages_upgrade_over_loopback_between_two_identities() {
+    let archives = std::path::PathBuf::from(std::env::var_os("PISHOO_RELEASE_FIXTURES").unwrap());
+    exercise_components(Some(&archives)).await;
+}
+
+async fn approve_contacts(alice: &Server, bob: &Server) -> (String, String) {
+    let (own, peer) = (&alice.endpoint, &bob.endpoint);
+    // The peer's accepted delivery can still be awaiting approval on the peer.
+    bob.access
+        .set_rule(
+            access_control::Method::Specified(Method::POST),
+            "/std/contact/alice",
+            access_control::Effect::Allow,
+            access_control::Grantee::Named,
+        )
+        .await
+        .unwrap();
+    let outgoing = json_request(
+        own,
+        alice,
+        Method::POST,
+        "/std/contact/bob",
+        json!({}),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_eq!(outgoing["status"], "recipient");
+    let incoming = json_request(
+        peer,
+        bob,
+        Method::GET,
+        "/std/contact/alice",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(incoming["status"], "applicant");
+    json_request(
+        peer,
+        bob,
+        Method::PATCH,
+        "/std/contact/alice",
+        json!({"action":"approve"}),
+        StatusCode::OK,
+    )
+    .await;
+    let alice_sid =
+        crate::routes::agents::subject(&own.local_authority().unwrap().unwrap()).unwrap();
+    let bob_sid =
+        crate::routes::agents::subject(&peer.local_authority().unwrap().unwrap()).unwrap();
+    let contact = json_request(
+        own,
+        alice,
+        Method::GET,
+        "/std/contact/bob",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(contact["status"], "active");
+    assert_eq!(contact["subject_id"], bob_sid);
+
+    (alice_sid, bob_sid)
+}
+
+async fn exercise_components(archives: Option<&Path>) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("warn,pishoo=debug")
         .try_init();
@@ -165,17 +245,38 @@ async fn stage3_real_components_across_two_identities() {
     );
     for server in [&alice, &bob] {
         load_guest(server, "host-probe", &probe);
-        load_wave2(server, "group", "group/wasm");
-        load_wave2(server, "message", "message");
-        load_wave2(server, "profile", "profile");
+        if let Some(dir) = archives {
+            released::install_archives(
+                &server.profile,
+                &mut server.sandbox.write().unwrap(),
+                &dir.join("old"),
+                released::ORIGINAL,
+            )
+            .unwrap();
+        } else {
+            load_wave2(server, "group", "group/wasm");
+            load_wave2(server, "message", "message");
+            load_wave2(server, "profile", "profile");
+        }
     }
-    load_wave2(&alice, "calendar", "calendar/lib");
-    load_wave2(&alice, "journal", "journal");
+    if let Some(dir) = archives {
+        released::install_archives(
+            &alice.profile,
+            &mut alice.sandbox.write().unwrap(),
+            &dir.join("old"),
+            &released::OTHER[..2],
+        )
+        .unwrap();
+    } else {
+        load_wave2(&alice, "calendar", "calendar/lib");
+        load_wave2(&alice, "journal", "journal");
+    }
     let payload = b"host-owned response bytes";
     let large = Bytes::from(vec![42; 21 * 1024 * 1024]);
     let large_digest = format!("{:x}", Sha256::digest(&large));
     let large_size = large.len();
     let remote_reads = Arc::new(AtomicUsize::new(0));
+    let deliveries = Deliveries::default();
     let remote_file = axum::Router::new()
         .route(
             "/stage3-remote-file",
@@ -207,6 +308,8 @@ async fn stage3_real_components_across_two_identities() {
     for (server, special) in [(&alice, Router::new()), (&bob, remote_file)] {
         let router = server.router.clone().merge(special);
         let remote_reads = remote_reads.clone();
+        let owner = server.name() == alice.name();
+        let deliveries = deliveries.clone();
         let listener = server
             .endpoint
             .listen(
@@ -219,67 +322,14 @@ async fn stage3_real_components_across_two_identities() {
                     {
                         remote_reads.fetch_add(1, Ordering::Relaxed);
                     }
-                    router.clone().oneshot(request.map(AxumBody::new))
+                    deliveries.clone().respond(owner, router.clone(), request)
                 }),
             )
             .unwrap();
         listeners.push(listener);
     }
 
-    // The peer's accepted delivery can still be awaiting approval on the peer.
-    bob.access
-        .set_rule(
-            access_control::Method::Specified(Method::POST),
-            "/std/contact/alice",
-            access_control::Effect::Allow,
-            access_control::Grantee::Named,
-        )
-        .await
-        .unwrap();
-    let outgoing = json_request(
-        own,
-        &alice,
-        Method::POST,
-        "/std/contact/bob",
-        json!({}),
-        StatusCode::ACCEPTED,
-    )
-    .await;
-    assert_eq!(outgoing["status"], "recipient");
-    let incoming = json_request(
-        peer,
-        &bob,
-        Method::GET,
-        "/std/contact/alice",
-        Value::Null,
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(incoming["status"], "applicant");
-    json_request(
-        peer,
-        &bob,
-        Method::PATCH,
-        "/std/contact/alice",
-        json!({"action":"approve"}),
-        StatusCode::OK,
-    )
-    .await;
-    let alice_sid =
-        crate::routes::agents::subject(&own.local_authority().unwrap().unwrap()).unwrap();
-    let bob_sid =
-        crate::routes::agents::subject(&peer.local_authority().unwrap().unwrap()).unwrap();
-    let contact = json_request(
-        own,
-        &alice,
-        Method::GET,
-        "/std/contact/bob",
-        Value::Null,
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(contact["status"], "active");
-    assert_eq!(contact["subject_id"], bob_sid);
+    let (alice_sid, bob_sid) = approve_contacts(&alice, &bob).await;
 
     let probe_identity = "/host-probe/identity";
     allow(&alice, &bob, Method::GET, probe_identity).await;
@@ -423,7 +473,7 @@ async fn stage3_real_components_across_two_identities() {
     );
 
     let group_path = "/std/comm/group/alice~%23stage3";
-    let message = "/std/comm/message/alice~%23stage3";
+    let message = GROUP_MESSAGES;
     allow(
         &bob,
         &alice,
@@ -512,6 +562,149 @@ async fn stage3_real_components_across_two_identities() {
                 && item["speaker_sid"] == bob_sid)
     );
 
+    if let Some(dir) = archives {
+        // The owner keeps its old release while the member upgrades. Read
+        // history again after a fresh load of the owner's new registration.
+        let (status, headers, _) = send(
+            own,
+            &alice,
+            Method::GET,
+            message,
+            &[("pishoo-package-version", "0.3.8")],
+            b"",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["pishoo-package-version"], "0.3.8");
+        let upgrade = |server: &Server| {
+            let dir = dir.join("new");
+            let profile = server.profile.clone();
+            let sandbox = server.sandbox.clone();
+            // Like the store path, leave the listener workers available for
+            // peer traffic while the test compiles and verifies the WAZs.
+            tokio::task::spawn_blocking(move || {
+                released::install_archives(
+                    &profile,
+                    &mut sandbox.write().unwrap(),
+                    &dir,
+                    released::UPDATE,
+                )
+                .unwrap();
+            })
+        };
+        upgrade(&bob).await.unwrap();
+        let draft = json!({
+            "client_message_id":"member-while-mixed",
+            "media_type":"text/plain",
+            "content":"mixed release"
+        });
+        let sent = deliveries.submit(&alice, &bob, &draft, None).await;
+        assert!(sent["seq"].as_i64().unwrap() > from_member["seq"].as_i64().unwrap());
+        let mut sequence = sent["seq"].as_i64().unwrap();
+        let mut recovered = Vec::new();
+        for (key, failure) in [
+            ("lost-group-request", Loss::BeforeDelivery),
+            ("lost-group-receipt", Loss::AfterCommit),
+        ] {
+            let interrupted = json!({
+                "client_message_id":key, "media_type":"text/plain", "content":key,
+            });
+            let result = deliveries
+                .submit(&alice, &bob, &interrupted, Some(failure))
+                .await;
+            sequence += 1;
+            assert_eq!(result["seq"], sequence);
+            recovered.push(result);
+        }
+        let old_message =
+            alice.sandbox.read().unwrap().libs["dev.genmeta.tech.dhttp.net/std/comm/message"]
+                .clone();
+        upgrade(&alice).await.unwrap();
+        assert!(old_message.stream_retired.is_cancelled());
+        drop(old_message);
+        alice
+            .sandbox
+            .write()
+            .unwrap()
+            .load_libs(&alice.profile)
+            .unwrap();
+        load_guest(&alice, "host-probe", &probe);
+        let (status, _, _) = send(
+            own,
+            &alice,
+            Method::GET,
+            message,
+            &[("pishoo-package-version", "0.3.8")],
+            b"",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
+        let (status, headers, bytes) = send(
+            own,
+            &alice,
+            Method::GET,
+            message,
+            &[("pishoo-package-version", "0.3.9")],
+            b"",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["pishoo-package-version"], "0.3.9");
+        // A caller that lost the reply retries the same key and exact bytes
+        // after the owner upgrade. A changed payload cannot reuse that key.
+        let replay = json_request(
+            peer,
+            &bob,
+            Method::PUT,
+            message,
+            draft.clone(),
+            StatusCode::OK,
+        )
+        .await;
+        for field in ["id", "state", "seq", "sender_signature", "content"] {
+            assert_eq!(sent[field], replay[field], "{field}");
+        }
+        assert_eq!(sent["content"], draft["content"]);
+        let mut changed = draft;
+        changed["content"] = json!("different");
+        json_request(
+            peer,
+            &bob,
+            Method::PUT,
+            message,
+            changed,
+            StatusCode::CONFLICT,
+        )
+        .await;
+        let history: Value = serde_json::from_slice(&bytes).unwrap();
+        let after_replay = json_request(
+            own,
+            &alice,
+            Method::GET,
+            message,
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(history["items"], after_replay["items"]);
+        assert_eq!(sent["speaker_sid"], bob_sid);
+        for expected in [&seed, &from_member, &sent].into_iter().chain(&recovered) {
+            let key = &expected["client_message_id"];
+            let mut found = history["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| &message["client_message_id"] == key);
+            let actual = found.next().unwrap();
+            assert!(found.next().is_none(), "duplicate {key}");
+            for field in ["seq", "content", "sender_signature", "speaker_sid"] {
+                assert_eq!(actual[field], expected[field], "{key} {field}");
+            }
+        }
+        let (status, _, body) = send(own, &alice, Method::GET, "/app/workspace/", &[], b"").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
+    }
     let upload = json_request(
         own,
         &alice,
@@ -928,7 +1121,15 @@ async fn stage3_real_components_across_two_identities() {
         params![alice_sid, bob_sid, json!({"version":1,"name":"released.txt","type":"text/plain",
             "size":content.len(),"day":"2026-12-07","blake3":blake3::hash(content).to_hex().to_string()}).to_string()]).unwrap();
     drop(db);
-    load_wave2(&bob, "message", "message");
+    if archives.is_some() {
+        bob.sandbox
+            .write()
+            .unwrap()
+            .load_libs(&bob.profile)
+            .unwrap();
+    } else {
+        load_wave2(&bob, "message", "message");
+    }
     let history = json_request(
         peer,
         &bob,

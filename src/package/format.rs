@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
 
+use super::release_version;
 use crate::{Error, Result};
 pub(crate) type PackageFiles = BTreeMap<String, Vec<u8>>;
 const METHODS: [&str; 8] = [
@@ -22,18 +23,30 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 }
 #[cfg(test)]
 pub(crate) fn read_package(bytes: &[u8]) -> Result<PackageFiles> {
-    read_package_at(bytes, chrono::Utc::now().timestamp())
-}
-pub(super) fn read_package_at(bytes: &[u8], at: i64) -> Result<PackageFiles> {
-    let files = waz_read(bytes).map_err(|error| invalid(&error.to_string()))?;
-    let metadata = validate_contents(&files)?;
-    let chain = super::signing::certificates(&files)?;
-    super::signing::verify_chain(&chain, metadata["author"].as_str().unwrap(), at)?;
-    verify_signature(&files, &metadata)?;
-    Ok(files)
+    Ok(read_package_at(bytes, chrono::Utc::now().timestamp())?.files)
 }
 
-fn validate_contents(files: &PackageFiles) -> Result<Value> {
+pub(super) struct VerifiedPackage {
+    pub(super) files: PackageFiles,
+    pub(super) manifest: Value,
+    pub(super) facts: Value,
+    pub(super) openapi: Option<oas3::OpenApiV3Spec>,
+}
+
+pub(super) fn read_package_at(bytes: &[u8], at: i64) -> Result<VerifiedPackage> {
+    let files = waz_read(bytes).map_err(|error| invalid(&error.to_string()))?;
+    let (manifest, openapi) = validate_contents(&files)?;
+    let facts = super::signing::facts(&files, manifest["author"].as_str().unwrap(), at)?;
+    verify_signature(&files, &manifest)?;
+    Ok(VerifiedPackage {
+        files,
+        manifest,
+        facts,
+        openapi,
+    })
+}
+
+fn validate_contents(files: &PackageFiles) -> Result<(Value, Option<oas3::OpenApiV3Spec>)> {
     let metadata = package_metadata(files)?;
     if metadata["name"] == "std" {
         return Err(invalid(
@@ -59,6 +72,9 @@ fn validate_contents(files: &PackageFiles) -> Result<Value> {
         ));
     }
     if let Some(backend) = waz_backend(files) {
+        if backend.len() > 64 * 1024 * 1024 {
+            return Err(invalid("component exceeds 64 MiB"));
+        }
         if backend.get(..8) != Some(b"\0asm\x0d\0\x01\0") {
             return Err(invalid("backend must be a WASM component"));
         }
@@ -72,9 +88,6 @@ fn validate_contents(files: &PackageFiles) -> Result<Value> {
                 ));
             }
         }
-    }
-
-    if waz_backend(files).is_some() {
         let raw = package_openapi(files)?;
         let api = super::validate_openapi(raw)?;
         if crate::package::is_standard_author(metadata["author"].as_str().unwrap_or(""))
@@ -105,8 +118,9 @@ fn validate_contents(files: &PackageFiles) -> Result<Value> {
                 "app capability requires this package's public resources",
             ));
         }
+        return Ok((metadata, Some(api)));
     }
-    Ok(metadata)
+    Ok((metadata, None))
 }
 
 pub(crate) fn package_openapi(files: &PackageFiles) -> Result<&[u8]> {
@@ -216,17 +230,18 @@ pub(crate) fn package_metadata(files: &PackageFiles) -> Result<Value> {
     let package = &manifest["package"];
     if package.as_object().is_none_or(|v| {
         v.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "author"
-                    | "name"
-                    | "version"
-                    | "title"
-                    | "description"
-                    | "license"
-                    | "release-notes"
-                    | "repository"
-            )
+            !(key == "pishoo-version" && manifest["format"] == "waz/2")
+                && !matches!(
+                    key.as_str(),
+                    "author"
+                        | "name"
+                        | "version"
+                        | "title"
+                        | "description"
+                        | "license"
+                        | "release-notes"
+                        | "repository"
+                )
         })
     }) {
         return Err(invalid("unknown WAZ package field"));
@@ -265,7 +280,11 @@ pub(crate) fn package_metadata(files: &PackageFiles) -> Result<Value> {
             || author.is_some_and(|author| {
                 crate::identity::normalize_name(author).as_deref() != Some(author)
             })
-            || !release_version(dep_version)
+            || if manifest["format"] == "waz/2" {
+                super::version::Requirement::dependency(dep_version).is_none()
+            } else {
+                !release_version(dep_version)
+            }
             || !ids.insert(dep_name)
             || dep_name == name
         {
@@ -282,6 +301,16 @@ pub(crate) fn package_metadata(files: &PackageFiles) -> Result<Value> {
     let mut value = serde_json::json!({"id":id,"author":publisher,"name":name,"version":version,
         "title":text(package,"title")?,"description":text(package,"description")?,"license":text(package,"license")?,
         "changelog":text(package,"release-notes")?,"dependencies":dependencies_out,"has_lib":has_lib,"has_app":has_app});
+    if let Some(minimum) = package.get("pishoo-version") {
+        if minimum
+            .as_str()
+            .and_then(super::version::host_requirement)
+            .is_none()
+        {
+            return Err(invalid("invalid pishoo-version requirement"));
+        }
+        value["pishoo_version"] = minimum.clone();
+    }
     if let Some(docs) = manifest.get("docs") {
         value["docs"] = docs.clone();
     }
@@ -318,17 +347,6 @@ pub(crate) fn package_metadata(files: &PackageFiles) -> Result<Value> {
         value["repository"] = repository.clone();
     }
     Ok(value)
-}
-
-pub(crate) fn release_version(value: &str) -> bool {
-    let parts = value.split('.').collect::<Vec<_>>();
-    parts.len() == 3
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && part.bytes().all(|b| b.is_ascii_digit())
-                && part.parse::<u64>().is_ok()
-                && (part.len() == 1 || !part.starts_with('0'))
-        })
 }
 
 fn valid_name(value: &str) -> bool {

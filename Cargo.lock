@@ -2747,6 +2747,7 @@ dependencies = [
  "rustix",
  "rustls-webpki",
  "scopeguard",
+ "semver",
  "serde",
  "serde_json",
  "sha1 0.10.7",

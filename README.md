@@ -124,7 +124,7 @@ account that owns the identity**, replacing `alice.smith` with its name:
 genmeta install workspace --id alice.smith
 ```
 
-The command calls the running identity's Pishoo installation API. Pishoo downloads and verifies the Workspace package and its declared exact dependencies. The page is available at `https://<identity>/app/workspace/` after installation. Selected versions must already be published to the store. Installation and updates use `POST /std/sys/pkg/install` with an exact `name` and `version` and an optional `author`. A `packages` array in the request installs or updates the requested releases in one transaction. The installed catalog is a JSON array at `GET /std/sys/pkg/list`.
+The command calls the running identity's Pishoo installation API. Pishoo downloads and verifies the Workspace package and its declared dependencies. The page is available at `https://<identity>/app/workspace/` after installation. Selected versions must already be published to the store. Installation and updates use `POST /std/sys/pkg/install` with an exact `name` and `version` and an optional `author`. A `packages` array in the request installs or updates the requested releases in one transaction. The installed catalog is a JSON array at `GET /std/sys/pkg/list`.
 
 Pishoo package installation and startup initialize native services and databases
 without downloading business Apps or invoking gmutils. Store unavailability does
@@ -134,8 +134,11 @@ for each identity; it preserves the normal ACL and dependency rules.
 Package installation and upgrades require the registry's `author` / `.waz` protocol.
 Deploy the compatible registry and publish the application releases before upgrading
 through Workspace. The requested package and dependencies that need updating are
-validated and committed together at the exact versions declared by the new package;
-matching loaded dependencies are reused. Conflicts with other installed applications
+validated and committed together. WAZ v2 dependency versions can use a bare
+triple or `=` for an exact pin, or `^` for a compatible range. A range can use
+an installed release or a concrete target in the same batch. If neither
+satisfies the requirement, installation stops. Requests, downloads and
+responses use concrete versions. Matching loaded dependencies are reused. Conflicts with other installed applications
 reject the update, and failures restore the previous installation. Same-author API
 and capability changes preserve existing ACL rules and private data. See the
 [preview.5 release notes](CHANGELOG.md#090-preview5---2026-10-23).
@@ -332,7 +335,7 @@ Unsupported future schemas, corrupt databases and filesystem errors are reported
 without overwriting those files or terminating the whole host.
 
 Developer-signed package installation is introduced in Pishoo 0.9.1.
-The host independently checks the whole exact dependency closure, signed
+The host independently checks the whole dependency closure, signed
 Registry publication receipts and independently distributed issuer CRLs.
 See [developer installation policy](docs/developer-install-policy.md) for the
 schema migration, structured errors and offline trust configuration. Historical

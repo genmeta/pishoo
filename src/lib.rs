@@ -37,7 +37,9 @@ pub fn configure(
     initialize: bool,
 ) -> Result<serde_json::Value> {
     if initialize {
-        setup::load_server_config(profile)?;
+        setup::initialize(profile, true)?;
+        let mut db = setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        setup::read_server_config(&mut db)?;
     }
     setup::config_database(
         profile,

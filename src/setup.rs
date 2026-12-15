@@ -18,7 +18,9 @@ mod identity;
 
 #[cfg(test)]
 pub(crate) use identity::LEGACY_SETTING;
-pub(crate) use identity::{IDENTITY_DATABASE, initialize_config, open_config};
+pub(crate) use identity::{
+    IDENTITY_DATABASE, initialize, initialize_config, multi_version, open_config,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ServerConfig {
@@ -123,7 +125,11 @@ pub(crate) fn check_proxy_mounts(conn: &Connection, proxies: &[ProxyLocation]) -
             "proxy cannot occupy a reserved system path".into(),
         ));
     }
-    let mut apps = conn.prepare("SELECT name FROM package WHERE has_app=1 ORDER BY name")?;
+    let mut apps = conn.prepare(if multi_version(conn)? {
+        "SELECT DISTINCT name FROM package_release WHERE has_app=1 ORDER BY name"
+    } else {
+        "SELECT name FROM package WHERE has_app=1 ORDER BY name"
+    })?;
     for name in apps.query_map([], |row| row.get::<_, String>(0))? {
         let name = name?;
         if let Some(proxy) = proxies.iter().find(|proxy| {
@@ -139,7 +145,11 @@ pub(crate) fn check_proxy_mounts(conn: &Connection, proxies: &[ProxyLocation]) -
         }
     }
     let mut libs = conn.prepare(
-        "SELECT name FROM package WHERE has_lib=1 AND (author IS NULL OR author NOT IN ('std.dhttp.net','dev.genmeta.tech.dhttp.net')) ORDER BY name",
+        if multi_version(conn)? {
+            "SELECT DISTINCT name FROM package JOIN package_release USING(name) WHERE has_lib=1 AND (author IS NULL OR author NOT IN ('std.dhttp.net','dev.genmeta.tech.dhttp.net')) ORDER BY name"
+        } else {
+            "SELECT name FROM package WHERE has_lib=1 AND (author IS NULL OR author NOT IN ('std.dhttp.net','dev.genmeta.tech.dhttp.net')) ORDER BY name"
+        },
     )?;
     for name in libs.query_map([], |row| row.get::<_, String>(0))? {
         let mount = format!("/{}", name?);

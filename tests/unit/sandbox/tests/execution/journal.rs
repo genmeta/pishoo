@@ -1011,8 +1011,7 @@ async fn journal_browser_preview() {
         }
     };
     tokio::select! {_ = serving => (),_ = tokio::time::sleep(Duration::from_secs(300))=>()}
-    sandbox.close();
-    Sandbox::wait(sandbox.tasks.clone()).await.unwrap();
+    sandbox.close().wait().await.unwrap();
 }
 
 #[tokio::test]

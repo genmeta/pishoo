@@ -184,34 +184,35 @@ fn dependency_closure_preserves_root_and_accepts_cycles() {
             &authority,
         );
         (
-            "lib".into(),
+            "lib".to_owned(),
             format!("alice.dhttp.net/{name}"),
             bytes,
             false,
         )
     };
-    let ordered = order_releases(vec![
-        package("parent", &["first", "second"]),
-        package("second", &["shared"]),
-        package("first", &["shared"]),
-        package("shared", &[]),
-    ])
-    .unwrap();
-    let ids = ordered
-        .iter()
-        .map(|(_, id, _, _)| id.as_str())
-        .collect::<Vec<_>>();
-    assert!(ids.contains(&"alice.dhttp.net/shared"));
-    assert_eq!(ids.last(), Some(&"alice.dhttp.net/parent"));
-    assert_eq!(ids.len(), 4);
-    assert!(
-        order_releases(vec![
-            package("first", &["second"]),
-            package("second", &["first"])
-        ])
-        .is_ok()
-    );
-    assert!(order_releases(vec![package("parent", &["missing"])]).is_err());
+    let manifest = |name, dependencies: &[&str]| {
+        let (_, _, bytes, _) = package(name, dependencies);
+        package_metadata(&read_package(&bytes).unwrap()).unwrap()
+    };
+    let mut releases = [
+        manifest("parent", &["first", "second"]),
+        manifest("first", &["shared"]),
+        manifest("second", &["shared"]),
+        manifest("shared", &[]),
+    ];
+    use super::super::plan::validate;
+    validate(&[], releases.iter()).unwrap();
+    releases.reverse();
+    validate(&[], releases.iter()).unwrap();
+    let cycle = [
+        manifest("first", &["second"]),
+        manifest("second", &["first"]),
+    ];
+    validate(&[], cycle.iter()).unwrap();
+    assert!(validate(&[], cycle[..1].iter()).is_err());
+    let mut replacement = cycle[0].clone();
+    replacement["version"] = "2.0.0".into();
+    assert!(validate(&cycle, std::slice::from_ref(&replacement).iter()).is_err());
     let (kind, id, bytes, reused) = package("parent", &["first", "second"]);
     let container = read_package(&bytes).unwrap();
     let document: Value =
@@ -268,25 +269,6 @@ fn published_std_release_proofs_match_signed_packages() {
     }
 }
 
-#[allow(
-    clippy::type_complexity,
-    reason = "This test adapts the established release tuple fixtures."
-)]
-fn order_releases(
-    resources: Vec<(String, String, Vec<u8>, bool)>,
-) -> Result<Vec<(String, String, Vec<u8>, bool)>> {
-    Ok(order_packages(
-        resources
-            .into_iter()
-            .map(|(_, id, bytes, _)| super::super::tests::packages::with_proof((id, bytes)))
-            .collect(),
-        &[],
-    )?
-    .into_iter()
-    .map(|(id, bytes, _)| ("pkg".into(), id, bytes, false))
-    .collect())
-}
-
 #[test]
 fn legacy_publication_is_a_policy_upgrade_error_before_fetching_ineligible_bytes() {
     for proof in [
@@ -299,6 +281,44 @@ fn legacy_publication_is_a_policy_upgrade_error_before_fetching_ineligible_bytes
             Err(Error::PackagePolicy {
                 code: "package_policy_upgrade_required",
                 status: http::StatusCode::UNPROCESSABLE_ENTITY
+            })
+        ));
+    }
+}
+
+#[test]
+fn resolve_ranges_only_from_installed_or_explicit_versions() {
+    assert_eq!(resolve_requirement("0.1.5", None, None).unwrap(), "0.1.5");
+    assert_eq!(
+        resolve_requirement("=0.1.5", None, Some("0.1.6")).unwrap(),
+        "0.1.5"
+    );
+    assert_eq!(
+        resolve_requirement("^0.1.5", None, Some("0.1.7")).unwrap(),
+        "0.1.7"
+    );
+    assert_eq!(
+        resolve_requirement("^0.1.5", Some("0.1.9"), Some("0.1.7")).unwrap(),
+        "0.1.9"
+    );
+    assert!(matches!(
+        resolve_requirement("^0.1.5", None, None),
+        Err(crate::Error::PackagePolicy {
+            code: "dependency_unavailable",
+            ..
+        })
+    ));
+    for (required, target, installed) in [
+        ("^0.1.5", Some("0.2.0"), Some("0.1.5")),
+        ("^0.1.5", None, Some("0.1.4")),
+        ("0.1.5", Some("0.1.6"), None),
+        ("=0.1.5", Some("0.1.6"), None),
+    ] {
+        assert!(matches!(
+            resolve_requirement(required, target, installed),
+            Err(crate::Error::PackagePolicy {
+                code: "dependency_version_conflict",
+                ..
             })
         ));
     }

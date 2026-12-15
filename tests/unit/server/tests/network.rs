@@ -25,6 +25,9 @@ async fn load_server(profile: IdentityProfile, runtime: Arc<WasmRuntime>) -> Res
 #[path = "network/communication_workspace.rs"]
 mod communication_workspace;
 
+#[path = "network/local_store.rs"]
+mod local_store;
+
 #[path = "network/transport.rs"]
 mod transport;
 
@@ -248,6 +251,7 @@ impl Resolve for PeerResolver {
             let peer = matches!(
                 name,
                 "receiver.dhttp.net"
+                    | "store.dhttp.net"
                     | "alice.dhttp.net"
                     | "bob.dhttp.net"
                     | "zero.ai.dhttp.net"

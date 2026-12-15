@@ -104,7 +104,7 @@ pub(crate) async fn cors(request: Request<AxumBody>, next: axum::middleware::Nex
             .insert("access-control-allow-methods", method);
         response.headers_mut().insert(
             "access-control-allow-headers",
-            "Content-Type, Pishoo-As, If-Reviewed, Idempotency-Key, If-Match, Accept"
+            if cfg!(feature="multi-version") {"Content-Type, Pishoo-As, If-Reviewed, Idempotency-Key, If-Match, Accept, Accept-Version, Pishoo-Package-Version"} else {"Content-Type, Pishoo-As, If-Reviewed, Idempotency-Key, If-Match, Accept"}
                 .parse()
                 .unwrap(),
         );
@@ -112,6 +112,12 @@ pub(crate) async fn cors(request: Request<AxumBody>, next: axum::middleware::Nex
     } else {
         next.run(request).await
     };
+    if cfg!(feature = "multi-version") {
+        response.headers_mut().append(
+            "access-control-expose-headers",
+            http::HeaderValue::from_static("Version, Pishoo-Package-Version"),
+        );
+    }
     response
         .headers_mut()
         .insert("access-control-allow-origin", origin);

@@ -94,22 +94,21 @@ async fn released_profile_gets_select_the_standard_provider_only_with_compat_wir
     sandbox
         .libs
         .insert("dev.genmeta.tech.dhttp.net/std/profile".into(), lib.clone());
-    let endpoint = crate::test_support::identity::endpoint("alice");
 
     for field in ["nickname", "introduction"] {
         let path = format!("/profile/{field}");
         let target = format!("/std{path}");
-        let selected = select_library(&sandbox, &endpoint, &request(Method::GET, &target));
+        let selected = select_library(&sandbox, &request(Method::GET, &target));
         #[cfg(feature = "compat-wire")]
         {
-            let (provider, forwarded_path) = selected.unwrap();
-            assert!(Arc::ptr_eq(&provider, &lib));
-            assert_eq!(forwarded_path, path);
+            let selection = selected.unwrap();
+            assert!(Arc::ptr_eq(&selection.lib, &lib));
+            assert_eq!(selection.path, path);
         }
         #[cfg(not(feature = "compat-wire"))]
         assert!(matches!(selected, Err(Error::RouteNotFound)));
         assert!(matches!(
-            select_library(&sandbox, &endpoint, &request(Method::PATCH, &target)),
+            select_library(&sandbox, &request(Method::PATCH, &target)),
             Err(Error::RouteNotFound)
         ));
     }
@@ -322,6 +321,59 @@ async fn standard_lib_selection_uses_declared_paths_and_methods() {
 }
 
 #[tokio::test]
+async fn exact_then_narrower_paths_determine_allow_even_when_a_broader_path_accepts_the_method() {
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let directory = tempfile::tempdir().unwrap();
+    let lib = load(
+        &sandbox,
+        directory.path(),
+        r#"{
+        "/notes/{section}/{id}":{"patch":{}},
+        "/notes/private/{id}":{"get":{}, "put":{}},
+        "/notes/private/latest":{"post":{}}
+    }"#,
+    );
+    sandbox
+        .libs
+        .insert("dev.genmeta.tech.dhttp.net/std/notes".into(), lib);
+    let router = api_router(&sandbox, crate::test_support::identity::endpoint("alice"));
+    for (method, path, allow) in [
+        (Method::GET, "/std/notes/private/latest", "POST"),
+        (Method::PATCH, "/std/notes/private/one", "GET, PUT"),
+        (Method::GET, "/std/notes/all/one", "PATCH"),
+    ] {
+        let response = router.clone().oneshot(request(method, path)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        assert_eq!(response.headers()[http::header::ALLOW], allow);
+        if cfg!(feature = "multi-version") {
+            assert!(!response.headers().contains_key("version"));
+            assert!(!response.headers().contains_key("pishoo-package-version"));
+        } else {
+            assert_eq!(response.headers()["pishoo-package-version"], "1.0.0");
+        }
+    }
+    assert!(sandbox.tasks.is_empty());
+}
+
+#[tokio::test]
+async fn removed_authorized_provider_cannot_pass_its_decision_to_a_fallback() {
+    let sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let directory = tempfile::tempdir().unwrap();
+    let old = load(&sandbox, directory.path(), r#"{"/read":{"get":{}}}"#);
+    let mut input = request(Method::GET, "/test/read");
+    input.extensions_mut().insert(AuthorizedProvider(old));
+    let response = Sandbox::route_request(
+        Arc::new(RwLock::new(sandbox)),
+        crate::test_support::identity::endpoint("alice"),
+        Router::new(),
+        input,
+        async |_| panic!("fallback inherited a Lib authorization"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
 async fn standard_routes_follow_replaced_declarations_without_rebuilding_the_router() {
     let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
         WasmRuntime::new().unwrap(),
@@ -449,9 +501,9 @@ async fn routed_executions_exceed_four_concurrent_requests_and_reap_after_close(
         responses.push(response);
     }
     assert_eq!(sandbox.tasks.len(), 8);
-    sandbox.close();
+    let shutdown = sandbox.close();
     assert_eq!(sandbox.tasks.len(), 8);
-    Sandbox::wait(sandbox.tasks.clone()).await.unwrap();
+    shutdown.wait().await.unwrap();
     assert!(sandbox.tasks.is_empty());
     drop(responses);
 }
