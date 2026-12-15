@@ -61,11 +61,7 @@ async fn registered_apps_follow_directory_replacement_and_serve_current_files() 
     let state = sandbox.read().unwrap();
     assert!(state.libs.is_empty());
     assert!(matches!(
-        select_library(
-            &state,
-            &endpoint,
-            &Request::get("/stray").body(Body::empty()).unwrap()
-        ),
+        select_library(&state, &Request::get("/stray").body(Body::empty()).unwrap()),
         Err(Error::RouteNotFound)
     ));
     assert!(profile.join("lib/stray.preview").is_dir());

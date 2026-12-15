@@ -361,11 +361,7 @@ impl Server {
             renewal.abort();
             let _ = renewal.await;
         }
-        let tasks = {
-            let mut sandbox = self.sandbox.write().unwrap();
-            sandbox.close();
-            sandbox.tasks.clone()
-        };
-        Sandbox::wait(tasks).await
+        let shutdown = self.sandbox.write().unwrap().close();
+        shutdown.wait().await
     }
 }

@@ -74,11 +74,9 @@ pub(crate) fn release_proof(bytes: &[u8]) -> Value {
 }
 pub(crate) fn release_proof_at(bytes: &[u8], now: i64) -> Value {
     let package = crate::package::format::read_package_at(bytes, now).unwrap();
-    let doc = crate::package::package_metadata(&package).unwrap();
-    let facts =
-        crate::package::signing::facts(&package, doc["author"].as_str().unwrap(), now).unwrap();
-    let envelope = crate::package::format::waz_signature(&package).unwrap();
-    let mut proof = doc;
+    let facts = package.facts;
+    let envelope = crate::package::format::waz_signature(&package.files).unwrap();
+    let mut proof = package.manifest;
     proof["package_sha256"] = format!("{:x}", Sha256::digest(bytes)).into();
     proof["size"] = bytes.len().into();
     proof["author_owner_hash"] = facts["author_owner_hash"].clone();

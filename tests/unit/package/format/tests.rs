@@ -133,16 +133,68 @@ fn zip_validation_rejects_path_aliases_and_file_directory_conflicts() {
 fn real_signed_zip_packages_use_the_native_reader() {
     let paths = std::env::var_os("PISHOO_WAZ_TEST_FILES").expect("select signed package files");
     let mut count = 0;
+    let runtime = crate::WasmRuntime::new().unwrap();
     for path in std::env::split_paths(&paths) {
         let bytes = std::fs::read(&path).unwrap();
-        let files =
-            read_package(&bytes).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        let metadata = package_metadata(&files).unwrap();
+        let files = waz_read(&bytes).unwrap();
+        let (metadata, api) = validate_contents(&files).unwrap();
+        crate::package::signing::test_support::verify_published_chain(
+            &files,
+            metadata["author"].as_str().unwrap(),
+        )
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        verify_signature(&files, &metadata).unwrap();
+        if let Some(api) = api {
+            let compiled = runtime
+                .compile_validated_lib(
+                    metadata["id"].as_str().unwrap(),
+                    waz_backend(&files).unwrap(),
+                    api,
+                )
+                .unwrap();
+            compiled
+                .check_version(
+                    metadata["id"].as_str().unwrap(),
+                    metadata["version"].as_str().unwrap(),
+                )
+                .unwrap();
+        }
         println!("verified {} @ {}", metadata["id"], metadata["version"]);
-        assert!(files.contains_key("signature.json"));
         count += 1;
     }
     assert!(count > 0);
+}
+
+#[test]
+fn signed_release_and_dependency_versions_follow_the_same_exact_contract() {
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/package/exact-versions.json"
+    ))
+    .unwrap();
+    let signer = crate::package::tests::publisher("alice.dhttp.net", 'a');
+    for (group, allowed) in [("accepted", true), ("rejected", false)] {
+        for version in cases[group].as_array().unwrap() {
+            for dependency in [false, true] {
+                let mut files = frontend();
+                let mut manifest: Value = serde_json::from_slice(&files["manifest.json"]).unwrap();
+                if dependency {
+                    manifest["dependencies"] = json!([{"name":"profile","version":version}]);
+                } else {
+                    manifest["package"]["version"] = version.clone();
+                }
+                files.insert(
+                    "manifest.json".into(),
+                    serde_json::to_vec(&manifest).unwrap(),
+                );
+                let result = read_package(&signed_by(files, &signer));
+                assert_eq!(
+                    result.is_ok(),
+                    allowed,
+                    "version {version}, dependency={dependency}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -371,4 +423,87 @@ readme = "https://example.com/readme"
     assert!(!files.contains_key("signature.json"));
     files.insert("docs/manual.md".into(), b"# Forged\n".to_vec());
     assert!(read_package(&waz_write(&files).unwrap()).is_err());
+}
+
+#[test]
+fn signed_floor_is_checked_even_if_a_catalog_omits_it_and_survives_reopening() {
+    use crate::package::{
+        installed_packages,
+        tests::{install_fixture_packages, packages::release_proof},
+    };
+    use std::sync::Arc;
+    let files = |release: &str, minimum: Option<&str>| {
+        let mut doc = json!({"format":"waz/2","frontend":"web","dependencies":[],
+            "package":{"author":"alice.dhttp.net","name":"demo","version":release,"title":"Demo",
+            "description":"Test","license":"MIT","release-notes":"Initial"}});
+        if let Some(value) = minimum {
+            doc["package"]["pishoo-version"] = value.into();
+        }
+        PackageFiles::from([
+            (
+                "manifest.toml".into(),
+                toml::to_string_pretty(&doc).unwrap().into_bytes(),
+            ),
+            ("web/index.html".into(), release.as_bytes().to_vec()),
+        ])
+    };
+    for invalid in [
+        "0.10",
+        "01.0.0",
+        "^0.9",
+        ">=1.0.0, <1.0.0",
+        "0.9.0-rc.1",
+        "1.2.3+test",
+        "",
+    ] {
+        assert!(read_package(&signed(files("1.0.0", Some(invalid)))).is_err());
+    }
+    let owner = tempfile::tempdir().unwrap();
+    let profile = crate::identity::IdentityProfile::try_from(owner.path().join("alice")).unwrap();
+    crate::setup::load_server_config(&profile).unwrap();
+    let runtime = Arc::new(crate::WasmRuntime::new().unwrap());
+    let mut sandbox = crate::sandbox::Sandbox::new(runtime.clone());
+    let id = "alice.dhttp.net/demo";
+    let current = env!("CARGO_PKG_VERSION");
+    let good = signed(files("1.0.0", Some(current)));
+    install_fixture_packages(&profile, &[(id.into(), good.clone())], &mut sandbox).unwrap();
+    let before = installed_packages(&profile, None).unwrap();
+    assert_eq!(before[0]["pishoo_version"], current);
+    let mut changed = release_proof(&good);
+    changed["pishoo_version"] = "0.0.1".into();
+    assert!(
+        super::super::store::verify_release(&good, &changed, "alice.dhttp.net", "demo", "1.0.0")
+            .is_err()
+    );
+    let future = signed(files("1.1.0", Some("999.0.0")));
+    let mut masked = release_proof(&future);
+    masked.as_object_mut().unwrap().remove("pishoo_version");
+    for failure in [
+        super::super::store::verify_release(&future, &masked, "alice.dhttp.net", "demo", "1.1.0")
+            .map(|_| ()),
+        install_fixture_packages(&profile, &[(id.into(), future)], &mut sandbox),
+    ] {
+        assert!(matches!(
+            failure,
+            Err(crate::Error::PackagePolicy {
+                code: "host_version_too_low",
+                status: http::StatusCode::CONFLICT
+            })
+        ));
+    }
+    let capped = signed(files("1.2.0", Some(&format!(">=0.0.0, <{current}"))));
+    assert!(matches!(
+        install_fixture_packages(&profile, &[(id.into(), capped)], &mut sandbox),
+        Err(crate::Error::PackagePolicy {
+            code: "host_version_too_high",
+            status: http::StatusCode::CONFLICT
+        })
+    ));
+    assert_eq!(installed_packages(&profile, None).unwrap(), before);
+    assert!(!profile.join("app/demo.1.2.0").exists());
+    let mut restarted = crate::sandbox::Sandbox::new(runtime);
+    restarted.load_libs(&profile).unwrap();
+    assert_eq!(restarted.apps[id].0, "1.0.0");
+    assert!(!profile.join("app/demo.1.1.0").exists());
+    assert_eq!(installed_packages(&profile, None).unwrap(), before);
 }

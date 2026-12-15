@@ -6,6 +6,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params_from_iter, types
 use super::{connect, real_directory};
 use crate::Result;
 
+mod contacts;
+
 const DIRECTORIES: [&str; 4] = ["setting", "pkg", "access", "contact"];
 
 pub(super) fn legacy_directories(sys: &Path) -> Result<Vec<&'static str>> {
@@ -28,7 +30,7 @@ pub(super) fn legacy_directories(sys: &Path) -> Result<Vec<&'static str>> {
     Ok(directories)
 }
 
-pub(super) fn import(sys: &Path, destination: &Connection) -> Result<()> {
+pub(super) fn import(sys: &Path, owner: &str, destination: &Connection) -> Result<()> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
     let settings = connect(&sys.join("setting/database"), flags)?;
     copy(
@@ -44,12 +46,44 @@ pub(super) fn import(sys: &Path, destination: &Connection) -> Result<()> {
         "INSERT INTO proxy_location VALUES (?1,?2)",
     )?;
     if let Some(source) = open_optional(&sys.join("pkg/database"))? {
+        let source = source.unchecked_transaction()?;
         import_packages(&source, destination)?;
     }
+    let drafts = open_optional(&sys.join("contact/database"))?;
+    let drafts = drafts
+        .as_ref()
+        .map(Connection::unchecked_transaction)
+        .transpose()?;
+    if let Some(db) = &drafts {
+        match db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
+            7 | 8 => {
+                let queued: i64 = db.query_row(
+                    "SELECT count(*) FROM outbound_contact_request WHERE state='queued'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if queued != 0 {
+                    tracing::warn!(
+                        identity = owner,
+                        queued,
+                        "Preserving unconfirmed contact requests in the legacy backup without resending"
+                    );
+                }
+            }
+            0..=6 => {}
+            version => {
+                return Err(crate::Error::InvalidConfig(format!(
+                    "unsupported legacy contact database schema {version}"
+                )));
+            }
+        }
+    }
     if let Some(source) = open_optional(&sys.join("access/database"))? {
+        let source = source.unchecked_transaction()?;
+        contacts::import(&source, drafts.as_deref(), owner, destination)?;
         import_access(&source, destination)?;
     }
-    if let Some(source) = open_optional(&sys.join("contact/database"))?
+    if let Some(source) = drafts
         && source.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='contact_entries')",
             [], |row| row.get::<_, bool>(0),
@@ -67,9 +101,23 @@ pub(super) fn import(sys: &Path, destination: &Connection) -> Result<()> {
 }
 
 fn import_packages(source: &Connection, destination: &Connection) -> Result<()> {
+    if let Some(name) = source
+        .query_row(
+            "SELECT name FROM package WHERE name IN ('list','install') ORDER BY name LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Err(crate::Error::InvalidConfig(format!(
+            "legacy package {name} conflicts with a management route"
+        )));
+    }
     // Released hosts could retain an exact dependency on a non-active version.
     // Preserve that edge and the active choice. Only accept version divergence
     // when the required historical release is present with the same publisher.
+    // An exact join to the same row makes no continuity claim: preserve
+    // historical NULL subjects and require separate proof on a later update.
     let conflict = source.query_row(
         "SELECT d.package_name, root.author, d.package_version, d.dependency_name, d.version,
                 CASE WHEN active.version<>d.version AND historical.version IS NOT NULL
@@ -84,7 +132,11 @@ fn import_packages(source: &Connection, destination: &Connection) -> Result<()> 
          LEFT JOIN package historical ON historical.name=d.dependency_name AND historical.version=d.version
          WHERE active.version IS NULL
             OR (d.expected_author IS NOT NULL AND d.expected_author IS NOT active.author)
-            OR (active.version<>d.version AND (historical.version IS NULL OR historical.author IS NOT active.author))
+            OR (active.version<>d.version AND (
+                 historical.version IS NULL OR historical.author IS NOT active.author
+                 OR coalesce(active.author,'')='' OR coalesce(length(active.author_owner_hash),0)<>64
+                 OR active.author_owner_hash GLOB '*[^0-9a-f]*'
+                 OR historical.author_owner_hash IS NOT active.author_owner_hash))
          ORDER BY d.package_name,d.package_version,d.dependency_name,d.version LIMIT 1",
         [],
         |row| Ok((
@@ -125,12 +177,6 @@ fn import_packages(source: &Connection, destination: &Connection) -> Result<()> 
 }
 
 fn import_access(source: &Connection, destination: &Connection) -> Result<()> {
-    copy(source, destination,
-        "SELECT name,CASE WHEN length(subject_id)=32 THEN lower(hex(subject_id)) ELSE lower(CAST(subject_id AS TEXT)) END,
-         alias,coalesce(description,''),CASE status WHEN 0 THEN 'applicant' WHEN 2 THEN 'active' WHEN 5 THEN 'rejected' ELSE 'expired' END,
-         coalesce(requests,'{}'),coalesce(offers,'{}'),expired_after,created_at,updated_at FROM contacts",
-        "INSERT INTO contact (name,subject_id,alias,description,status,requests_json,offers_json,expired_after,created_at,updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?;
     copy(
         source,
         destination,

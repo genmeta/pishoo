@@ -10,7 +10,7 @@ use super::*;
 use crate::{
     package::{
         STORE_NAME, STORE_OWNER,
-        tests::{package_fixture, packages::release_proof, publisher},
+        tests::{package_fixture, packages::release_proof, publisher, released},
     },
     test_support::credentials,
 };
@@ -42,6 +42,12 @@ async fn store_app_updates_exact_dependencies_through_the_management_api() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "run alone; owns temporary TLS/DNS, needs OpenSSL 3 and loopback UDP"]
+async fn store_rejects_a_signed_incompatible_dependency_without_reinstalling_the_app() {
+    exercise_store_install(StoreScenario::UnsupportedImport).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run alone; owns temporary TLS/DNS, needs OpenSSL 3 and loopback UDP"]
 async fn store_repairs_failed_cycle_through_the_management_api() {
     exercise_store_install(StoreScenario::RepairCycle).await;
 }
@@ -64,47 +70,27 @@ async fn workspace_0_3_17_can_update_all_packages_atomically_over_h3_after_host_
     exercise_store_install(StoreScenario::LegacyWorkspace { batch: true }).await;
 }
 
+#[test]
+#[ignore = "requires the signed Journal archives, isolated TLS and a loopback store"]
+fn archived_journal_requires_a_compatible_release_after_host_upgrade() {
+    released::run_archive_test(exercise_store_install(StoreScenario::ArchivedJournal));
+}
+
+#[path = "workspace_transition.rs"]
+mod workspace_transition;
+
 enum StoreScenario {
     Update,
+    UnsupportedImport,
+    ArchivedJournal,
+    WorkspaceTransition,
     LegacyWorkspace { batch: bool },
     RepairCycle,
     ReusedDependencyConflict,
 }
 
-async fn exercise_store_install(scenario: StoreScenario) {
-    let _ = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_env_filter("warn,pishoo=debug,dhttp=debug")
-        .with_test_writer()
-        .try_init();
-    let root = tempfile::tempdir().unwrap();
-    credentials::generate_with_owner(
-        root.path(),
-        &[("alice", "alice.dhttp.net"), ("store", "store.dhttp.net")],
-        Some((STORE_NAME, STORE_OWNER)),
-    );
-    dhttp::init().await.unwrap();
-    qtls::RootCerts::set([qtls::CertificateDer::from(
-        std::fs::read(root.path().join("ca.der")).unwrap(),
-    )])
-    .unwrap();
-    let socket = qprotocol::Dock::global()
-        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
-        .unwrap();
-    let address = EndpointAddr::direct(socket.socket().address());
-    qdns::NameService::add(Arc::new(Peer(address)));
-    let client = crate::identity::IdentityProfile::try_from(root.path().join("alice"))
-        .unwrap()
-        .load_endpoint()
-        .await
-        .unwrap();
-    let store = crate::identity::IdentityProfile::try_from(root.path().join("store"))
-        .unwrap()
-        .load_endpoint()
-        .await
-        .unwrap();
+fn build_store_fixtures(files: &mut BTreeMap<String, Vec<u8>>, scenario: &StoreScenario) {
     let signer = publisher("alice.dhttp.net", 'a');
-    let mut files = BTreeMap::new();
     let versions: &[_] = if matches!(scenario, StoreScenario::LegacyWorkspace { .. }) {
         &["0.3.17", "0.3.18"]
     } else {
@@ -145,12 +131,17 @@ async fn exercise_store_install(scenario: StoreScenario) {
             } else {
                 std::collections::BTreeMap::new()
             };
-            let bytes = package_fixture(
-                &document,
-                include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm"),
-                public,
-                &signer,
-            );
+            let incompatible;
+            let backend: &[u8] = if matches!(scenario, StoreScenario::UnsupportedImport)
+                && name == "group"
+                && version == "2.0.0"
+            {
+                incompatible = crate::package::tests::incompatible_db_client();
+                &incompatible
+            } else {
+                include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm")
+            };
+            let bytes = package_fixture(&document, backend, public, &signer);
             let mut proof = release_proof(&bytes);
             let prefix = format!(
                 "/store/v1/packages/{}/versions/{version}",
@@ -159,41 +150,65 @@ async fn exercise_store_install(scenario: StoreScenario) {
             let download = format!("{prefix}/package.waz");
             proof["download_path"] = download.clone().into();
             proof["status"] = "published".into();
+            proof["_requested"] = (name != "workspace").into();
             files.insert(prefix, serde_json::to_vec(&proof).unwrap());
             files.insert(download, bytes);
         }
     }
+}
+
+async fn exercise_store_install(scenario: StoreScenario) {
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter("warn,pishoo=debug,dhttp=debug")
+        .with_test_writer()
+        .try_init();
+    let root = tempfile::tempdir().unwrap();
+    credentials::generate_with_owner(
+        root.path(),
+        &[("alice", "alice.dhttp.net"), ("store", "store.dhttp.net")],
+        Some((STORE_NAME, STORE_OWNER)),
+    );
+    dhttp::init().await.unwrap();
+    qtls::RootCerts::set([qtls::CertificateDer::from(
+        std::fs::read(root.path().join("ca.der")).unwrap(),
+    )])
+    .unwrap();
+    let socket = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let address = EndpointAddr::direct(socket.socket().address());
+    qdns::NameService::add(Arc::new(Peer(address)));
+    let client = crate::identity::IdentityProfile::try_from(root.path().join("alice"))
+        .unwrap()
+        .load_endpoint()
+        .await
+        .unwrap();
+    let store = crate::identity::IdentityProfile::try_from(root.path().join("store"))
+        .unwrap()
+        .load_endpoint()
+        .await
+        .unwrap();
+    let mut files = BTreeMap::new();
+    let archives: &[(&str, &str)] = match scenario {
+        StoreScenario::ArchivedJournal => &[("legacy", "journal"), ("old", "journal")],
+        StoreScenario::WorkspaceTransition => &[
+            ("transition", "workspace"),
+            ("new", "workspace"),
+            ("new", "introduction"),
+            ("new", "message"),
+            ("new", "group"),
+        ],
+        _ => &[],
+    };
+    if archives.is_empty() {
+        build_store_fixtures(&mut files, &scenario);
+    } else {
+        files = released::store_files(archives);
+    }
     let files = Arc::new(files);
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let app = axum::Router::new().fallback({
-        let requests = requests.clone();
-        let files = files.clone();
-        move |req: http::Request<axum::body::Body>| {
-            let files = files.clone();
-            let requests = requests.clone();
-            async move {
-                requests.lock().unwrap().push(req.uri().path().to_owned());
-                match files.get(req.uri().path()) {
-                    Some(bytes) => http::Response::builder()
-                        .status(200)
-                        .header(
-                            "content-type",
-                            if req.uri().path().ends_with(".waz") {
-                                "application/zip"
-                            } else {
-                                "application/json"
-                            },
-                        )
-                        .body(axum::body::Body::from(bytes.clone()))
-                        .unwrap(),
-                    None => http::Response::builder()
-                        .status(404)
-                        .body(axum::body::Body::empty())
-                        .unwrap(),
-                }
-            }
-        }
-    });
+    let app = released::store_router(files.clone(), requests.clone());
     let listener = store
         .listen(
             dhttp::Scope::Loopback.into(),
@@ -210,6 +225,10 @@ async fn exercise_store_install(scenario: StoreScenario) {
     let sandbox = Arc::new(RwLock::new(Sandbox::new(runtime)));
     let management =
         crate::package::pkg_management_router(profile.clone(), client.clone(), sandbox.clone());
+    if matches!(scenario, StoreScenario::WorkspaceTransition) {
+        workspace_transition::exercise(&profile, &client, &sandbox, management, requests).await;
+        return;
+    }
     if let StoreScenario::LegacyWorkspace { batch } = scenario {
         legacy_workspace_upgrade(&profile, &client, &sandbox, management, &files, batch).await;
         return;
@@ -219,6 +238,17 @@ async fn exercise_store_install(scenario: StoreScenario) {
         dhttp_identity::identity::extract_dhttp_subject_key_identifier(authority.certificates())
             .unwrap();
     let owner = access_control::SubjectId::parse(ski.owner_hash().as_str()).unwrap();
+    if matches!(scenario, StoreScenario::ArchivedJournal) {
+        archived_journal_upgrade(
+            &profile,
+            &sandbox,
+            management,
+            access_control::Visitor::new(client.name().unwrap(), owner),
+            requests,
+        )
+        .await;
+        return;
+    }
     let request = |name: &str, version: &str| {
         let mut request = http::Request::builder()
             .method(http::Method::POST)
@@ -237,6 +267,84 @@ async fn exercise_store_install(scenario: StoreScenario) {
             ));
         request
     };
+    if matches!(scenario, StoreScenario::UnsupportedImport) {
+        let initial = management
+            .clone()
+            .oneshot(request("workspace", "1.0.0"))
+            .await
+            .unwrap();
+        assert_eq!(initial.status(), http::StatusCode::OK);
+        let old = crate::package::installed_packages(&profile, None).unwrap();
+        let active = sandbox.read().unwrap().libs["alice.dhttp.net/group"].clone();
+        let path = profile.join(".volume/group/database");
+        std::fs::write(&path, b"existing private data").unwrap();
+        requests.lock().unwrap().clear();
+        let mut batch = request("workspace", "2.0.0");
+        *batch.body_mut() = axum::body::Body::from(
+            serde_json::json!({"packages":[
+                {"author":"alice.dhttp.net","name":"workspace","version":"2.0.0"},
+                {"author":"alice.dhttp.net","name":"message","version":"2.0.0"}
+            ]})
+            .to_string(),
+        );
+        let response = management.oneshot(batch).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(status, http::StatusCode::BAD_REQUEST, "{body:?}");
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "bad_request");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("alice.dhttp.net/group 2.0.0"),
+            "{error}"
+        );
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("pishoo:host/db@9.0.0"),
+            "{error}"
+        );
+        let mut expected = Vec::new();
+        for name in ["workspace", "message", "group", "introduction", "profile"] {
+            let prefix = format!("/store/v1/packages/alice.dhttp.net/{name}/versions/2.0.0");
+            expected.push(format!("{prefix}/package.waz"));
+            expected.push(prefix);
+        }
+        let mut seen = requests.lock().unwrap().clone();
+        seen.sort();
+        expected.sort();
+        assert_eq!(seen, expected, "unexpected retry or fallback");
+        assert_eq!(
+            crate::package::installed_packages(&profile, None).unwrap(),
+            old
+        );
+        assert!(Arc::ptr_eq(
+            &active,
+            &sandbox.read().unwrap().libs["alice.dhttp.net/group"]
+        ));
+        assert!(!active.stream_retired.is_cancelled());
+        assert_eq!(
+            std::fs::read(profile.join("app/workspace.1.0.0/index.html")).unwrap(),
+            b"1.0.0"
+        );
+        assert!(!profile.join("app/workspace.2.0.0").exists());
+        assert!(!profile.join("lib/group.wasm.2.0.0").exists());
+        let mut restarted = Sandbox::new(sandbox.read().unwrap().runtime.clone());
+        restarted.load_libs(&profile).unwrap();
+        assert!(restarted.failures.is_empty());
+        assert_eq!(restarted.apps["alice.dhttp.net/workspace"].0, "1.0.0");
+        assert_eq!(
+            restarted.libs["alice.dhttp.net/group"].openapi.info.version,
+            "1.0.0"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing private data");
+        return;
+    }
     if matches!(scenario, StoreScenario::Update) {
         for version in ["1.0.0", "2.0.0"] {
             let response = management
@@ -257,6 +365,10 @@ async fn exercise_store_install(scenario: StoreScenario) {
             );
             let result: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(result["id"], "alice.dhttp.net/workspace");
+            let catalog = crate::package::installed_packages(&profile, None).unwrap();
+            for item in catalog.as_array().unwrap() {
+                assert_eq!(item["is_root"], item["name"] == "workspace");
+            }
             assert_eq!(result["version"], version);
             assert_eq!(result["dependencies"].as_array().unwrap().len(), 3);
             assert_eq!(result["dependencies"][0]["author"], "alice.dhttp.net");
@@ -347,7 +459,43 @@ async fn exercise_store_install(scenario: StoreScenario) {
             crate::package::installed_packages(&profile, None).unwrap(),
             before
         );
-
+        for names in [["workspace", "group"], ["group", "workspace"]] {
+            let mut req = request("workspace", "2.0.0");
+            let packages = names.map(|name| {
+                serde_json::json!({
+                    "author":"alice.dhttp.net", "name":name, "version":"2.0.0"
+                })
+            });
+            *req.body_mut() =
+                axum::body::Body::from(serde_json::json!({"packages":packages}).to_string());
+            let response = management.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), http::StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let response: Value = serde_json::from_slice(&bytes).unwrap();
+            let installed = response["packages"].as_array().unwrap();
+            assert_eq!(installed.len(), names.len());
+            for (item, name) in installed.iter().zip(names) {
+                assert_eq!(item["name"], name);
+                assert_eq!(item["version"], "2.0.0");
+            }
+            let catalog = crate::package::installed_packages(&profile, None).unwrap();
+            for item in catalog.as_array().unwrap() {
+                let name = item["name"].as_str().unwrap();
+                assert_eq!(
+                    item["is_root"],
+                    matches!(name, "workspace" | "group" | "other")
+                );
+                let original = before
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["name"] == name)
+                    .unwrap();
+                assert_eq!(item["package_sha256"], original["package_sha256"]);
+            }
+        }
         return;
     }
 
@@ -549,6 +697,112 @@ async fn exercise_store_install(scenario: StoreScenario) {
             ["preserved", "also-preserved"]
         );
     }
+}
+
+async fn archived_journal_upgrade(
+    profile: &IdentityProfile,
+    sandbox: &Arc<RwLock<Sandbox>>,
+    management: axum::Router,
+    visitor: access_control::Visitor,
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use http::StatusCode;
+    use serde_json::json;
+
+    let dir = std::path::PathBuf::from(std::env::var_os("PISHOO_RELEASE_FIXTURES").unwrap());
+    let id = "dev.alice.smith.dhttp.net/journal";
+    released::stage_retired_journal(profile, &dir.join("legacy"));
+    let data = profile.join(".volume/journal");
+    std::fs::create_dir_all(&data).unwrap();
+    let sentinel = data.join("retained");
+    std::fs::write(&sentinel, b"keep existing volume").unwrap();
+    Sandbox::refresh_running(sandbox, profile, true).unwrap();
+    let call = |body: Option<Value>| {
+        let management = management.clone();
+        let visitor = visitor.clone();
+        async move {
+            let mut req = if let Some(body) = body {
+                Request::post("/std/sys/pkg/install")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap()
+            } else {
+                Request::get("/std/sys/pkg/list")
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            };
+            req.extensions_mut().insert(visitor);
+            let response = management.oneshot(req).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        }
+    };
+    let (status, before) = call(None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before[0]["id"], id);
+    assert_eq!(before[0]["version"], "0.1.4");
+    assert_eq!(before[0]["load_status"], "failed");
+    let retired = "pishoo:identity/request-identity@0.1.0";
+    assert!(
+        before[0]["load_errors"]["lib"]
+            .as_str()
+            .unwrap()
+            .contains(retired),
+        "{before}"
+    );
+    let old = json!({"author":"dev.alice.smith.dhttp.net","name":"journal","version":"0.1.4"});
+    let (status, failure) = call(Some(old)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{failure}");
+    assert!(
+        failure["message"]
+            .as_str()
+            .unwrap()
+            .contains("dev.alice.smith.dhttp.net/journal 0.1.4"),
+        "{failure}"
+    );
+    assert!(
+        failure["message"].as_str().unwrap().contains(retired),
+        "{failure}"
+    );
+    assert_eq!(call(None).await.1, before);
+    assert!(profile.join("lib/journal.wasm.0.1.4").exists());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep existing volume");
+    let pair = |version| {
+        let path = format!("/store/v1/packages/{id}/versions/{version}");
+        [path.clone(), format!("{path}/package.waz")]
+    };
+    assert_eq!(*requests.lock().unwrap(), pair("0.1.4"));
+    requests.lock().unwrap().clear();
+
+    // A separate explicit choice of a compatible version. The rejected
+    // request above is complete and no substitute has been requested.
+    let input = json!({"author":"dev.alice.smith.dhttp.net","name":"journal","version":"0.1.6"});
+    let (status, result) = call(Some(input.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["id"], id);
+    assert_eq!(result["version"], "0.1.6");
+    let (status, after) = call(None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after[0]["version"], "0.1.6");
+    assert!(after[0].get("load_status").is_none());
+    assert_eq!(
+        after[0]["author_owner_hash"],
+        before[0]["author_owner_hash"]
+    );
+    assert_eq!(*requests.lock().unwrap(), pair("0.1.6"));
+    let mut cold = Sandbox::new(sandbox.read().unwrap().runtime.clone());
+    cold.load_libs(profile).unwrap();
+    assert!(cold.failures.is_empty());
+    assert_eq!(cold.libs[id].openapi.info.version, "0.1.6");
+    assert_eq!(cold.apps[id].0, "0.1.6");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep existing volume");
+    println!(
+        "JOURNAL_REPLAY {}",
+        json!({"before":before,"install":input,"response":result,"after":after})
+    );
 }
 
 async fn legacy_workspace_upgrade(

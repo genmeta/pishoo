@@ -9,6 +9,7 @@ use std::{
 use http::{Request, Response};
 use http_body_util::{BodyExt, StreamBody};
 use tokio::sync::oneshot;
+#[cfg(test)]
 use tokio_util::task::TaskTracker;
 use wasmtime::{
     Config, Engine, Store, StoreLimitsBuilder, UpdateDeadline,
@@ -26,7 +27,7 @@ use wasmtime_wasi_http::{
 };
 
 use super::{
-    Invocation, Lib, Outgoing, StoreData, WasmRuntime,
+    Admission, Invocation, Lib, Outgoing, StoreData, WasmRuntime,
     host::{
         bindings::pishoo::host::{
             db, fs,
@@ -172,6 +173,7 @@ impl WasmRuntime {
             engine,
             linker,
             _epoch_shutdown: shutdown,
+            volumes: Default::default(),
         })
     }
 
@@ -192,7 +194,38 @@ pub(crate) struct CompiledLib {
     pub(crate) openapi: oas3::OpenApiV3Spec,
 }
 
+fn profile_volume(id: &str) -> bool {
+    super::package_name(id) == "std/profile"
+        || (super::package_name(id) == "profile"
+            && id
+                .split_once('/')
+                .is_some_and(|(author, _)| crate::package::is_standard_author(author)))
+}
+
+fn imports(component: &Component, runtime: &WasmRuntime, interface: &str) -> bool {
+    component
+        .component_type()
+        .imports(&runtime.engine)
+        .any(|(name, _)| name.split('@').next() == Some(interface))
+}
+
 impl CompiledLib {
+    pub(crate) fn inspect_storage(
+        &self,
+        runtime: &WasmRuntime,
+        root: &std::fs::File,
+        profile: &crate::identity::IdentityProfile,
+        id: &str,
+    ) -> Result<Option<super::StorageCheck>> {
+        if !imports(&self.component, runtime, "pishoo:host/db") {
+            // No published read-only adapter for private WASI volumes.
+            // Do not run a guest entry point to guess the schema.
+            return Ok(None);
+        }
+        super::StorageCheck::capture(&runtime.volumes, root, profile, id, profile_volume(id))
+            .map(Some)
+    }
+
     pub(crate) fn check_version(&self, id: &str, version: &str) -> Result<()> {
         if self.openapi.info.version != version {
             return Err(Error::InvalidComponent(format!(
@@ -207,8 +240,23 @@ impl CompiledLib {
 impl WasmRuntime {
     pub(crate) fn compile_lib(&self, id: &str, bytes: &[u8]) -> Result<CompiledLib> {
         valid_id(id).map_err(|_| Error::InvalidComponent("invalid Lib id".into()))?;
-        let openapi = runtime_openapi(bytes)?;
-        let component = self.compile(bytes)?;
+        self.compile_validated_lib(id, bytes, runtime_openapi(bytes)?)
+    }
+
+    pub(crate) fn compile_validated_lib(
+        &self,
+        id: &str,
+        bytes: &[u8],
+        openapi: oas3::OpenApiV3Spec,
+    ) -> Result<CompiledLib> {
+        // In a batch the component that failed to link can be a transitive
+        // dependency. Retain the linker's reason and identify that release.
+        let component = self.compile(bytes).map_err(|error| match error {
+            Error::InvalidComponent(reason) => {
+                Error::InvalidComponent(format!("{id} {}: {reason}", openapi.info.version))
+            }
+            other => other,
+        })?;
         Ok(CompiledLib { component, openapi })
     }
 }
@@ -314,6 +362,12 @@ impl Lib {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 use std::os::unix::fs::DirBuilderExt;
+                let name = data_dir.file_name().ok_or_else(|| {
+                    Error::InvalidComponent("Lib data has no directory name".into())
+                })?;
+                runtime
+                    .volumes
+                    .check_missing(&parent.canonicalize()?.join(name))?;
                 std::fs::DirBuilder::new()
                     .mode(0o700)
                     .create(data_dir)
@@ -362,22 +416,11 @@ impl Lib {
                 "Lib data resolves outside its directory".into(),
             ));
         }
-        let component_type = component.component_type();
-        let imports = |interface| {
-            component_type
-                .imports(&runtime.engine)
-                .any(|(name, _)| name.split('@').next() == Some(interface))
-        };
-        let host_db = imports("pishoo:host/db");
-        let host_fs = imports("pishoo:host/fs");
-        if host_db
-            && (super::package_name(&id) == "std/profile"
-                || (super::package_name(&id) == "profile"
-                    && id
-                        .split_once('/')
-                        .is_some_and(|(author, _)| crate::package::is_standard_author(author))))
-        {
-            migrate_profile_database(&data)?;
+        let database = runtime.volumes.get(&data)?;
+        let host_db = imports(&component, &runtime, "pishoo:host/db");
+        let host_fs = imports(&component, &runtime, "pishoo:host/fs");
+        if host_db && profile_volume(&id) {
+            migrate_profile_database(&data, &database)?;
         }
         let mut builder = WasiCtx::builder();
         if !host_db && !host_fs {
@@ -386,7 +429,6 @@ impl Lib {
                 .map_err(Error::Guest)?;
         }
         let filesystem = builder.build().filesystem().clone();
-        let database = Arc::new(Pool::new(data.join("database")));
         let files = if host_fs && let Some(identity) = volume.and_then(Path::parent) {
             let profile = crate::identity::IdentityProfile::try_from(identity.to_path_buf())
                 .map_err(|error| Error::InvalidIdentity(error.to_string()))?;
@@ -411,7 +453,7 @@ impl Lib {
     }
 }
 
-fn migrate_profile_database(data: &Path) -> Result<()> {
+pub(super) fn migrate_profile_database(data: &Path, pool: &Arc<Pool>) -> Result<()> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, open, renameat_with, statat};
 
     let directory = std::fs::File::from(
@@ -437,6 +479,12 @@ fn migrate_profile_database(data: &Path) -> Result<()> {
             ));
         }
     }
+    // Installation may hold the publication lock. Do not wait here: an
+    // active preopened legacy volume must remain untouched until a retry.
+    let _pause = pool
+        .pause()
+        .filter(|guard| guard.is_drained())
+        .ok_or_else(super::package_unavailable)?;
     match statat(&directory, "profile.db-wal", AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
             use rusqlite::{Connection, OpenFlags};
@@ -487,6 +535,7 @@ fn principal(name: &str, certificates: &[qtls::CertificateDer<'_>]) -> Result<Pr
 impl StoreData {
     pub(super) fn for_lib(
         lib: &Lib,
+        admission: Arc<Admission>,
         outgoing: Outgoing,
         local: dhttp::LocalAuthority,
         remote: Option<dhttp::RemoteAuthority>,
@@ -504,7 +553,7 @@ impl StoreData {
                 caller: caller.map_or(Caller::Anonymous, Caller::Direct),
             },
             namespace: super::package_name(&lib.id).to_owned(),
-            database: Some(lib.database.clone()),
+            admission,
             transactions: Arc::new(tokio::sync::Semaphore::new(4)),
             files: lib.files.clone(),
             file_handles: Arc::new(tokio::sync::Semaphore::new(16)),
@@ -569,11 +618,23 @@ impl Outgoing {
 // One invocation owns its Store and tracked guest task.
 
 impl Invocation {
+    #[cfg(test)]
     pub(crate) fn new(
         lib: Arc<Lib>,
         endpoint: dhttp::Endpoint,
         handshake: &dhttp::HandshakeSummary,
         tasks: TaskTracker,
+        outgoing: Outgoing,
+    ) -> Result<Self> {
+        let admission = lib.admit(&tasks)?;
+        Self::admitted(lib, endpoint, handshake, admission, outgoing)
+    }
+
+    pub(super) fn admitted(
+        lib: Arc<Lib>,
+        endpoint: dhttp::Endpoint,
+        handshake: &dhttp::HandshakeSummary,
+        admission: Arc<Admission>,
         mut outgoing: Outgoing,
     ) -> Result<Self> {
         let local = handshake.local.as_ref().ok_or(Error::MissingHandshake)?;
@@ -613,7 +674,7 @@ impl Invocation {
             lib,
             local: local.clone(),
             remote: handshake.remote.clone(),
-            tasks,
+            admission,
             outgoing,
         })
     }
@@ -633,7 +694,7 @@ impl Invocation {
             lib,
             local,
             remote,
-            tasks,
+            admission,
             outgoing,
         } = self;
         let scheme = match request.uri().scheme_str() {
@@ -651,9 +712,11 @@ impl Invocation {
         // Construct before spawning/awaiting; even an unpolled returned Body
         // must cancel. Transfer this guard from execute to its response body.
         let cancel_on_drop = cancelled.clone().drop_guard();
-        let mut store_data = StoreData::for_lib(&lib, outgoing, local, remote)?;
+        let mut store_data = StoreData::for_lib(&lib, admission.clone(), outgoing, local, remote)?;
         if let Some(files) = &store_data.files {
-            files.migrate(&store_data.identity.local.subject).await?;
+            files
+                .migrate(&store_data.identity.local.subject, admission.clone())
+                .await?;
         }
         if let Some(verified) = delegation {
             if let Caller::Direct(agent) = &store_data.identity.caller {
@@ -676,7 +739,8 @@ impl Invocation {
             store_data.identity.caller = Caller::LocalService(ServiceCaller { package, origin });
         }
         let (response_tx, response_rx) = oneshot::channel();
-        let execution_task = tasks.spawn(async move {
+        let execution_task = tokio::spawn(async move {
+            let _admission = admission;
             let _ownership = scopeguard::guard(lib.filesystem.clone(), |filesystem| {
                 if let Err(error) = repair_guest_ownership(filesystem) {
                     tracing::error!(%error, "cannot restore Lib data ownership");
@@ -686,14 +750,25 @@ impl Invocation {
                 let mut store = Store::new(&lib.runtime.engine, store_data);
                 store.limiter(|state| &mut state.memory);
                 configure_execution(&mut store, true).map_err(Error::Guest)?;
-                let proxy = Proxy::instantiate_async(&mut store, &lib.component, &lib.runtime.linker)
-                    .await.map_err(Error::Guest)?;
-                let incoming = store.data_mut().http().new_incoming_request(scheme, request)
+                let proxy =
+                    Proxy::instantiate_async(&mut store, &lib.component, &lib.runtime.linker)
+                        .await
+                        .map_err(Error::Guest)?;
+                let incoming = store
+                    .data_mut()
+                    .http()
+                    .new_incoming_request(scheme, request)
                     .map_err(Error::Guest)?;
-                let outparam = store.data_mut().http().new_response_outparam(response_tx)
+                let outparam = store
+                    .data_mut()
+                    .http()
+                    .new_response_outparam(response_tx)
                     .map_err(Error::Guest)?;
-                proxy.wasi_http_incoming_handler().call_handle(&mut store, incoming, outparam)
-                    .await.map_err(Error::Guest)
+                proxy
+                    .wasi_http_incoming_handler()
+                    .call_handle(&mut store, incoming, outparam)
+                    .await
+                    .map_err(Error::Guest)
             };
             tokio::pin!(execute);
             let result = tokio::select! {
@@ -764,9 +839,11 @@ impl Invocation {
                 },
             ));
         }
-        let store_data = StoreData::for_lib(&lib, outgoing, local, None)?;
+        let admission = lib.admit(&tasks)?;
+        let store_data = StoreData::for_lib(&lib, admission.clone(), outgoing, local, None)?;
         let mut task = scopeguard::guard(
-            tasks.spawn(async move {
+            tokio::spawn(async move {
+                let _admission = admission;
                 let _ownership = scopeguard::guard(lib.filesystem.clone(), |filesystem| {
                     if let Err(error) = repair_guest_ownership(filesystem) {
                         tracing::error!(%error, "cannot restore Lib data ownership");

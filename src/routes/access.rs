@@ -238,16 +238,17 @@ pub(crate) async fn authorize(
         && request.uri().path().starts_with("/std/");
     if !probe
         && service.is_some()
-        && let Some((sandbox, endpoint)) = request
+        && request.extensions().get::<dhttp::Endpoint>().is_some()
+        && let Some(sandbox) = request
             .extensions()
             .get::<Arc<std::sync::RwLock<crate::sandbox::Sandbox>>>()
-            .zip(request.extensions().get::<dhttp::Endpoint>())
     {
-        let selected = crate::sandbox::select_library(&sandbox.read().unwrap(), endpoint, &request);
+        let selected = crate::sandbox::select_library(&sandbox.read().unwrap(), &request);
         match selected {
-            Ok((provider, _))
-                if standard_read && standard(&provider.id)
-                    || provider
+            Ok(selection)
+                if standard_read && standard(&selection.lib.id)
+                    || selection
+                        .lib
                         .openapi
                         .extensions
                         .get("pishoo-service-authorization")
@@ -256,8 +257,30 @@ pub(crate) async fn authorize(
             {
                 request
                     .extensions_mut()
-                    .insert(crate::sandbox::AuthorizedProvider(provider));
+                    .insert(crate::sandbox::AuthorizedProvider(selection.lib));
                 return next.run(request).await;
+            }
+            // A trusted standard GET can fail during selection, before
+            // there is an instance to authorize. Preserve that rejection
+            // for a declared standard dependency. Never dispatch it again.
+            Err(
+                error @ Error::PackagePolicy {
+                    code:
+                        "package_version_unavailable"
+                        | "dependency_version_conflict"
+                        | "invalid_package_version",
+                    ..
+                },
+            ) if cfg!(feature = "multi-version")
+                && standard_read
+                && service.is_some_and(|source| {
+                    sandbox
+                        .read()
+                        .unwrap()
+                        .declares_standard_get(source, request.uri().path())
+                }) =>
+            {
+                return reject(error);
             }
             Err(
                 error @ Error::PackagePolicy {

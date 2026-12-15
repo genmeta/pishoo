@@ -335,3 +335,102 @@ fn raw_component_loading_rejects_missing_duplicate_and_oversized_metadata() {
     assert!(!root.path().join("duplicate").exists());
     assert!(!root.path().join("oversized").exists());
 }
+
+#[test]
+fn stale_refresh_cannot_republish_after_install_removal_or_close() {
+    let root = tempfile::tempdir().unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let first = sandbox.packages.clone();
+    let lib = super::api::load(&sandbox, root.path(), r#"{"/read":{"get":{}}}"#);
+    sandbox.update_packages(|next| {
+        next.libs.insert("demo".into(), lib.clone());
+    });
+    sandbox.publish_refresh(&first, RuntimePackages::default());
+    assert!(Arc::ptr_eq(&sandbox.libs["demo"], &lib));
+    assert!(!lib.stream_retired.is_cancelled());
+    let installed = sandbox.packages.clone();
+    sandbox.update_packages(|next| next.remove("demo"));
+    assert!(lib.stream_retired.is_cancelled());
+    sandbox.publish_refresh(&installed, (*installed).clone());
+    sandbox.publish_refresh(&first, (*installed).clone());
+    assert!(sandbox.libs.is_empty());
+    sandbox.close();
+    let closed = sandbox.packages.clone();
+    sandbox.publish_refresh(&closed, (*installed).clone());
+    assert!(sandbox.libs.is_empty());
+}
+
+#[test]
+fn replacing_the_authorized_instance_rejects_dispatch_even_at_the_same_version() {
+    let root = tempfile::tempdir().unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let load =
+        |sandbox: &Sandbox| super::api::load(sandbox, root.path(), r#"{"/read":{"get":{}}}"#);
+    let old = load(&sandbox);
+    let replacement = load(&sandbox);
+    let mut request = Request::get("/test/read")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(AuthorizedProvider(old.clone()));
+    sandbox.update_packages(|next| {
+        next.libs.insert("test".into(), old);
+    });
+    assert!(select_library(&sandbox, &request).is_ok());
+    sandbox.update_packages(|next| {
+        next.libs.insert("test".into(), replacement);
+    });
+    assert!(matches!(
+        select_library(&sandbox, &request),
+        Err(crate::Error::PackagePolicy {
+            code: "package_changed_during_authorization",
+            ..
+        })
+    ));
+    sandbox.update_packages(|next| next.remove("test"));
+    assert!(matches!(
+        select_library(&sandbox, &request),
+        Err(crate::Error::PackagePolicy {
+            code: "package_changed_during_authorization",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn legacy_profile_move_waits_for_every_instance_of_the_same_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let volume = dir.path().canonicalize().unwrap();
+    let previous = volume.join("profile.db");
+    let current = volume.join("database");
+    let db = rusqlite::Connection::open(&previous).unwrap();
+    db.execute_batch("CREATE TABLE retained(id INTEGER PRIMARY KEY); INSERT INTO retained VALUES (8); PRAGMA user_version=2;").unwrap();
+    drop(db);
+    let before = std::fs::read(&previous).unwrap();
+    let runtime = WasmRuntime::new().unwrap();
+    let old = runtime.volumes.get(&volume).unwrap();
+    let active = old.admit(&TaskTracker::new()).unwrap();
+    drop(old);
+    let new = runtime.volumes.get(&volume).unwrap();
+    assert!(runtime::migrate_profile_database(&volume, &new).is_err());
+    assert_eq!(std::fs::read(&previous).unwrap(), before);
+    assert!(!current.exists());
+    drop(active);
+    runtime::migrate_profile_database(&volume, &new).unwrap();
+    assert!(!previous.exists());
+    assert_eq!(std::fs::read(&current).unwrap(), before);
+    drop(new);
+    drop(runtime);
+    let restarted = WasmRuntime::new().unwrap();
+    let pool = restarted.volumes.get(&volume).unwrap();
+    runtime::migrate_profile_database(&volume, &pool).unwrap();
+    let db =
+        rusqlite::Connection::open_with_flags(&current, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    assert_eq!(
+        db.query_row("SELECT id FROM retained", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        8
+    );
+}

@@ -16,7 +16,7 @@ pub(crate) fn install_packages(
     crate::package::install::install_packages(profile, &verified, sandbox)
 }
 
-fn release(
+pub(super) fn release(
     name: &str,
     version: &str,
     frontend: bool,
@@ -238,7 +238,6 @@ async fn mutual_dependencies_install_reload_route_and_reuse_without_reference_cy
         if reload {
             sandbox.load_libs(&profile).unwrap();
         }
-        let endpoint = crate::test_support::identity::endpoint("alice");
         for (source, target) in [("message", "group"), ("group", "message")] {
             let source_id = format!("alice.dhttp.net/{source}");
             let target_id = format!("alice.dhttp.net/{target}");
@@ -249,9 +248,9 @@ async fn mutual_dependencies_install_reload_route_and_reuse_without_reference_cy
             request
                 .extensions_mut()
                 .insert(sandbox.libs[&source_id].clone());
-            let selected = crate::sandbox::select_library(&sandbox, &endpoint, &request)
+            let selected = crate::sandbox::select_library(&sandbox, &request)
                 .unwrap()
-                .0;
+                .lib;
             assert!(Arc::ptr_eq(&selected, &sandbox.libs[&target_id]));
         }
     }
@@ -377,4 +376,443 @@ async fn batch_removal_of_a_cycle_checks_external_dependents_and_rolls_back_reso
     assert!(message.stream_retired.is_cancelled());
     assert!(group.stream_retired.is_cancelled());
     assert_eq!(std::fs::read(data).unwrap(), b"messages");
+}
+
+#[tokio::test]
+async fn same_version_does_not_promote_a_root_with_a_changed_dependency() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
+    let sandbox = Arc::new(std::sync::RwLock::new(installed(&profile)));
+    let db =
+        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    // Change a transitive edge after the snapshot was published.
+    db.execute_batch(
+        "UPDATE package SET is_root=0 WHERE name='workspace';
+        UPDATE package_dependency SET version='9.9.9' WHERE package_name='introduction';",
+    )
+    .unwrap();
+    let endpoint = crate::test_support::identity::endpoint("alice");
+    assert!(matches!(
+        crate::package::install_store_package(
+            &profile,
+            &endpoint,
+            "",
+            "workspace",
+            "1.0.0",
+            &sandbox
+        )
+        .await,
+        Err(crate::Error::PackagePolicy {
+            code: "dependency_version_conflict",
+            ..
+        })
+    ));
+    assert!(
+        !db.query_row(
+            "SELECT is_root FROM package WHERE name='workspace'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn same_version_promotes_only_after_a_confirmed_write_and_skips_repeated_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
+    let sandbox = Arc::new(std::sync::RwLock::new(installed(&profile)));
+    let db =
+        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    db.execute_batch(
+        "UPDATE package SET is_root=0 WHERE name='workspace';
+         CREATE TRIGGER ignore_promotion BEFORE UPDATE OF is_root ON package
+         BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    let endpoint = crate::test_support::identity::endpoint("alice");
+    let request = || {
+        crate::package::install_store_package(
+            &profile,
+            &endpoint,
+            "",
+            "workspace",
+            "1.0.0",
+            &sandbox,
+        )
+    };
+    let before = facts(&profile);
+    assert!(matches!(request().await, Err(Error::InvalidConfig(_))));
+    assert_eq!(facts(&profile), before);
+    db.execute_batch("DROP TRIGGER ignore_promotion;").unwrap();
+    let promoted = request().await.unwrap();
+    assert_eq!(promoted["is_root"], true);
+    assert_eq!(
+        registry::package_document(&db, "workspace").unwrap()["is_root"],
+        true
+    );
+    db.execute_batch(
+        "CREATE TRIGGER forbid_update BEFORE UPDATE ON package
+         BEGIN SELECT RAISE(ABORT, 'already promoted'); END;",
+    )
+    .unwrap();
+    assert_eq!(request().await.unwrap(), promoted);
+}
+
+fn prepared_release(name: &str, version: &str, deps: &[(&str, &str)]) -> store::Release {
+    let (id, bytes, proof) = super::packages::with_proof(release(name, version, true, deps));
+    let package = store::verify_release(&bytes, &proof, "alice.dhttp.net", name, version).unwrap();
+    store::Release {
+        id,
+        package,
+        proof,
+        previous: None,
+        requested: true,
+    }
+}
+
+#[test]
+fn late_download_cannot_restore_a_removed_package_or_overwrite_a_newer_install() {
+    for remove in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+        let mut sandbox = installed(&profile);
+        let baseline = plan::Baseline::read(&profile).unwrap();
+        let mut pending = [prepared_release("workspace", "2.0.0", &[])];
+        let compiled = install::compile_releases(&sandbox.runtime, &profile, &mut pending).unwrap();
+        let id = "alice.dhttp.net/workspace";
+        if remove {
+            install::remove_package(&profile, id).unwrap();
+            sandbox.update_packages(|next| next.remove(id));
+        } else {
+            install_packages(
+                &profile,
+                &[release("workspace", "3.0.0", true, &[])],
+                &mut sandbox,
+            )
+            .unwrap();
+        }
+        let committed = facts(&profile);
+        let before = sandbox.apps.get(id).cloned();
+        let error =
+            install::install_precompiled(&profile, &pending, compiled, &mut sandbox, &baseline)
+                .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::PackagePolicy {
+                    code: "package_version_conflict",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(facts(&profile), committed);
+        assert!(!profile.join("app/workspace.2.0.0").exists());
+        match before {
+            Some((version, dir)) => {
+                assert_eq!(version, "3.0.0");
+                assert!(Arc::ptr_eq(&dir, &sandbox.apps[id].1));
+                assert_eq!(
+                    std::fs::read(profile.join("app/workspace.3.0.0/index.html")).unwrap(),
+                    b"3.0.0"
+                );
+            }
+            None => assert!(!sandbox.apps.contains_key(id)),
+        }
+    }
+}
+
+#[test]
+fn reused_dependency_must_still_match_registration_and_runtime_at_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    let mut sandbox = installed(&profile);
+    let mut baseline = plan::Baseline::read(&profile).unwrap();
+    baseline.reused.insert("profile".into());
+    let mut pending = [prepared_release("next", "1.0.0", &[("profile", "1.0.0")])];
+    let compiled = install::compile_releases(&sandbox.runtime, &profile, &mut pending).unwrap();
+    let current = facts(&profile);
+    // Change the on-disk artifact without running the refresh loop.
+    std::fs::write(profile.join("lib/profile.wasm.1.0.0"), b"broken").unwrap();
+    let error = install::install_precompiled(&profile, &pending, compiled, &mut sandbox, &baseline)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::PackagePolicy {
+                code: "package_load_failed",
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert_eq!(facts(&profile), current);
+    assert!(!profile.join("app/next.1.0.0").exists());
+    assert!(!sandbox.apps.contains_key("alice.dhttp.net/next"));
+}
+
+fn managed_release(name: &str, version: &str) -> store::Release {
+    managed_release_with_backend(
+        name,
+        version,
+        include_bytes!("../../../fixtures/pishoo-host-client.wasm"),
+    )
+}
+
+fn managed_release_with_backend(name: &str, version: &str, backend: &[u8]) -> store::Release {
+    let doc = json!({
+        "openapi":"3.1.0", "info":{"title":name,"version":version,"description":"Database preflight","license":{"name":"MIT"}},
+        "x-pishoo":{"kind":"lib","publisher":"alice.dhttp.net","name":name,"dependencies":[]},
+        "paths":{"/read":{"get":{"operationId":"read","summary":"read","responses":{"200":{"description":"ok"}}}}}
+    });
+    let id = format!("alice.dhttp.net/{name}");
+    let bytes = package_fixture(
+        &doc,
+        backend,
+        BTreeMap::new(),
+        &publisher("alice.dhttp.net", 'a'),
+    );
+    let (_, bytes, proof) = super::packages::with_proof((id.clone(), bytes));
+    let package = store::verify_release(&bytes, &proof, "alice.dhttp.net", name, version).unwrap();
+    store::Release {
+        id,
+        package,
+        proof,
+        previous: None,
+        requested: true,
+    }
+}
+
+#[test]
+fn unsupported_wit_import_prevents_store_and_development_updates_before_any_migration() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let baseline = plan::Baseline::read(&profile).unwrap();
+    let mut original = [managed_release("notes", "1.0.0")];
+    let compiled = install::compile_releases(&sandbox.runtime, &profile, &mut original).unwrap();
+    install::install_precompiled(&profile, &original, compiled, &mut sandbox, &baseline).unwrap();
+    let id = "alice.dhttp.net/notes";
+    let active = sandbox.libs[id].clone();
+    let before = facts(&profile);
+    let old_file = profile.join("lib/notes.wasm.1.0.0");
+    let bytes = std::fs::read(&old_file).unwrap();
+    let db = profile.join(".volume/notes/database");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE note(value); INSERT INTO note VALUES(37); PRAGMA user_version=1;",
+        )
+        .unwrap();
+    let data = std::fs::read(&db).unwrap();
+    let mut next = [managed_release_with_backend(
+        "notes",
+        "2.0.0",
+        &incompatible_db_client(),
+    )];
+    let source = root.path().join("candidate.wasm");
+    std::fs::write(
+        &source,
+        format::waz_backend(&next[0].package.files).unwrap(),
+    )
+    .unwrap();
+    let store_error = install::compile_releases(&sandbox.runtime, &profile, &mut next)
+        .err()
+        .unwrap();
+    let dev_error = crate::dev_install(crate::DevInstall {
+        pishoo_version: None,
+        profile: &profile,
+        author: "alice.dhttp.net",
+        name: "notes",
+        version: "2.0.0",
+        wasm: Some(&source),
+        app: None,
+        dependencies: &[],
+    })
+    .unwrap_err();
+    for err in [store_error, dev_error] {
+        assert!(
+            err.to_string().contains("alice.dhttp.net/notes 2.0.0"),
+            "{err}"
+        );
+        assert!(
+            matches!(&err, Error::InvalidComponent(reason) if reason.contains("pishoo:host/db@9.0.0")),
+            "{err}"
+        );
+    }
+    assert_eq!(facts(&profile), before);
+    assert_eq!(std::fs::read(&db).unwrap(), data);
+    assert_eq!(std::fs::read(old_file).unwrap(), bytes);
+    assert!(!profile.join("lib/notes.wasm.2.0.0").exists());
+    assert!(Arc::ptr_eq(&active, &sandbox.libs[id]));
+    assert!(!active.stream_retired.is_cancelled());
+    let mut cold = Sandbox::new(sandbox.runtime.clone());
+    cold.load_libs(&profile).unwrap();
+    assert_eq!(cold.libs[id].openapi.info.version, "1.0.0");
+    assert!(cold.failures.is_empty());
+    assert_eq!(std::fs::read(&db).unwrap(), data);
+}
+
+#[test]
+fn managed_preflight_observes_schema_without_creating_a_volume_or_running_the_guest() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let mut pending = [managed_release("notes", "1.0.0")];
+    let volume = profile.join(".volume/notes");
+    let baseline = plan::Baseline::read(&profile).unwrap();
+    let compiled = install::compile_releases(&sandbox.runtime, &profile, &mut pending).unwrap();
+    assert!(!volume.exists());
+    std::fs::create_dir(&volume).unwrap();
+    let path = volume.join("database");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE kept(v); INSERT INTO kept VALUES(4); PRAGMA user_version=1;")
+        .unwrap();
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+    let error = install::install_precompiled(&profile, &pending, compiled, &mut sandbox, &baseline)
+        .unwrap_err();
+    assert!(error.to_string().contains("source changed"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(sandbox.libs.is_empty());
+    assert!(facts(&profile).as_array().unwrap().is_empty());
+    assert!(!profile.join("lib/notes.wasm.1.0.0").exists());
+}
+
+#[test]
+fn a_moved_live_database_cannot_be_mistaken_for_an_empty_first_install() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let mut batch = [managed_release("notes", "1.0.0")];
+    let baseline = plan::Baseline::read(&profile).unwrap();
+    let first = install::compile_releases(&sandbox.runtime, &profile, &mut batch).unwrap();
+    install::install_precompiled(&profile, &batch, first, &mut sandbox, &baseline).unwrap();
+    let volume = profile.join(".volume/notes");
+    let backup = profile.join(".volume/moved");
+    rusqlite::Connection::open(volume.join("database"))
+        .unwrap()
+        .execute_batch("CREATE TABLE note(v); INSERT INTO note VALUES(7)")
+        .unwrap();
+    let old = facts(&profile);
+    std::fs::rename(&volume, &backup).unwrap();
+    let mut next = [managed_release("notes", "2.0.0")];
+    assert!(install::compile_releases(&sandbox.runtime, &profile, &mut next).is_err());
+    assert!(!volume.exists());
+    assert_eq!(facts(&profile), old);
+    assert_eq!(
+        sandbox.libs["alice.dhttp.net/notes"].openapi.info.version,
+        "1.0.0"
+    );
+    std::fs::rename(&backup, &volume).unwrap();
+    let mut next = [managed_release("notes", "2.0.0")];
+    let compiled = install::compile_releases(&sandbox.runtime, &profile, &mut next).unwrap();
+    let baseline = plan::Baseline::read(&profile).unwrap();
+    install::install_precompiled(&profile, &next, compiled, &mut sandbox, &baseline).unwrap();
+    let db = rusqlite::Connection::open(volume.join("database")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT v FROM note", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        7
+    );
+}
+
+#[test]
+fn managed_preflight_rechecks_schema_and_file_identity_but_tolerates_row_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let volume = profile.join(".volume/notes");
+    std::fs::create_dir(&volume).unwrap();
+    let path = volume.join("database");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE kept(v); INSERT INTO kept VALUES(4); PRAGMA user_version=1;")
+        .unwrap();
+    for action in ["version", "schema", "replace", "row"] {
+        let baseline = plan::Baseline::read(&profile).unwrap();
+        let mut pending = [managed_release("notes", "1.0.0")];
+        let compiled = install::compile_releases(&sandbox.runtime, &profile, &mut pending).unwrap();
+        match action {
+            "version" => rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch("PRAGMA user_version=2;")
+                .unwrap(),
+            "schema" => rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch("ALTER TABLE kept ADD COLUMN extra TEXT;")
+                .unwrap(),
+            "replace" => {
+                let new = volume.join("copy");
+                std::fs::copy(&path, &new).unwrap();
+                std::fs::rename(new, &path).unwrap();
+            }
+            _ => rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch("INSERT INTO kept(v) VALUES(5);")
+                .unwrap(),
+        }
+        let actual = std::fs::read(&path).unwrap();
+        let result =
+            install::install_precompiled(&profile, &pending, compiled, &mut sandbox, &baseline);
+        if action == "row" {
+            result.unwrap();
+            assert!(sandbox.libs.contains_key("alice.dhttp.net/notes"));
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("changed since preflight"),
+                "{action}: {error}"
+            );
+            assert!(sandbox.libs.is_empty());
+            assert!(facts(&profile).as_array().unwrap().is_empty());
+            assert!(!profile.join("lib/notes.wasm.1.0.0").exists());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), actual, "{action}");
+    }
+}
+
+#[test]
+fn corrupt_managed_volume_blocks_both_store_and_development_installation() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let volume = profile.join(".volume/notes");
+    std::fs::create_dir(&volume).unwrap();
+    let path = volume.join("database");
+    std::fs::write(&path, b"not a SQLite database").unwrap();
+    let mut pending = [managed_release("notes", "1.0.0")];
+    let wasm = root.path().join("source.wasm");
+    std::fs::write(
+        &wasm,
+        format::waz_backend(&pending[0].package.files).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        install::compile_releases(&sandbox.runtime, &profile, &mut pending),
+        Err(Error::ConfigDatabase(_))
+    ));
+    let result = crate::dev_install(crate::DevInstall {
+        pishoo_version: None,
+        profile: &profile,
+        author: "alice.dhttp.net",
+        name: "notes",
+        version: "1.0.0",
+        wasm: Some(&wasm),
+        app: None,
+        dependencies: &[],
+    });
+    assert!(
+        matches!(result, Err(Error::ConfigDatabase(_))),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"not a SQLite database");
+    assert!(facts(&profile).as_array().unwrap().is_empty());
+    assert!(!profile.join("lib/notes.wasm.1.0.0").exists());
 }

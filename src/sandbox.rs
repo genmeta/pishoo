@@ -17,10 +17,15 @@ use wasmtime_wasi::{WasiCtx, filesystem::WasiFilesystemCtx};
 use wasmtime_wasi_http::WasiHttpCtx;
 
 use crate::{Error, Result, identity::IdentityProfile};
+use host::db::Admission;
+pub(crate) use host::db::StorageCheck;
 
 mod host;
 mod runtime;
+mod version_router;
 pub(crate) use runtime::CompiledLib;
+pub(crate) use version_router::select_library;
+use version_router::version_response;
 
 use crate::package::{
     FileFingerprint, app_file, identity_lock, installed_app_directory, lib_data_path, package_name,
@@ -35,18 +40,170 @@ pub(crate) struct InternalApi(pub(crate) axum::Router);
 #[derive(Clone)]
 pub(crate) struct AuthorizedProvider(pub(crate) Arc<Lib>);
 
+#[derive(Clone)]
 pub(crate) struct Sandbox {
-    pub(crate) libs: HashMap<String, Arc<Lib>>,
-    pub(crate) apps: HashMap<String, (String, Arc<std::fs::File>)>,
-    pub(crate) failures: PackageFailures,
+    packages: Arc<RuntimePackages>,
     pub(crate) runtime: Arc<WasmRuntime>,
     pub(crate) tasks: TaskTracker,
 }
 
-struct RuntimePackages {
-    libs: HashMap<String, Arc<Lib>>,
-    apps: HashMap<String, (String, Arc<std::fs::File>)>,
-    failures: PackageFailures,
+#[derive(Clone, Default)]
+pub(crate) struct RuntimePackages {
+    pub(crate) libs: HashMap<String, Arc<Lib>>,
+    pub(crate) apps: HashMap<String, (String, Arc<std::fs::File>)>,
+    pub(crate) failures: PackageFailures,
+    // The existing maps project only the default release for legacy readers.
+    retained: HashMap<String, BTreeMap<semver::Version, ReleaseSlot>>,
+}
+
+#[derive(Clone, Default)]
+struct ReleaseSlot {
+    lib: Option<Arc<Lib>>,
+    app: Option<(String, Arc<std::fs::File>)>,
+    lib_failure: Option<LoadFailure>,
+    app_failure: Option<LoadFailure>,
+}
+
+impl std::ops::Deref for Sandbox {
+    type Target = RuntimePackages;
+
+    fn deref(&self) -> &Self::Target {
+        &self.packages
+    }
+}
+
+// Unit fixtures populate routers directly. Production always publishes a
+// complete snapshot after the durable change succeeds.
+#[cfg(test)]
+impl std::ops::DerefMut for Sandbox {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.packages)
+    }
+}
+
+impl RuntimePackages {
+    pub(crate) fn all_libs(&self) -> impl Iterator<Item = &Arc<Lib>> {
+        self.libs.values().chain(
+            self.retained
+                .values()
+                .flat_map(|versions| versions.values().filter_map(|slot| slot.lib.as_ref())),
+        )
+    }
+
+    fn retained_slot(&self, id: &str, version: &str) -> Option<&ReleaseSlot> {
+        self.retained
+            .get(id)?
+            .get(&semver::Version::parse(version).ok()?)
+    }
+
+    pub(crate) fn lib_at(&self, id: &str, version: &str) -> Option<&Arc<Lib>> {
+        self.libs
+            .get(id)
+            .filter(|lib| lib.openapi.info.version == version)
+            .or_else(|| self.retained_slot(id, version)?.lib.as_ref())
+    }
+
+    pub(crate) fn describe_release(&self, entry: &mut serde_json::Value) {
+        self.failures.describe(entry);
+        let id = entry["id"].as_str().unwrap();
+        let version = entry["version"].as_str().unwrap();
+        if let Some(slot) = self.retained_slot(id, version) {
+            let errors: serde_json::Map<_, _> =
+                [("lib", &slot.lib_failure), ("app", &slot.app_failure)]
+                    .into_iter()
+                    .filter_map(|(kind, failure)| {
+                        Some((kind.to_owned(), failure.as_ref()?.reason.clone().into()))
+                    })
+                    .collect();
+            if !errors.is_empty() {
+                entry["load_status"] = "failed".into();
+                entry["load_errors"] = errors.into();
+            }
+        }
+    }
+
+    pub(crate) fn in_use(&self, id: &str, version: &str) -> bool {
+        self.lib_at(id, version)
+            .is_some_and(|lib| Arc::strong_count(lib) > 1)
+            || self
+                .apps
+                .get(id)
+                .filter(|a| a.0 == version)
+                .or_else(|| self.retained_slot(id, version)?.app.as_ref())
+                .is_some_and(|(_, dir)| Arc::strong_count(dir) > 1)
+    }
+
+    fn take_retained(&mut self, id: &str, version: &semver::Version) -> Option<ReleaseSlot> {
+        let versions = self.retained.get_mut(id)?;
+        let slot = versions.remove(version);
+        if versions.is_empty() {
+            self.retained.remove(id);
+        }
+        slot
+    }
+
+    fn take_default(&mut self, id: &str) -> ReleaseSlot {
+        ReleaseSlot {
+            lib: self.libs.remove(id),
+            app: self.apps.remove(id),
+            lib_failure: self.failures.libs.remove(id),
+            app_failure: self.failures.apps.remove(id),
+        }
+    }
+
+    pub(crate) fn remove_release(&mut self, id: &str, version: &str) {
+        if let Ok(key) = semver::Version::parse(version) {
+            self.take_retained(id, &key);
+        }
+    }
+
+    // Reuse the exact instances (including load failures) already serving this
+    // release. Do not reinitialize storage or retire its in-flight streams.
+    pub(crate) fn replace_default(&mut self, id: &str, version: &semver::Version) -> Result<()> {
+        let slot = self
+            .take_retained(id, version)
+            .ok_or(Error::PackagePolicy {
+                code: "package_identity_changed",
+                status: http::StatusCode::CONFLICT,
+            })?;
+        self.take_default(id);
+        if let Some(lib) = slot.lib {
+            self.libs.insert(id.to_owned(), lib);
+        }
+        if let Some(app) = slot.app {
+            self.apps.insert(id.to_owned(), app);
+        }
+        if let Some(error) = slot.lib_failure {
+            self.failures.libs.insert(id.to_owned(), error);
+        }
+        if let Some(error) = slot.app_failure {
+            self.failures.apps.insert(id.to_owned(), error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn promote(&mut self, id: &str, version: &str) {
+        let old = self.take_default(id);
+        let previous = old
+            .lib
+            .as_ref()
+            .map(|l| &l.openapi.info.version)
+            .or_else(|| old.app.as_ref().map(|a| &a.0))
+            .or_else(|| old.lib_failure.as_ref().map(|f| &f.version))
+            .or_else(|| old.app_failure.as_ref().map(|f| &f.version));
+        let retained = self.retained.entry(id.to_owned()).or_default();
+        if let Some(key) = previous.and_then(|v| semver::Version::parse(v).ok()) {
+            retained.insert(key, old);
+        }
+        retained.remove(&semver::Version::parse(version).expect("validated release version"));
+    }
+
+    pub(crate) fn remove(&mut self, id: &str) {
+        self.retained.remove(id);
+        self.failures.remove(id);
+        self.apps.remove(id);
+        self.libs.remove(id);
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -74,6 +231,7 @@ impl LoadFailure {
 }
 
 impl PackageFailures {
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.libs.is_empty() && self.apps.is_empty()
     }
@@ -125,6 +283,7 @@ pub struct WasmRuntime {
     engine: Engine,
     linker: Linker<StoreData>,
     _epoch_shutdown: std::sync::mpsc::Sender<()>,
+    volumes: host::db::Pools,
 }
 
 pub(crate) struct Lib {
@@ -144,7 +303,7 @@ pub(crate) struct Lib {
 struct StoreData {
     identity: host::bindings::pishoo::host::identity::Context,
     namespace: String,
-    database: Option<Arc<host::db::Pool>>,
+    admission: Arc<Admission>,
     transactions: Arc<tokio::sync::Semaphore>,
     files: Option<Arc<host::files::Storage>>,
     file_handles: Arc<tokio::sync::Semaphore>,
@@ -157,11 +316,33 @@ struct StoreData {
     remote: Option<dhttp::RemoteAuthority>,
 }
 
+impl Lib {
+    fn matches_registration(
+        &self,
+        entry: &serde_json::Value,
+        fingerprint: FileFingerprint,
+        dependencies: &HashMap<String, (String, String)>,
+    ) -> bool {
+        !self.stream_retired.is_cancelled()
+            && self.fingerprint == Some(fingerprint)
+            && self.openapi.info.version == entry["version"]
+            && self.author_owner_hash.as_deref() == entry["author_owner_hash"].as_str()
+            && &self.dependencies == dependencies
+    }
+
+    fn admit(&self, tasks: &TaskTracker) -> Result<Arc<Admission>> {
+        if tasks.is_closed() {
+            return Err(Error::Denied);
+        }
+        self.database.admit(tasks).ok_or_else(package_unavailable)
+    }
+}
+
 pub(crate) struct Invocation {
     lib: Arc<Lib>,
     local: dhttp::LocalAuthority,
     remote: Option<dhttp::RemoteAuthority>,
-    tasks: TaskTracker,
+    admission: Arc<Admission>,
     outgoing: Outgoing,
 }
 
@@ -179,12 +360,31 @@ pub(crate) enum Outgoing {
     },
 }
 
+// Capture every volume under the publication lock, then close idle
+// connections and wait without holding the lock or counting maintenance as
+// another guest. A deadline leaves unfinished executions owning their Store.
+pub(crate) struct Shutdown {
+    tasks: TaskTracker,
+    volumes: Vec<host::db::Pause>,
+}
+
+impl Shutdown {
+    pub(crate) async fn wait(self) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(15), async move {
+            let _exclusive =
+                futures::future::join_all(self.volumes.into_iter().map(host::db::Pause::drain))
+                    .await;
+            self.tasks.wait().await;
+        })
+        .await
+        .map_err(|_| Error::ShutdownDeadline)
+    }
+}
+
 impl Sandbox {
     pub(crate) fn new(runtime: Arc<WasmRuntime>) -> Self {
         Self {
-            libs: HashMap::new(),
-            apps: HashMap::new(),
-            failures: PackageFailures::default(),
+            packages: Arc::default(),
             runtime,
             tasks: TaskTracker::new(),
         }
@@ -192,21 +392,20 @@ impl Sandbox {
 
     /// Close WASM task tracking and discard the published Lib set.
     /// Server separately clears the HTTP router.
-    pub(crate) fn close(&mut self) {
-        for lib in self.libs.values() {
-            lib.stream_retired.cancel();
-        }
+    pub(crate) fn close(&mut self) -> Shutdown {
         self.tasks.close();
-        self.libs.clear();
-        self.apps.clear();
-        self.failures = PackageFailures::default();
-    }
-
-    /// A timeout leaves unfinished executions owning their Store.
-    pub(crate) async fn wait(tasks: TaskTracker) -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(15), tasks.wait())
-            .await
-            .map_err(|_| Error::ShutdownDeadline)
+        let volumes = self
+            .all_libs()
+            .filter_map(|lib| {
+                lib.stream_retired.cancel();
+                lib.database.pause()
+            })
+            .collect();
+        self.packages = Arc::default();
+        Shutdown {
+            tasks: self.tasks.clone(),
+            volumes,
+        }
     }
 
     pub(crate) fn load_libs(&mut self, profile: &IdentityProfile) -> Result<()> {
@@ -227,39 +426,30 @@ impl Sandbox {
         profile: &IdentityProfile,
         refresh: bool,
     ) -> Result<()> {
-        let snapshot = {
-            let current = sandbox.read().unwrap();
-            Self {
-                libs: current.libs.clone(),
-                apps: current.apps.clone(),
-                failures: current.failures.clone(),
-                runtime: current.runtime.clone(),
-                tasks: current.tasks.clone(),
-            }
-        };
-        let packages = snapshot.prepare_packages(profile, refresh)?;
-        let mut current = sandbox.write().unwrap();
-        // An install or removal can publish while components compile. Its
-        // result is newer than the snapshot and takes precedence.
-        if !current.tasks.is_closed()
-            && current.libs.len() == snapshot.libs.len()
-            && current.apps.len() == snapshot.apps.len()
-            && current.failures == snapshot.failures
-            && current.libs.iter().all(|(id, lib)| {
-                snapshot
-                    .libs
-                    .get(id)
-                    .is_some_and(|old| Arc::ptr_eq(lib, old))
-            })
-            && current.apps.iter().all(|(id, (version, dir))| {
-                snapshot.apps.get(id).is_some_and(|(old_version, old_dir)| {
-                    old_version == version && Arc::ptr_eq(dir, old_dir)
-                })
-            })
-        {
-            current.replace_packages(packages);
+        let snapshot = sandbox.read().unwrap().clone();
+        if snapshot.tasks.is_closed() {
+            return Ok(());
         }
+        let packages = snapshot.prepare_packages(profile, refresh)?;
+        sandbox
+            .write()
+            .unwrap()
+            .publish_refresh(&snapshot.packages, packages);
         Ok(())
+    }
+
+    fn publish_refresh(&mut self, base: &Arc<RuntimePackages>, packages: RuntimePackages) {
+        // A later install, removal or refresh wins even if it restored the
+        // same identifiers. Do not cancel streams from a discarded snapshot.
+        if Arc::ptr_eq(&self.packages, base) {
+            self.replace_packages(packages);
+        }
+    }
+
+    pub(crate) fn update_packages(&mut self, edit: impl FnOnce(&mut RuntimePackages)) {
+        let mut next = (*self.packages).clone();
+        edit(&mut next);
+        self.replace_packages(next);
     }
 
     fn prepare_packages(
@@ -268,22 +458,21 @@ impl Sandbox {
         refresh: bool,
     ) -> Result<RuntimePackages> {
         let root = identity_lock(profile, rustix::fs::FlockOperation::LockShared)?;
-        let registrations = crate::package::installed_packages(profile, None)?;
+        let registrations = crate::package::release_snapshot(profile)?;
+        let mut retained = HashMap::<String, BTreeMap<semver::Version, ReleaseSlot>>::new();
         let mut libs = HashMap::new();
         let mut apps = HashMap::new();
         let mut mounts = std::collections::HashSet::new();
         let mut routes = BTreeMap::new();
         let mut failures = PackageFailures::default();
-        let mut entries = registrations.as_array().unwrap().iter().collect::<Vec<_>>();
-        let releases = entries
-            .iter()
-            .map(|entry| {
-                (
-                    entry["id"].as_str().unwrap(),
-                    entry["version"].as_str().unwrap(),
-                )
-            })
-            .collect::<HashMap<_, _>>();
+        let mut entries = registrations.iter().collect::<Vec<_>>();
+        let mut releases = HashMap::<&str, Vec<&str>>::new();
+        for entry in &entries {
+            releases
+                .entry(entry["id"].as_str().unwrap())
+                .or_default()
+                .push(entry["version"].as_str().unwrap());
+        }
         // When repairing resources on disk, newly loaded routes must preserve
         // the providers that were already serving the identity.
         entries.sort_by_key(|entry| {
@@ -302,17 +491,30 @@ impl Sandbox {
                     "invalid installed package name".into(),
                 ));
             }
+            let mut slot = ReleaseSlot::default();
+            let primary = releases[id][0] == version;
             let dependencies = runtime_dependencies(entry);
             let unavailable = dependencies
                 .iter()
                 .filter(|(_, (provider, expected))| {
-                    releases.get(provider.as_str()).copied() != Some(expected.as_str())
+                    releases.get(provider.as_str()).is_none_or(|available| {
+                        !available
+                            .iter()
+                            .any(|actual| crate::package::satisfies(actual, expected))
+                    })
                 })
                 .min_by_key(|(name, _)| *name);
             let dependency_error = || -> Result<()> {
+                crate::package::check_host(entry.get("pishoo_version"))?;
+                if !crate::package::release_version(version) {
+                    return Err(Error::InvalidConfig(format!(
+                        "invalid registered version {version} for {id}"
+                    )));
+                }
                 if let Some((_, (provider, expected))) = unavailable {
                     let actual = releases
                         .get(provider.as_str())
+                        .and_then(|v| v.first())
                         .copied()
                         .unwrap_or("<missing>");
                     return Err(Error::InvalidConfig(format!(
@@ -327,14 +529,22 @@ impl Sandbox {
                 });
                 match loaded {
                     Ok(lib) => {
-                        libs.insert(id.to_owned(), lib);
+                        if primary {
+                            libs.insert(id.to_owned(), lib);
+                        } else {
+                            slot.lib = Some(lib);
+                        }
                     }
                     Err(error) => {
                         let mut failure = LoadFailure::record(profile, id, version, error);
                         if standard_author(id) {
                             failure.standard_paths = self.standard_paths(&root, id, entry);
                         }
-                        failures.libs.insert(id.to_owned(), failure);
+                        if primary {
+                            failures.libs.insert(id.to_owned(), failure);
+                        } else {
+                            slot.lib_failure = Some(failure);
+                        }
                     }
                 }
             }
@@ -343,7 +553,7 @@ impl Sandbox {
                 let loaded = dependency_error()
                     .and_then(|()| self.registered_app(&root, id, entry))
                     .and_then(|directory| {
-                        if !mounts.insert(mount) {
+                        if primary && !mounts.insert(mount) {
                             return Err(Error::InvalidConfig(format!(
                                 "duplicate App mount /app/{mount}"
                             )));
@@ -352,18 +562,31 @@ impl Sandbox {
                     });
                 match loaded {
                     Ok(directory) => {
-                        apps.insert(id.to_owned(), (version.to_owned(), directory));
+                        let app = (version.to_owned(), directory);
+                        if primary {
+                            apps.insert(id.to_owned(), app);
+                        } else {
+                            slot.app = Some(app);
+                        }
                     }
                     Err(error) => {
-                        failures.apps.insert(
-                            id.to_owned(),
-                            LoadFailure::record(profile, id, version, error),
-                        );
+                        let failure = LoadFailure::record(profile, id, version, error);
+                        if primary {
+                            failures.apps.insert(id.to_owned(), failure);
+                        } else {
+                            slot.app_failure = Some(failure);
+                        }
                     }
                 }
             }
+            if !primary {
+                let key = semver::Version::parse(version)
+                    .map_err(|_| Error::InvalidConfig("invalid retained version".into()))?;
+                retained.entry(id.to_owned()).or_default().insert(key, slot);
+            }
         }
         Ok(RuntimePackages {
+            retained,
             libs,
             apps,
             failures,
@@ -401,22 +624,75 @@ impl Sandbox {
             .unwrap_or_default()
     }
 
-    fn replace_packages(
-        &mut self,
-        RuntimePackages {
-            libs,
-            apps,
-            failures,
-        }: RuntimePackages,
-    ) {
-        for (id, lib) in &self.libs {
-            if libs.get(id).is_none_or(|next| !Arc::ptr_eq(lib, next)) {
+    pub(crate) fn replace_packages(&mut self, next: RuntimePackages) {
+        if self.tasks.is_closed() {
+            return;
+        }
+        for lib in self.all_libs() {
+            if next
+                .lib_at(&lib.id, &lib.openapi.info.version)
+                .is_none_or(|new| !Arc::ptr_eq(lib, new))
+            {
                 lib.stream_retired.cancel();
             }
         }
-        self.libs = libs;
-        self.apps = apps;
-        self.failures = failures;
+        self.packages = Arc::new(next);
+    }
+
+    // Reuse requires the loaded instance, the live files and the registration
+    // to agree. A successful refresh may have replaced all three since planning.
+    pub(crate) fn release_ready(
+        &self,
+        root: &std::fs::File,
+        entry: &serde_json::Value,
+    ) -> Result<bool> {
+        match self.check_release_files(root, entry) {
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(Error::RouteNotFound) => Ok(false),
+            result => result,
+        }
+    }
+
+    fn check_release_files(&self, root: &std::fs::File, entry: &serde_json::Value) -> Result<bool> {
+        crate::package::check_host(entry.get("pishoo_version"))?;
+        let id = entry["id"]
+            .as_str()
+            .ok_or_else(|| Error::InvalidConfig("missing package identity".into()))?;
+        let version = entry["version"]
+            .as_str()
+            .ok_or_else(|| Error::InvalidConfig("missing package version".into()))?;
+        if self.failures.contains(id, version) {
+            return Ok(false);
+        }
+        if entry["has_lib"] == true {
+            let Some(lib) = self.lib_at(id, version) else {
+                return Ok(false);
+            };
+            let dir = resource_directory(root, "lib", false)?;
+            let fingerprint = registered_wasm_fingerprint(&dir, id, entry)?;
+            if !lib.matches_registration(entry, fingerprint, &runtime_dependencies(entry)) {
+                return Ok(false);
+            }
+        }
+        if entry["has_app"] == true {
+            let Some((loaded, dir)) = self
+                .apps
+                .get(id)
+                .filter(|a| a.0 == version)
+                .or_else(|| self.retained_slot(id, version)?.app.as_ref())
+            else {
+                return Ok(false);
+            };
+            let apps = resource_directory(root, "app", false)?;
+            let stat = dir.metadata()?;
+            if loaded != version
+                || registered_app_inode(&apps, id, entry)? != (stat.dev(), stat.ino())
+            {
+                return Ok(false);
+            }
+            app_file(dir, "index.html")?;
+        }
+        Ok(true)
     }
 
     fn registered_lib(
@@ -434,11 +710,8 @@ impl Sandbox {
         let subject = entry["author_owner_hash"].as_str();
         let dependencies = runtime_dependencies(entry);
         if refresh
-            && let Some(lib) = self.libs.get(id)
-            && lib.fingerprint == Some(fingerprint)
-            && lib.openapi.info.version == version
-            && lib.author_owner_hash.as_deref() == subject
-            && lib.dependencies == dependencies
+            && let Some(lib) = self.lib_at(id, version)
+            && lib.matches_registration(entry, fingerprint, &dependencies)
         {
             crate::package::install::register_routes(routes, id, &lib.openapi)?;
             return Ok(lib.clone());
@@ -449,17 +722,16 @@ impl Sandbox {
         let bytes = read_runtime_wasm(file)?;
         let compiled = self.runtime.compile_lib(id, &bytes)?;
         compiled.check_version(id, version)?;
-        crate::package::install::register_routes(routes, id, &compiled.openapi)?;
+        let mut proposed = routes.clone();
+        crate::package::install::register_routes(&mut proposed, id, &compiled.openapi)?;
         let loaded = Lib::load_precompiled(
             self.runtime.clone(),
             id.to_owned(),
             compiled,
             &lib_data_path(profile, id),
         );
-        if loaded.is_err() {
-            routes.retain(|_, owner| owner != id);
-        }
         let mut lib = loaded?;
+        *routes = proposed;
         lib.author_owner_hash = subject.map(str::to_owned);
         lib.dependencies = dependencies;
         lib.fingerprint = Some(fingerprint);
@@ -505,12 +777,12 @@ impl Sandbox {
         request: http::Request<axum::body::Body>,
         fallback: impl AsyncFnOnce(http::Request<axum::body::Body>) -> axum::response::Response,
     ) -> axum::response::Response {
-        let (selected, tasks) = {
+        let selected = {
             let sandbox = sandbox.read().unwrap();
-            (
-                select_library(&sandbox, &endpoint, &request),
-                sandbox.tasks.clone(),
-            )
+            select_library(&sandbox, &request).and_then(|selection| {
+                let admission = selection.lib.admit(&sandbox.tasks)?;
+                Ok((selection, admission))
+            })
         };
         if matches!(selected, Err(Error::RouteNotFound))
             && !crate::routes::reserved(request.uri().path())
@@ -518,41 +790,20 @@ impl Sandbox {
             return fallback(request).await;
         }
         let result: Result<axum::response::Response> = async {
-            let (lib, path) = selected?;
+            let (selection, admission) = selected?;
+            let lib = selection.lib;
+            let path = selection.path;
             let version = lib.openapi.info.version.clone();
-            #[cfg(not(feature = "compat-wire"))]
-            let legacy = false;
-            #[cfg(feature = "compat-wire")]
-            let legacy =
-                crate::compat::provider(request.method(), &path) == Some(package_name(&lib.id));
-            if request.uri().path().starts_with("/std/") && !legacy {
-                let paths = lib.openapi.paths.as_ref().unwrap();
-                let methods = paths
-                    .get(&path)
-                    .or_else(|| {
-                        paths
-                            .iter()
-                            .filter(|(pattern, _)| crate::package::api_path_matches(pattern, &path))
-                            .min_by_key(|(pattern, _)| {
-                                pattern.bytes().filter(|b| *b == b'{').count()
-                            })
-                            .map(|(_, item)| item)
-                    })
-                    .ok_or(Error::RouteNotFound)?
-                    .methods()
-                    .into_iter()
-                    .map(|(method, _)| method.as_str().to_owned())
-                    .collect::<Vec<_>>();
-                if !methods
-                    .iter()
-                    .any(|method| method == request.method().as_str())
-                {
-                    let mut response = crate::error::respond(Error::MethodNotAllowed);
+            if let Some(allow) = selection.allow {
+                let mut response = crate::error::respond(Error::MethodNotAllowed);
+                response
+                    .headers_mut()
+                    .insert(http::header::ALLOW, allow.parse().unwrap());
+                return Ok(if cfg!(feature = "multi-version") {
                     response
-                        .headers_mut()
-                        .insert(http::header::ALLOW, methods.join(", ").parse().unwrap());
-                    return Ok(version_response(response, &version));
-                }
+                } else {
+                    version_response(response, &version)
+                });
             }
             let handshake = request
                 .extensions()
@@ -570,11 +821,11 @@ impl Sandbox {
                         })
                 })
                 .ok_or(Error::MissingHandshake)?;
-            let invocation = Invocation::new(
+            let invocation = Invocation::admitted(
                 lib,
                 endpoint.clone(),
                 &handshake,
-                tasks,
+                admission,
                 Outgoing::Granted {
                     profile: request.extensions().get::<IdentityProfile>().cloned(),
                     source: None,
@@ -702,214 +953,6 @@ fn package_unavailable() -> Error {
 fn standard_author(id: &str) -> bool {
     id.split_once('/')
         .is_some_and(|(author, _)| crate::package::is_standard_author(author))
-}
-
-fn package_prefix(tail: &str, prefix: &str) -> bool {
-    tail.strip_prefix(prefix)
-        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
-}
-
-pub(crate) fn requested_version(request: &http::Request<axum::body::Body>) -> Result<Option<&str>> {
-    let mut values = request.headers().get_all("pishoo-package-version").iter();
-    let Some(value) = values.next() else {
-        return Ok(None);
-    };
-    let version = value.to_str().map_err(|_| Error::PackagePolicy {
-        code: "invalid_package_version",
-        status: http::StatusCode::BAD_REQUEST,
-    })?;
-    if values.next().is_some() || !crate::package::release_version(version) {
-        return Err(Error::PackagePolicy {
-            code: "invalid_package_version",
-            status: http::StatusCode::BAD_REQUEST,
-        });
-    }
-    Ok(Some(version))
-}
-
-pub(crate) fn select_library(
-    sandbox: &Sandbox,
-    _endpoint: &dhttp::Endpoint,
-    request: &http::Request<axum::body::Body>,
-) -> Result<(Arc<Lib>, String)> {
-    let path = request.uri().path();
-    let standard = path.starts_with("/std/");
-    let standard_path = path.strip_prefix("/std").unwrap_or(path);
-    let legacy_provider: Option<&str> = None;
-    #[cfg(feature = "compat-wire")]
-    let legacy_provider =
-        crate::compat::provider(request.method(), standard_path).or(legacy_provider);
-    let tail = path.trim_start_matches('/');
-    let source = request.extensions().get::<Arc<Lib>>();
-    let candidates = sandbox
-        .libs
-        .iter()
-        .map(|(id, lib)| (id.as_str(), lib))
-        .chain(source.into_iter().map(|lib| (lib.id.as_str(), lib)));
-    let mut providers = std::collections::BTreeSet::new();
-    for (id, lib) in candidates {
-        let matches = if standard {
-            standard_author(id)
-                && (legacy_provider == Some(package_name(id))
-                    || lib.openapi.paths.as_ref().is_some_and(|paths| {
-                        paths
-                            .keys()
-                            .any(|pattern| crate::package::api_path_matches(pattern, standard_path))
-                    }))
-        } else {
-            !standard_author(id) && package_prefix(tail, package_name(id))
-        };
-        if matches {
-            providers.insert(id.to_owned());
-        }
-    }
-    if standard
-        && providers.is_empty()
-        && !crate::routes::reserved_standard_path(standard_path)
-        && sandbox.failures.libs.iter().any(|(id, failure)| {
-            standard_author(id)
-                && (legacy_provider == Some(package_name(id))
-                    || failure
-                        .standard_paths
-                        .iter()
-                        .any(|pattern| crate::package::api_path_matches(pattern, standard_path))
-                    || package_prefix(tail, package_name(id)))
-        })
-    {
-        return Err(package_unavailable());
-    }
-    if !standard && !crate::routes::reserved(path) {
-        for id in sandbox
-            .failures
-            .libs
-            .keys()
-            .filter(|id| !standard_author(id))
-        {
-            if package_prefix(tail, package_name(id)) {
-                providers.insert(id.clone());
-            }
-        }
-    }
-    let requested = if standard || !providers.is_empty() {
-        requested_version(request)?
-    } else {
-        None
-    };
-    let id = if standard {
-        if providers.len() > 1 {
-            return Err(Error::PackagePolicy {
-                code: "route_conflict",
-                status: http::StatusCode::CONFLICT,
-            });
-        }
-        providers.into_iter().next()
-    } else {
-        providers
-            .into_iter()
-            .max_by_key(|id| package_name(id).len())
-    }
-    .ok_or(Error::RouteNotFound)?;
-    let dependency = source.and_then(|lib| lib.dependencies.get(package_name(&id)));
-    let self_call = source.filter(|lib| lib.id == id);
-    if self_call.is_none() && sandbox.failures.libs.contains_key(&id) {
-        return Err(package_unavailable());
-    }
-    let bound_version = self_call
-        .map(|lib| lib.openapi.info.version.as_str())
-        .or_else(|| dependency.map(|(_, version)| version.as_str()));
-    if dependency.is_some_and(|(provider, _)| provider != &id) && self_call.is_none() {
-        return Err(Error::PackagePolicy {
-            code: "package_version_unavailable",
-            status: http::StatusCode::NOT_ACCEPTABLE,
-        });
-    }
-    if requested
-        .zip(bound_version)
-        .is_some_and(|(request, bound)| request != bound)
-    {
-        return Err(Error::PackagePolicy {
-            code: "dependency_version_conflict",
-            status: http::StatusCode::CONFLICT,
-        });
-    }
-    let version = bound_version.or(requested);
-    let lib = if let Some(lib) = self_call {
-        lib
-    } else if let Some(version) = version {
-        sandbox
-            .libs
-            .get(&id)
-            .filter(|lib| lib.openapi.info.version == version)
-            .ok_or(Error::PackagePolicy {
-                code: "package_version_unavailable",
-                status: http::StatusCode::NOT_ACCEPTABLE,
-            })?
-    } else {
-        sandbox.libs.get(&id).ok_or(Error::PackagePolicy {
-            code: "package_inactive",
-            status: http::StatusCode::SERVICE_UNAVAILABLE,
-        })?
-    };
-    if request
-        .extensions()
-        .get::<AuthorizedProvider>()
-        .is_some_and(|checked| !Arc::ptr_eq(&checked.0, lib))
-    {
-        return Err(Error::PackagePolicy {
-            code: "package_changed_during_authorization",
-            status: http::StatusCode::CONFLICT,
-        });
-    }
-    let lib = Arc::clone(lib);
-    let path = if standard {
-        if legacy_provider.is_none()
-            && !lib.openapi.paths.as_ref().is_some_and(|paths| {
-                paths
-                    .keys()
-                    .any(|pattern| crate::package::api_path_matches(pattern, standard_path))
-            })
-        {
-            return Err(Error::RouteNotFound);
-        }
-        standard_path.to_owned()
-    } else {
-        match tail
-            .strip_prefix(package_name(&id))
-            .ok_or(Error::RouteNotFound)?
-        {
-            "" => "/".to_owned(),
-            suffix => suffix.to_owned(),
-        }
-    };
-    Ok((lib, path))
-}
-
-pub(crate) fn version_response(
-    mut response: axum::response::Response,
-    version: &str,
-) -> axum::response::Response {
-    if let Ok(value) = http::HeaderValue::from_str(version) {
-        response
-            .headers_mut()
-            .insert("pishoo-package-version", value);
-    }
-    let varies = response
-        .headers()
-        .get_all(http::header::VARY)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .any(|value| {
-            value.split(',').any(|name| {
-                name.trim().eq_ignore_ascii_case("pishoo-package-version") || name.trim() == "*"
-            })
-        });
-    if !varies {
-        response.headers_mut().append(
-            http::header::VARY,
-            http::HeaderValue::from_static("Pishoo-Package-Version"),
-        );
-    }
-    response
 }
 
 pub(crate) fn app_response(

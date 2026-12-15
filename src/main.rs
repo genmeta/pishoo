@@ -143,9 +143,16 @@ fn dev_install(args: &[std::ffi::OsString]) -> Result<(), pishoo::Error> {
             name: String,
             author: String,
             version: String,
+            #[serde(default, deserialize_with = "minimum_version")]
+            pishoo_version: Option<String>,
             wasm: Option<std::path::PathBuf>,
             app: Option<std::path::PathBuf>,
             dependencies: Vec<Dependency>,
+        }
+        fn minimum_version<'de, D: serde::Deserializer<'de>>(
+            input: D,
+        ) -> Result<Option<String>, D::Error> {
+            <String as serde::Deserialize>::deserialize(input).map(Some)
         }
         let packages: Vec<Package> =
             serde_json::from_slice(&std::fs::read(Path::new(manifest))?)
@@ -175,6 +182,7 @@ fn dev_install(args: &[std::ffi::OsString]) -> Result<(), pishoo::Error> {
                 name: &item.name,
                 author: &item.author,
                 version: &item.version,
+                pishoo_version: item.pishoo_version.as_deref(),
                 wasm: item.wasm.as_deref(),
                 app: item.app.as_deref(),
                 dependencies,
@@ -187,6 +195,7 @@ fn dev_install(args: &[std::ffi::OsString]) -> Result<(), pishoo::Error> {
         name: field("--name")?,
         author: field("--author")?,
         version: field("--version")?,
+        pishoo_version: None,
         wasm: fields.get("--wasm").map(Path::new),
         app: fields.get("--app").map(Path::new),
         dependencies: &dependencies,
