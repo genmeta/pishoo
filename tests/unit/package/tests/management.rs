@@ -77,7 +77,12 @@ fn install_checks_compatibility_and_preserves_loaded_versions_data_and_old_bytes
     );
     install_lib(&profile, "note", &component("2"), &runtime).unwrap();
     assert_eq!(
-        sandbox.libs["alice.dhttp.net/note"].openapi.info.version,
+        sandbox
+            .lib("alice.dhttp.net/note")
+            .unwrap()
+            .openapi
+            .info
+            .version,
         "1.0.0"
     );
     assert_eq!(
@@ -87,17 +92,22 @@ fn install_checks_compatibility_and_preserves_loaded_versions_data_and_old_bytes
     assert_eq!(std::fs::read_dir(profile.join("lib")).unwrap().count(), 1);
     remove_lib(&profile, "note").unwrap();
     remove_lib(&profile, "note").unwrap();
-    assert!(sandbox.libs.contains_key("alice.dhttp.net/note"));
+    assert!(sandbox.lib("alice.dhttp.net/note").is_some());
     assert_eq!(
         std::fs::read(profile.join(".volume/note/saved.db")).unwrap(),
         b"keep"
     );
     sandbox.load_libs(&profile).unwrap();
-    assert!(sandbox.libs.is_empty());
+    assert!(sandbox.libs_count() == 0);
     install_lib(&profile, "note", &component("3"), &runtime).unwrap();
     sandbox.load_libs(&profile).unwrap();
     assert_eq!(
-        sandbox.libs["alice.dhttp.net/note"].openapi.info.version,
+        sandbox
+            .lib("alice.dhttp.net/note")
+            .unwrap()
+            .openapi
+            .info
+            .version,
         "3.0.0"
     );
     assert_eq!(
@@ -128,8 +138,8 @@ fn disk_catalog_reports_invalid_components_and_rejects_layout_escapes() {
     std::os::unix::fs::symlink(outside.join("content"), &target).unwrap();
     let mut sandbox = Sandbox::new(Arc::new(runtime));
     sandbox.load_libs(&profile).unwrap();
-    assert!(sandbox.libs.is_empty());
-    assert!(sandbox.failures.contains("alice.dhttp.net/note", "1.0.0"));
+    assert!(sandbox.libs_count() == 0);
+    assert!(sandbox.failed("alice.dhttp.net/note", "1.0.0"));
     assert_eq!(
         std::fs::read(outside.join("content")).unwrap(),
         b"do not change"
@@ -248,8 +258,8 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
         sandbox
             .read()
             .unwrap()
-            .libs
-            .contains_key("alice.dhttp.net/note")
+            .lib("alice.dhttp.net/note")
+            .is_some()
     );
     let response = router
         .clone()
@@ -361,7 +371,7 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
         router.clone().oneshot(removal).await.unwrap().status(),
         StatusCode::NO_CONTENT
     );
-    assert!(sandbox.read().unwrap().libs.is_empty());
+    assert!(sandbox.read().unwrap().libs_count() == 0);
     assert_eq!(
         std::fs::read(profile.join(".volume/note/keep.db")).unwrap(),
         b"keep"
@@ -588,7 +598,7 @@ async fn another_authors_same_name_install_preserves_legacy_data_before_store_re
 
     let mut loaded = Sandbox::new(runtime.clone());
     loaded.load_libs(&profile).unwrap();
-    let original = loaded.libs[id].clone();
+    let original = loaded.lib(id).unwrap().clone();
     assert!(!profile.join("db/note").exists());
     let sandbox = Arc::new(RwLock::new(loaded));
     let router = pkg_management_router(profile.clone(), endpoint(), sandbox.clone());
@@ -615,7 +625,10 @@ async fn another_authors_same_name_install_preserves_legacy_data_before_store_re
         .unwrap();
     assert!(String::from_utf8_lossy(&error).contains("another author"));
     assert!(!profile.join("db/note").exists());
-    assert!(Arc::ptr_eq(&original, &sandbox.read().unwrap().libs[id]));
+    assert!(Arc::ptr_eq(
+        &original,
+        sandbox.read().unwrap().lib(id).unwrap()
+    ));
     assert_eq!(
         installed_libs(&profile, Some(id)).unwrap()["version"],
         "1.0.0"
@@ -623,7 +636,7 @@ async fn another_authors_same_name_install_preserves_legacy_data_before_store_re
 
     let mut restarted = Sandbox::new(runtime);
     restarted.load_libs(&profile).unwrap();
-    assert_eq!(restarted.libs[id].openapi.info.version, "1.0.0");
+    assert_eq!(restarted.lib(id).unwrap().openapi.info.version, "1.0.0");
     assert!(!profile.join("db/note").exists());
     assert_eq!(
         std::fs::read(legacy.join("keep.db")).unwrap(),
@@ -633,4 +646,51 @@ async fn another_authors_same_name_install_preserves_legacy_data_before_store_re
         std::fs::metadata(legacy.join("keep.db")).unwrap().ino(),
         data_inode
     );
+}
+
+#[tokio::test]
+async fn package_list_announces_host_and_identity_capabilities_separately() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = profile(root.path());
+    let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
+        WasmRuntime::new().unwrap(),
+    ))));
+    let router = pkg_management_router(profile.clone(), endpoint(), sandbox);
+    for opt_in in [false, true] {
+        if opt_in {
+            crate::configure(&profile, None, true).unwrap();
+        }
+        let response = router
+            .clone()
+            .oneshot(request(Method::GET, "/std/sys/pkg/list", AxumBody::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["supported-versions"], "v1");
+        let declared = response
+            .headers()
+            .get("pishoo-capabilities")
+            .map(|v| v.to_str().unwrap());
+        assert_eq!(
+            declared,
+            cfg!(feature = "multi-version").then_some(if opt_in {
+                "accept-version, package-releases"
+            } else {
+                "accept-version"
+            })
+        );
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 16)
+                .await
+                .unwrap(),
+            "[]"
+        );
+        let mut denied = request(Method::GET, "/std/sys/pkg/list", AxumBody::empty());
+        denied
+            .headers_mut()
+            .insert("accept-versions", "v9".parse().unwrap());
+        let response = router.clone().oneshot(denied).await.unwrap();
+        assert_eq!(response.status(), 505);
+        assert!(!response.headers().contains_key("pishoo-capabilities"));
+    }
 }

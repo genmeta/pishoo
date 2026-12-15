@@ -1,7 +1,7 @@
 //! Release identities stay concrete. Host requirements and dependency edges use distinct defaults.
 use semver::{Version, VersionReq};
 
-pub(super) fn release(raw: &str) -> Option<Version> {
+pub(crate) fn release(raw: &str) -> Option<Version> {
     let version = Version::parse(raw).ok()?;
     (version.pre.is_empty() && version.build.is_empty()).then_some(version)
 }
@@ -13,14 +13,10 @@ pub(crate) fn release_version(raw: &str) -> bool {
 // A bare host version is an inclusive minimum. Dependency pins follow a
 // different grammar. Keep the original manifest text for signature checks.
 pub(super) fn host_requirement(raw: &str) -> Option<(semver::Version, semver::VersionReq)> {
-    fn stable(text: &str) -> Option<semver::Version> {
-        let v = semver::Version::parse(text).ok()?;
-        (v.pre.is_empty() && v.build.is_empty()).then_some(v)
-    }
     let (base, expression) = if let Some(range) = raw.strip_prefix(">=") {
         if let Some((start, end)) = range.split_once(',') {
-            let lo = stable(start.trim_matches(' '))?;
-            let hi = stable(
+            let lo = release(start.trim_matches(' '))?;
+            let hi = release(
                 end.trim_start_matches(' ')
                     .strip_prefix('<')?
                     .trim_start_matches(' '),
@@ -31,13 +27,13 @@ pub(super) fn host_requirement(raw: &str) -> Option<(semver::Version, semver::Ve
             let expr = format!(">={lo}, <{hi}");
             (lo, expr)
         } else {
-            let lo = stable(range.trim_start_matches(' '))?;
+            let lo = release(range.trim_start_matches(' '))?;
             (lo.clone(), format!(">={lo}"))
         }
     } else if let Some(base) = raw.strip_prefix(['^', '=']) {
-        (stable(base)?, raw.to_owned())
+        (release(base)?, raw.to_owned())
     } else {
-        (stable(raw)?, format!(">={raw}"))
+        (release(raw)?, format!(">={raw}"))
     };
     Some((base, semver::VersionReq::parse(&expression).ok()?))
 }
@@ -67,7 +63,7 @@ impl Requirement {
         release(actual).is_some_and(|version| self.accepts(&version))
     }
 
-    fn accepts(&self, version: &Version) -> bool {
+    pub(super) fn accepts(&self, version: &Version) -> bool {
         match self {
             Self::Exact(expected) => version == expected,
             Self::Range(range) => range.matches(version),

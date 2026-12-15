@@ -29,7 +29,7 @@ struct Group<'a> {
 // only for a mounted front end of this exact loaded package.
 fn declared_groups(sandbox: &crate::sandbox::Sandbox) -> BTreeMap<(&str, &str), Group<'_>> {
     let mut groups = BTreeMap::new();
-    for lib in sandbox.libs.values() {
+    for lib in sandbox.default_libs() {
         let spec = &lib.openapi;
         let Some(declared) = spec
             .extensions
@@ -52,8 +52,8 @@ fn declared_groups(sandbox: &crate::sandbox::Sandbox) -> BTreeMap<(&str, &str), 
             let mut endpoints = BTreeMap::new();
             if group["app"] == true
                 && sandbox
-                    .apps
-                    .get(id)
+                    .active(id)
+                    .and_then(|slot| slot.app.as_ref())
                     .is_some_and(|(version, _)| version == &spec.info.version)
             {
                 endpoints.insert(

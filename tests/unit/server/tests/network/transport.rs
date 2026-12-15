@@ -26,8 +26,8 @@ fn transport_fixtures(server: &Server) {
         &server.profile.join(".volume/echo"),
     )
     .unwrap();
-    sandbox.libs.insert(id, Arc::new(echo));
-    sandbox.apps.insert(
+    sandbox.insert_lib(id, Arc::new(echo));
+    sandbox.insert_app(
         format!("{}/transfer", server.name()),
         (
             "1.0.0".into(),

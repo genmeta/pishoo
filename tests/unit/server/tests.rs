@@ -321,7 +321,7 @@ async fn failed_ocsp_refresh_preserves_loaded_credentials_and_cache() {
         std::fs::read(server.profile.ocsp_path()).unwrap(),
         b"existing cache"
     );
-    assert!(!server.sandbox.read().unwrap().libs.is_empty());
+    assert!(server.sandbox.read().unwrap().libs_count() != 0);
     server.close().await.unwrap();
 }
 
@@ -737,8 +737,8 @@ async fn close_releases_packages_and_execution_resources() {
     let mut server = server(root.path()).await;
     server.close().await.unwrap();
     let sandbox = server.sandbox.read().unwrap();
-    assert!(sandbox.libs.is_empty());
-    assert!(sandbox.apps.is_empty());
+    assert!(sandbox.libs_count() == 0);
+    assert!(sandbox.apps_count() == 0);
     assert!(sandbox.tasks.is_closed());
     assert!(server.listener.is_none());
     assert!(server.publisher.is_none());
@@ -755,8 +755,8 @@ async fn lib_root_symlink_does_not_grant_a_foreign_directory() {
     std::os::unix::fs::symlink(server.profile.join("real-lib"), &path).unwrap();
     let mut sandbox = server.sandbox.write().unwrap();
     sandbox.load_libs(&server.profile).unwrap();
-    assert!(sandbox.libs.is_empty());
-    assert!(sandbox.failures.contains("alice.dhttp.net/echo", "1.0.0"));
+    assert!(sandbox.libs_count() == 0);
+    assert!(sandbox.failed("alice.dhttp.net/echo", "1.0.0"));
 }
 
 #[tokio::test]
@@ -818,8 +818,7 @@ async fn live_scan_updates_proxies_preserves_invalid_config_and_disables_server(
         .sandbox
         .read()
         .unwrap()
-        .libs
-        .values()
+        .default_libs()
         .next()
         .unwrap()
         .clone();
@@ -878,8 +877,7 @@ async fn live_scan_updates_proxies_preserves_invalid_config_and_disables_server(
             .sandbox
             .read()
             .unwrap()
-            .libs
-            .values()
+            .default_libs()
             .next()
             .unwrap()
     ));

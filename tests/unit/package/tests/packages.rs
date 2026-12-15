@@ -365,7 +365,7 @@ fn expanded_app_loads_installed_public_files_without_revalidation_and_rejects_sy
     sandbox.load_libs(&profile).unwrap();
     assert_eq!(
         std::io::read_to_string(
-            crate::package::app_file(&sandbox.apps[id].1, "index.html").unwrap()
+            crate::package::app_file(&sandbox.app(id).unwrap().1, "index.html").unwrap()
         )
         .unwrap(),
         "modified page"
@@ -379,7 +379,7 @@ fn expanded_app_loads_installed_public_files_without_revalidation_and_rejects_sy
         std::fs::rename(&assets, &outside).unwrap();
         std::os::unix::fs::symlink(&outside, &assets).unwrap();
         sandbox.load_libs(&profile).unwrap();
-        assert!(crate::package::app_file(&sandbox.apps[id].1, "assets/app.js").is_err());
+        assert!(crate::package::app_file(&sandbox.app(id).unwrap().1, "assets/app.js").is_err());
         assert!(outside.join("app.js").is_file());
     }
 }
@@ -624,7 +624,7 @@ async fn frontend_updates_switch_directories_and_open_responses_survive_removal(
     {
         let mut sandbox = sandbox.write().unwrap();
         remove_app(&profile, id).unwrap();
-        sandbox.apps.remove(id);
+        sandbox.remove_app(id);
     }
     assert!(!profile.join("db").join(id).exists());
     assert_eq!(
@@ -726,8 +726,8 @@ fn backend_dependencies_are_multiple_pinned_persistent_and_allow_cycles() {
     .unwrap();
     // Preserving an exact edge must not silently bind it to a different version.
     sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.libs.len(), 2);
-    assert!(sandbox.failures.contains("alice.dhttp.net/parent", "1.0.0"));
+    assert_eq!(sandbox.libs_count(), 2);
+    assert!(sandbox.failed("alice.dhttp.net/parent", "1.0.0"));
     db.execute(
         "UPDATE package_dependency SET version='1.0.0' WHERE dependency_name='first'",
         [],
@@ -769,7 +769,7 @@ fn backend_dependencies_are_multiple_pinned_persistent_and_allow_cycles() {
     // Runtime bindings use exact identities and can represent cycles.
     sandbox.load_libs(&profile).unwrap();
     assert_eq!(
-        sandbox.libs["alice.dhttp.net/second"].dependencies["first"].1,
+        sandbox.lib("alice.dhttp.net/second").unwrap().dependencies["first"].1,
         "1.0.0"
     );
     db.execute(
@@ -1332,7 +1332,7 @@ fn package_catalog_uses_registration_without_a_payload_audit() {
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     db.execute("INSERT INTO package(name,author,version,meta_json,has_lib,has_app,installed_at,updated_at) VALUES('hello','alice.dhttp.net','1.0.0',json_object('title','Hello'),1,1,1,1)",[]).unwrap();
-    let value = installed_catalog(&profile, Some("hello")).unwrap();
+    let (value, _) = installed_catalog(&profile, Some("hello")).unwrap();
     assert_eq!(value["id"], "alice.dhttp.net/hello");
     assert_eq!(value["has_lib"], true);
     assert_eq!(value["has_app"], true);

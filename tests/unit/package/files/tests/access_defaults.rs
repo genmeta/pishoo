@@ -187,7 +187,7 @@ async fn package_upgrades_replace_apis_and_capabilities_without_changing_or_bloc
                 ("public".into(), "GET".into(), format!("{mount}/signature")),
             ]
         );
-        let loaded = &sandbox.libs[&id].openapi;
+        let loaded = &sandbox.lib(&id).unwrap().openapi;
         assert_eq!(loaded.info.version, "2.0.0");
         assert!(
             !loaded
@@ -215,7 +215,7 @@ async fn package_upgrades_replace_apis_and_capabilities_without_changing_or_bloc
                 0
             );
         }
-        assert_eq!(sandbox.libs[&id].openapi.info.version, "3.0.0");
+        assert_eq!(sandbox.lib(&id).unwrap().openapi.info.version, "3.0.0");
     }
 }
 
@@ -340,8 +340,8 @@ async fn fresh_install_and_cross_author_reinstall_preserve_path_rules_and_data()
         assert_eq!(std::fs::read(&data).unwrap(), b"retained business data");
 
         remove_package(&profile, &old_id).unwrap();
-        sandbox.libs.remove(&old_id);
-        sandbox.apps.remove(&old_id);
+        sandbox.remove_lib(&old_id);
+        sandbox.remove_app(&old_id);
         assert_eq!(rules(), before);
         assert!(!profile.join("app/profile").exists());
         assert_eq!(std::fs::read(&data).unwrap(), b"retained business data");
@@ -355,7 +355,7 @@ async fn fresh_install_and_cross_author_reinstall_preserve_path_rules_and_data()
             installed_packages(&profile, Some(&new_id)).unwrap()["author"],
             new_author
         );
-        assert!(sandbox.libs.contains_key(&new_id));
-        assert!(sandbox.apps.contains_key(&new_id));
+        assert!(sandbox.lib(&new_id).is_some());
+        assert!(sandbox.app(&new_id).is_some());
     }
 }

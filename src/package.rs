@@ -29,25 +29,33 @@ pub(crate) use format::PackageFiles;
 pub(crate) use format::read_package;
 #[cfg(test)]
 pub(crate) use format::{package_metadata, package_openapi};
-pub(crate) use manifest::{api_path_matches, api_paths_overlap};
+pub(crate) use manifest::{ComponentSource, api_path_matches, api_paths_overlap, embedded_openapi};
 pub use manifest::{validate_lib, validate_openapi};
+pub(crate) use plan::ReleaseGraph;
 #[cfg(feature = "multi-version")]
 pub(crate) use registry::checked_documents;
-pub(crate) use registry::{installed_packages, release_snapshot};
+#[cfg(test)]
+pub(crate) use registry::installed_packages;
+pub(crate) use registry::release_snapshot;
+#[cfg(test)]
 pub(crate) use store::install_store_package;
 #[cfg(test)]
 pub(crate) use store::{STORE_NAME, STORE_OWNER};
-pub(crate) use version::{release_version, satisfies};
+pub(crate) use version::{release, release_version, satisfies};
 #[cfg(test)]
 #[path = "../tests/common/package_files.rs"]
 mod fixture_files;
+#[cfg(test)]
+pub(crate) use fixture_files::remove_package;
 #[cfg(test)]
 pub(crate) use fixture_files::{
     disk_bytes, install_app, install_lib, install_package, installed_libs, lib_root, remove_app,
     remove_lib,
 };
-#[cfg(test)]
-pub(crate) use install::remove_package;
+
+pub(crate) fn conflict(code: &'static str) -> Error {
+    signing::policy(code, http::StatusCode::CONFLICT)
+}
 
 pub(crate) fn package_name(id: &str) -> &str {
     id.split_once('/')
@@ -161,12 +169,18 @@ pub(crate) fn runtime_dependencies(
         .collect()
 }
 
-fn installed_catalog(profile: &IdentityProfile, name: Option<&str>) -> Result<serde_json::Value> {
-    if let Some(name) = name {
-        let conn = crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        registry::package_document(&conn, name)
-    } else {
-        installed_packages(profile, None)
+fn installed_catalog(
+    profile: &IdentityProfile,
+    name: Option<&str>,
+) -> Result<(serde_json::Value, bool)> {
+    let mut db = crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = db.transaction()?;
+    match name {
+        Some(name) => Ok((registry::package_document(&tx, name)?, false)),
+        None => Ok((
+            registry::package_documents(&tx)?.into(),
+            crate::setup::multi_version(&tx)?,
+        )),
     }
 }
 
@@ -199,12 +213,7 @@ pub(crate) fn pkg_management_router(
                     }
                     response
                 });
-            response
-                .headers_mut()
-                .insert(http::header::CACHE_CONTROL, "no-store".parse().unwrap());
-            response
-                .headers_mut()
-                .insert("supported-versions", "v1".parse().unwrap());
+            crate::routes::management_headers(response.headers_mut());
             response
                 .headers_mut()
                 .insert("pishoo-version", env!("CARGO_PKG_VERSION").parse().unwrap());
@@ -225,19 +234,9 @@ async fn pkg_management_request(
     request: http::Request<axum::body::Body>,
 ) -> Result<axum::response::Response> {
     use axum::response::IntoResponse;
-    use http::{Method, StatusCode, header};
-    if request.headers().contains_key("accept-versions") {
-        let mut supported = false;
-        for value in request.headers().get_all("accept-versions") {
-            supported |= value
-                .to_str()
-                .map_err(|_| Error::BadRequest("invalid Accept-Versions".into()))?
-                .split(',')
-                .any(|v| v.trim() == "v1");
-        }
-        if !supported {
-            return Ok(StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response());
-        }
+    use http::{Method, StatusCode};
+    if !crate::routes::accepts_management(request.headers())? {
+        return Ok(StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response());
     }
     let path = request.uri().path();
     let method = request.method().clone();
@@ -282,153 +281,65 @@ async fn pkg_management_request(
         }
         crate::routes::require_owner(&endpoint, request.extensions().get())?;
     }
-    if reads_json
-        && !request
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-    {
-        return Ok(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response());
-    }
-    if request.headers().contains_key(header::TRAILER) {
-        return Err(Error::BadRequest(
-            "Lib management trailers are unsupported".into(),
-        ));
-    }
-    let bytes = match tokio::time::timeout(
-        Duration::from_secs(if reads_json { 15 } else { 120 }),
-        axum::body::to_bytes(request.into_body(), if reads_json { 64 * 1024 } else { 0 }),
-    )
-    .await
-    .map_err(|_| Error::Deadline)?
-    {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            use std::error::Error as _;
-            if error
-                .source()
-                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
-            {
-                return Ok(if reads_json {
-                    StatusCode::PAYLOAD_TOO_LARGE
-                } else {
-                    StatusCode::BAD_REQUEST
-                }
-                .into_response());
-            }
-            return Err(Error::BadRequest(
-                "failed to read management request body".into(),
-            ));
-        }
+    let timeout = Duration::from_secs(if reads_json { 15 } else { 120 });
+    let bytes = match crate::routes::management_body(request, reads_json, Some(timeout)).await {
+        Ok(body) => body,
+        Err(response) => return Ok(response),
     };
-    if batch_remove {
-        let (targets, scoped) = releases::parse(&bytes)?;
-        tokio::task::spawn_blocking(move || {
-            let mut sandbox = sandbox.write().unwrap();
-            if sandbox.tasks.is_closed() {
-                return Err(Error::Denied);
-            }
-            if scoped {
-                install::remove_targets(&profile, &targets, &mut sandbox)?;
-            } else {
-                let ids = targets.iter().map(|t| t.id.as_str()).collect::<Vec<_>>();
-                install::remove_packages(&profile, &ids)?;
-                sandbox.update_packages(|next| {
-                    for id in ids {
-                        next.remove(id);
-                    }
-                });
-            }
-            Ok::<_, Error>(())
-        })
-        .await??;
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
     if installing {
         let input: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|_| Error::BadRequest("invalid store installation JSON".into()))?;
-        let release = |value: &serde_json::Value| {
-            if value.as_object().is_none_or(|fields| {
-                fields
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "author" | "name" | "version"))
-            }) {
-                return Err(Error::BadRequest("invalid package release fields".into()));
-            }
-            let text = |key: &str| {
-                value[key]
-                    .as_str()
-                    .ok_or_else(|| Error::BadRequest(format!("missing or invalid {key}")))
-            };
-            let name = text("name")?;
-            valid_id(name)?;
-            if package_name(name) != name {
-                return Err(Error::BadRequest(
-                    "name must be a local package name".into(),
-                ));
-            }
-            let author = match value.get("author") {
-                None => "",
-                Some(_) => {
-                    let author = text("author")?;
-                    if crate::identity::normalize_name(author).as_deref() != Some(author) {
-                        return Err(Error::BadRequest("invalid author".into()));
-                    }
-                    author
-                }
-            };
-            Ok((
-                author.to_owned(),
-                name.to_owned(),
-                text("version")?.to_owned(),
-            ))
-        };
-        if input
+        let batch = input
             .as_object()
-            .is_some_and(|v| v.len() == 1 && v.contains_key("packages"))
-        {
-            let items = input["packages"]
+            .is_some_and(|o| o.len() == 1 && o.contains_key("packages"));
+        let items = if batch {
+            input["packages"]
                 .as_array()
-                .filter(|items| (1..=100).contains(&items.len()))
-                .ok_or_else(|| Error::BadRequest("packages requires 1 to 100 releases".into()))?;
-            let roots = items.iter().map(release).collect::<Result<Vec<_>>>()?;
-            let values =
-                store::install_store_packages(&profile, &endpoint, &roots, &sandbox).await?;
-            return Ok(axum::Json(serde_json::json!({"packages":values})).into_response());
-        }
-        let (author, name, version) = release(&input)?;
-        let value =
-            install_store_package(&profile, &endpoint, &author, &name, &version, &sandbox).await?;
-        return Ok(axum::Json(value).into_response());
+                .ok_or_else(|| Error::BadRequest("packages must be an array".into()))?
+                .as_slice()
+        } else {
+            std::slice::from_ref(&input)
+        };
+        let roots = items
+            .iter()
+            .map(releases::install_target)
+            .collect::<Result<Vec<_>>>()?;
+        let mut results =
+            store::install_store_packages(&profile, &endpoint, &roots, &sandbox).await?;
+        let body = if batch {
+            serde_json::json!({"packages":results})
+        } else {
+            results[0].take()
+        };
+        return Ok(axum::Json(body).into_response());
     }
     if matches!(method, Method::GET | Method::HEAD) {
         let detail = id.is_some();
-        let (mut value, loaded) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (value, releases) = tokio::task::spawn_blocking(move || -> Result<_> {
             let sandbox = sandbox.read().unwrap();
             if all_versions {
                 return Ok((
                     releases::detail(&profile, id.as_deref().unwrap(), &sandbox)?,
-                    None,
+                    false,
                 ));
             }
-            let mut value = installed_catalog(&profile, id.as_deref())?;
-            let loaded = if detail {
-                sandbox.failures.describe(&mut value);
-                sandbox.libs.get(value["id"].as_str().unwrap()).cloned()
+            let (mut value, releases) = installed_catalog(&profile, id.as_deref())?;
+            if detail {
+                sandbox.describe_release(&mut value);
+                if let Some(lib) = sandbox
+                    .active(value["id"].as_str().unwrap())
+                    .and_then(|slot| slot.lib.as_ref())
+                {
+                    describe_api(&mut value, &lib.openapi, true)?;
+                }
             } else {
                 for item in value.as_array_mut().unwrap() {
-                    sandbox.failures.describe(item);
+                    sandbox.describe_release(item);
                 }
-                None
-            };
-            Ok((value, loaded))
+            }
+            Ok((value, releases))
         })
         .await??;
-        if let Some(lib) = loaded {
-            describe_api(&mut value, &lib.openapi, true)?;
-        }
         let package_id = value
             .get("id")
             .and_then(serde_json::Value::as_str)
@@ -438,44 +349,31 @@ async fn pkg_management_request(
         let mut response = axum::Json(value).into_response();
         if let Some(id) = package_id {
             response.headers_mut().insert("package-id", id);
+        } else if !detail && cfg!(feature = "multi-version") {
+            // The host negotiates Lib requests even on a v4 identity. Only
+            // a v5 identity supports the extended release operations.
+            let capabilities = if releases {
+                "accept-version, package-releases"
+            } else {
+                "accept-version"
+            };
+            response.headers_mut().insert(
+                "pishoo-capabilities",
+                http::HeaderValue::from_static(capabilities),
+            );
         }
         return Ok(response);
     }
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        use rusqlite::OptionalExtension;
-        let name = id.as_deref().unwrap();
-        let conn = crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let registered: Option<String> = conn
-            .query_row(
-                "SELECT coalesce(author||'/'||name,name) FROM package WHERE name=?1",
-                [name],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(expected) = &expected_id
-            && registered.as_deref().map(str::as_bytes) != Some(expected.as_bytes())
-        {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "installed package identity changed; query the catalog before removing",
-            )));
-        }
+    let removal = match id {
+        Some(name) => releases::Removal::Name(name, expected_id),
+        None => releases::parse(&bytes)?,
+    };
+    tokio::task::spawn_blocking(move || {
         let mut sandbox = sandbox.write().unwrap();
         if sandbox.tasks.is_closed() {
             return Err(Error::Denied);
         }
-        let Some(registered) = registered else {
-            return Ok(());
-        };
-        valid_id(&registered)?;
-        if package_name(&registered) != name {
-            return Err(Error::InvalidConfig(
-                "invalid installed package name".into(),
-            ));
-        }
-        install::remove_package(&profile, &registered)?;
-        sandbox.update_packages(|next| next.remove(&registered));
-        Ok(())
+        install::remove_targets(&profile, removal, &mut sandbox)
     })
     .await??;
     Ok(StatusCode::NO_CONTENT.into_response())

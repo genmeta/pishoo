@@ -150,7 +150,7 @@ async fn local_service_admission_uses_the_bound_provider_authorization_declarati
     }))
     .unwrap();
     let mut state = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    state.libs.insert(target.id.clone(), target.clone());
+    state.insert_lib(target.id.clone(), target.clone());
     let sandbox = Arc::new(std::sync::RwLock::new(state));
     let router = axum::Router::new()
         .fallback(axum::routing::any(|| async { "provider checks grants" }))
@@ -207,8 +207,7 @@ async fn local_service_admission_uses_the_bound_provider_authorization_declarati
             sandbox
                 .write()
                 .unwrap()
-                .libs
-                .insert(standard.id.clone(), standard.clone());
+                .insert_lib(standard.id.clone(), standard.clone());
         }
         request.extensions_mut().insert(sandbox.clone());
         if let Some(provider) = provider {

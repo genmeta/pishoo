@@ -164,8 +164,8 @@ async fn registered_wasm_replacement_cancels_a_running_stream_at_refresh() {
     std::fs::write(profile.join("lib/unregistered.wasm.1.0.0"), &bytes).unwrap();
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     sandbox.refresh_packages(&profile).unwrap();
-    assert_eq!(sandbox.libs.len(), 1);
-    let original = sandbox.libs["alice.dhttp.net/stream"].clone();
+    assert_eq!(sandbox.libs_count(), 1);
+    let original = sandbox.lib("alice.dhttp.net/stream").unwrap().clone();
     let tasks = sandbox.tasks.clone();
     let response = invoke(original.clone(), &tasks)
         .await
@@ -176,7 +176,7 @@ async fn registered_wasm_replacement_cancels_a_running_stream_at_refresh() {
     sandbox.refresh_packages(&profile).unwrap();
     assert!(Arc::ptr_eq(
         &original,
-        &sandbox.libs["alice.dhttp.net/stream"]
+        sandbox.lib("alice.dhttp.net/stream").unwrap()
     ));
     assert_eq!(tasks.len(), 1);
 
@@ -187,7 +187,7 @@ async fn registered_wasm_replacement_cancels_a_running_stream_at_refresh() {
     assert!(original.stream_retired.is_cancelled());
     assert!(!Arc::ptr_eq(
         &original,
-        &sandbox.libs["alice.dhttp.net/stream"]
+        sandbox.lib("alice.dhttp.net/stream").unwrap()
     ));
     reaped(&tasks).await;
     drop(response);
@@ -236,7 +236,7 @@ async fn sandbox_close_retires_standard_http_streams() {
     let directory = tempfile::tempdir().unwrap();
     let lib = load(PROBE, directory.path());
     let mut sandbox = Sandbox::new(lib.runtime.clone());
-    sandbox.libs.insert("test".into(), lib.clone());
+    sandbox.insert_lib("test".into(), lib.clone());
     let response = invoke(lib, &sandbox.tasks)
         .await
         .execute(request("/idle", empty()))

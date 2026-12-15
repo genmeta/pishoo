@@ -4,6 +4,18 @@ pub(crate) mod credentials;
 #[path = "test_support/identity.rs"]
 pub(crate) mod identity;
 
+// Generic exact-selection tests use the primary protocol of each build.
+pub(crate) const SELECT_VERSION: &str = if cfg!(feature = "multi-version") {
+    "accept-version"
+} else {
+    "pishoo-package-version"
+};
+pub(crate) const EXECUTED_VERSION: &str = if cfg!(feature = "multi-version") {
+    "version"
+} else {
+    "pishoo-package-version"
+};
+
 /// Open Stage 1 daccess against a temporary test identity database.
 pub(crate) async fn access(
     uri: &str,

@@ -18,7 +18,7 @@ fn request(version: Option<&str>) -> Request<axum::body::Body> {
         .method("POST")
         .uri("https://alice.dhttp.net/std/comm/message");
     if let Some(version) = version {
-        builder = builder.header("pishoo-package-version", version);
+        builder = builder.header(crate::test_support::SELECT_VERSION, version);
     }
     builder.body(axum::body::Body::empty()).unwrap()
 }
@@ -29,7 +29,7 @@ async fn range_bound_callers_must_still_honor_an_explicit_request_pin() {
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     let id = "dev.genmeta.tech.dhttp.net/std/comm/message";
     let active = library(&sandbox, directory.path(), id, "0.3.9");
-    sandbox.libs.insert(id.into(), active.clone());
+    sandbox.insert_lib(id.into(), active.clone());
     let mut caller = library(&sandbox, directory.path(), "alice.dhttp.net/a", "1.0.0");
     Arc::get_mut(&mut caller)
         .unwrap()
@@ -73,7 +73,7 @@ async fn only_the_active_version_is_routable_but_inflight_self_calls_remain_boun
     let id = "dev.genmeta.tech.dhttp.net/std/comm/message";
     let old = library(&sandbox, directory.path(), id, "1.0.0");
     let new = library(&sandbox, directory.path(), id, "2.0.0");
-    sandbox.libs.insert(id.to_owned(), old.clone());
+    sandbox.insert_lib(id.to_owned(), old.clone());
     let mut caller = library(&sandbox, directory.path(), "alice.dhttp.net/a", "1.0.0");
     Arc::get_mut(&mut caller).unwrap().dependencies.insert(
         "std/comm/message".to_owned(),
@@ -86,7 +86,7 @@ async fn only_the_active_version_is_routable_but_inflight_self_calls_remain_boun
         &old
     ));
     sandbox.update_packages(|next| {
-        next.libs.insert(id.to_owned(), new.clone());
+        next.insert_lib(id.to_owned(), new.clone());
     });
     let mut own = request(Some("1.0.0"));
     own.extensions_mut().insert(old.clone());
@@ -108,7 +108,7 @@ async fn only_the_active_version_is_routable_but_inflight_self_calls_remain_boun
         ));
     }
     assert!(matches!(
-        select_library(&sandbox, &request(Some("1.0"))),
+        select_library(&sandbox, &request(Some("01.0"))),
         Err(Error::PackagePolicy {
             code: "invalid_package_version",
             ..
@@ -136,7 +136,7 @@ async fn only_the_active_version_is_routable_but_inflight_self_calls_remain_boun
     assert_eq!(
         response
             .headers()
-            .get("pishoo-package-version")
+            .get(crate::test_support::EXECUTED_VERSION)
             .and_then(|value| value.to_str().ok()),
         Some("2.0.0"),
         "unexpected response status {}",
@@ -147,7 +147,10 @@ async fn only_the_active_version_is_routable_but_inflight_self_calls_remain_boun
             .headers()
             .get_all(http::header::VARY)
             .iter()
-            .any(|value| value.to_str().unwrap().contains("Pishoo-Package-Version"))
+            .any(|value| value
+                .to_str()
+                .unwrap()
+                .eq_ignore_ascii_case(crate::test_support::SELECT_VERSION))
     );
 }
 
@@ -209,8 +212,15 @@ async fn version_choice_uses_the_callers_edge_and_numeric_patch_order() {
         let lib = library(&sandbox, directory.path(), id, version);
         retained.push(lib.clone());
         sandbox.update_packages(|next| {
-            next.promote(id, version);
-            next.libs.insert(id.into(), lib);
+            next.put(
+                id,
+                version,
+                version,
+                ReleaseSlot {
+                    lib: Some(lib),
+                    ..ReleaseSlot::default()
+                },
+            );
         });
     }
     let mut caller = library(
@@ -279,4 +289,94 @@ async fn version_choice_uses_the_callers_edge_and_numeric_patch_order() {
             ..
         })
     ));
+}
+
+#[test]
+fn explicit_legacy_pin_never_falls_through_to_the_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let id = "dev.genmeta.tech.dhttp.net/std/comm/message";
+    let lib = library(&sandbox, directory.path(), id, "0.3.9");
+    sandbox.insert_lib(id.into(), lib);
+    let select = |pins: &[&str], accept: Option<&str>| {
+        let mut req = request(None);
+        for pin in pins {
+            req.headers_mut()
+                .append("pishoo-package-version", pin.parse().unwrap());
+        }
+        if let Some(value) = accept {
+            req.headers_mut()
+                .insert("accept-version", value.parse().unwrap());
+        }
+        select_library(&sandbox, &req).map(|s| s.lib.openapi.info.version.clone())
+    };
+    for pins in [&["1.0"][..], &["0.3.9", "0.3.9"][..]] {
+        assert!(matches!(
+            select(pins, None),
+            Err(Error::PackagePolicy {
+                code: "invalid_package_version",
+                ..
+            })
+        ));
+    }
+    if cfg!(all(feature = "multi-version", not(feature = "compat-wire"))) {
+        for accept in [None, Some("0.3")] {
+            assert!(matches!(
+                select(&["0.3.9"], accept),
+                Err(Error::PackagePolicy {
+                    code: "invalid_package_version",
+                    ..
+                })
+            ));
+        }
+    } else {
+        assert_eq!(select(&["0.3.9"], None).unwrap(), "0.3.9");
+        if cfg!(feature = "multi-version") {
+            assert_eq!(select(&["0.3.9"], Some("0.3,0.4")).unwrap(), "0.3.9");
+            assert!(matches!(
+                select(&["0.3.8"], Some("0.3")),
+                Err(Error::PackagePolicy {
+                    status: StatusCode::NOT_ACCEPTABLE,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                select(&["0.3.9"], Some("0.4")),
+                Err(Error::PackagePolicy {
+                    code: "dependency_version_conflict",
+                    ..
+                })
+            ));
+        }
+    }
+}
+
+#[test]
+fn declared_failed_lib_distinguishes_a_missing_version_from_a_failed_selection() {
+    let id = "dev.genmeta.tech.dhttp.net/std/comm/message";
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let failed = |paths: Vec<String>| ReleaseSlot {
+        errors: BTreeMap::from([("lib", "cannot load".into())]),
+        standard_paths: paths,
+        ..Default::default()
+    };
+    sandbox.put(id, "0.3.9", "0.3.9", failed(vec!["/comm/message".into()]));
+    // POST /comm/message is independently identified by the legacy adapter.
+    let code = |s: &Sandbox, v| {
+        let mut req = request(v);
+        *req.method_mut() = http::Method::GET;
+        select_library(s, &req).err().unwrap().status()
+    };
+    assert_eq!(code(&sandbox, Some("0.3.8")), 406);
+    assert_eq!(code(&sandbox, None), 503);
+    assert_eq!(code(&sandbox, Some("0.3.9")), 503);
+    sandbox.put(id, "0.3.9", "0.3.9", failed(Vec::new()));
+    assert_eq!(code(&sandbox, Some("0.3.8")), 503);
+    sandbox.put(
+        id,
+        "0.3.9",
+        "0.3.9",
+        failed(vec!["/comm/message/other".into()]),
+    );
+    assert_eq!(code(&sandbox, None), 404);
 }

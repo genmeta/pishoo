@@ -176,8 +176,7 @@ async fn profile_and_native_contact_real_quic_workflow_persistence_and_uninstall
         !sandbox
             .read()
             .unwrap()
-            .libs
-            .keys()
+            .lib_ids()
             .any(|id| id.ends_with("/app/workspace"))
     );
     assert_eq!(
@@ -385,10 +384,10 @@ async fn profile_and_native_contact_real_quic_workflow_persistence_and_uninstall
     assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('saved_contacts','outbound_contact_request','chat_messages')",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     drop(db);
     remove_lib(profile, &id).unwrap();
-    sandbox.write().unwrap().libs.remove(&id);
+    sandbox.write().unwrap().remove_lib(&id);
     assert!(profile_db.exists());
     assert!(profile.join(".volume/sys/contact/database").exists());
-    assert!(sandbox.read().unwrap().libs.contains_key(chat_id));
+    assert!(sandbox.read().unwrap().lib(chat_id).is_some());
     assert_eq!(
         call(
             &alice,

@@ -56,7 +56,7 @@ fn rename_same_version_replaces_files_and_preserves_business_data() {
     )
     .unwrap();
     std::fs::write(profile.join(".volume/std/profile/database"), b"kept data").unwrap();
-    let old = sandbox.libs[&format!("{AUTHOR}/profile")].clone();
+    let old = sandbox.lib(&format!("{AUTHOR}/profile")).unwrap().clone();
     install(
         &profile,
         &mut sandbox,
@@ -73,7 +73,7 @@ fn rename_same_version_replaces_files_and_preserves_business_data() {
     assert_eq!(catalog.as_array().unwrap().len(), 1);
     assert_eq!(catalog[0]["name"], "std/profile");
     sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.libs.len(), 1);
+    assert_eq!(sandbox.libs_count(), 1);
 }
 #[test]
 fn rename_requires_active_dependents_in_the_same_transaction() {
@@ -133,7 +133,7 @@ fn rename_rejects_changed_owner_without_retiring_the_old_instance() {
         &[release("profile", "1.0.0", &[], false, 'a')],
     )
     .unwrap();
-    let old = sandbox.libs[&format!("{AUTHOR}/profile")].clone();
+    let old = sandbox.lib(&format!("{AUTHOR}/profile")).unwrap().clone();
     assert!(
         install(
             &profile,

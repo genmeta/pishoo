@@ -91,7 +91,9 @@ async fn phase_c_candidates_validate_and_communication_cycle_upgrades_atomically
     let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     let versions = |sandbox: &Sandbox| {
         [MESSAGE, GROUP].map(|name| {
-            sandbox.libs[&format!("{AUTHOR}/{name}")]
+            sandbox
+                .lib(&format!("{AUTHOR}/{name}"))
+                .unwrap()
                 .openapi
                 .info
                 .version
@@ -119,7 +121,7 @@ async fn phase_c_candidates_validate_and_communication_cycle_upgrades_atomically
         CREATE TRIGGER phase_c_insert AFTER INSERT ON package WHEN new.name='std/comm/group' BEGIN INSERT INTO phase_c_failure VALUES ('missing'); END;").unwrap();
     assert!(install_packages(&profile, &previous, &mut sandbox).is_err());
     assert_eq!(installed(), [None, None]);
-    assert!(sandbox.libs.is_empty());
+    assert!(sandbox.libs_count() == 0);
     assert!(old_files.iter().all(|path| !path.exists()));
     db.execute_batch("DROP TRIGGER phase_c_insert;").unwrap();
     assert!(install_packages(&profile, &previous[..1], &mut sandbox).is_err());
@@ -190,7 +192,7 @@ async fn phase_c_candidates_validate_and_communication_cycle_upgrades_atomically
         StatusCode::NO_CONTENT
     );
     assert_eq!(installed(), [None, None]);
-    assert_eq!(sandbox.read().unwrap().libs.len(), 1);
+    assert_eq!(sandbox.read().unwrap().libs_count(), 1);
     assert!(new_files.iter().all(|path| !path.exists()));
     println!(
         "cycle removal: rejected the individual package and rolled back the failed batch; full removal kept Profile active"

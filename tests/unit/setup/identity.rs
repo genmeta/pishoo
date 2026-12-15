@@ -668,7 +668,7 @@ fn legacy_inactive_dependency_is_preserved_and_reported_without_rebinding() {
             crate::sandbox::Sandbox::new(std::sync::Arc::new(crate::WasmRuntime::new().unwrap()));
         sandbox.load_libs(&profile).unwrap();
         let mut introduction = find("introduction").clone();
-        sandbox.failures.describe(&mut introduction);
+        sandbox.describe_release(&mut introduction);
         assert!(
             introduction["load_errors"]["app"]
                 .as_str()
@@ -680,11 +680,7 @@ fn legacy_inactive_dependency_is_preserved_and_reported_without_rebinding() {
             crate::package::installed_packages(&profile, None).unwrap(),
             catalog
         );
-        assert!(
-            sandbox
-                .failures
-                .contains("std.dhttp.net/std/profile", "0.3.2")
-        );
+        assert!(sandbox.failed("std.dhttp.net/std/profile", "0.3.2"));
 
         let author = crate::package::tests::publisher("std.dhttp.net", 'a');
         let release = |name, version: &str, frontend, dependencies: &[Value]| {
@@ -738,16 +734,8 @@ fn legacy_inactive_dependency_is_preserved_and_reported_without_rebinding() {
             crate::package::installed_packages(&profile, None).unwrap(),
             catalog
         );
-        assert!(
-            sandbox
-                .failures
-                .contains("std.dhttp.net/std/profile", "0.3.2")
-        );
-        assert!(
-            sandbox
-                .failures
-                .contains("std.dhttp.net/introduction", "0.1.4")
-        );
+        assert!(sandbox.failed("std.dhttp.net/std/profile", "0.3.2"));
+        assert!(sandbox.failed("std.dhttp.net/introduction", "0.1.4"));
 
         let profile_dep = json!({"name":"std/profile","version":"0.3.3","publisher":author.name()});
         let intro_dep = json!({"name":"introduction","version":"0.1.5","publisher":author.name()});
@@ -766,16 +754,21 @@ fn legacy_inactive_dependency_is_preserved_and_reported_without_rebinding() {
             &mut sandbox,
         )
         .unwrap();
-        assert!(sandbox.failures.is_empty());
+        assert!(sandbox.no_failures());
         assert_eq!(
-            sandbox.libs["std.dhttp.net/std/profile"]
+            sandbox
+                .lib("std.dhttp.net/std/profile")
+                .unwrap()
                 .openapi
                 .info
                 .version,
             "0.3.3"
         );
-        assert_eq!(sandbox.apps["std.dhttp.net/introduction"].0, "0.1.5");
-        assert_eq!(sandbox.apps["std.dhttp.net/workspace"].0, "0.3.15");
+        assert_eq!(
+            sandbox.app("std.dhttp.net/introduction").unwrap().0,
+            "0.1.5"
+        );
+        assert_eq!(sandbox.app("std.dhttp.net/workspace").unwrap().0, "0.3.15");
         assert!(!profile_db.exists());
         let database =
             Connection::open_with_flags(data.join("database"), OpenFlags::SQLITE_OPEN_READ_ONLY)

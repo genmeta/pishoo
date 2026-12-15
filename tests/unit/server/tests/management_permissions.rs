@@ -220,7 +220,7 @@ async fn mount_and_listen_remain_owner_only_under_explicit_path_acl() {
             .status(),
         StatusCode::NO_CONTENT
     );
-    assert!(!server.sandbox.read().unwrap().libs.contains_key("echo"));
+    assert!(!server.sandbox.read().unwrap().lib("echo").is_some());
     assert_eq!(
         crate::package::installed_packages(&server.profile, None).unwrap(),
         json!([])

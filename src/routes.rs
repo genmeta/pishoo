@@ -11,6 +11,7 @@ mod access;
 pub(crate) mod agents;
 mod capabilities;
 pub(crate) mod delegation;
+pub(crate) mod lib_version;
 mod management;
 mod outbound;
 mod resource;
@@ -24,6 +25,81 @@ pub(crate) const DHTTP_PREFIX: &str = "/std/forward/";
 pub(crate) use access::{access_router, authorize};
 pub(crate) use capabilities::capabilities_router;
 pub(crate) use outbound::forward_dhttp;
+
+// Native management protocol. It neither selects a Lib nor reports the binary version.
+const MANAGEMENT_VERSION: &str = "v1";
+
+pub(crate) fn accepts_management(headers: &http::HeaderMap) -> Result<bool> {
+    let mut supported = !headers.contains_key("accept-versions");
+    for field in headers.get_all("accept-versions") {
+        let value = field
+            .to_str()
+            .map_err(|_| Error::BadRequest("invalid Accept-Versions".into()))?;
+        supported |= value.split(',').any(|v| v.trim() == MANAGEMENT_VERSION);
+    }
+    Ok(supported)
+}
+
+pub(crate) fn management_headers(headers: &mut http::HeaderMap) {
+    headers.insert(
+        header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        "supported-versions",
+        http::HeaderValue::from_static(MANAGEMENT_VERSION),
+    );
+}
+
+/// Both management APIs use a 64 KiB JSON limit and reject bodies on
+/// read-only operations. Package requests also have a trailer and time policy.
+pub(crate) async fn management_body(
+    request: Request<AxumBody>,
+    json: bool,
+    timeout: Option<std::time::Duration>,
+) -> std::result::Result<bytes::Bytes, Response> {
+    use std::error::Error as _;
+    if json
+        && !request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response());
+    }
+    if timeout.is_some() && request.headers().contains_key(header::TRAILER) {
+        return Err(crate::error::respond(Error::BadRequest(
+            "Lib management trailers are unsupported".into(),
+        )));
+    }
+    let body = axum::body::to_bytes(request.into_body(), if json { 64 * 1024 } else { 0 });
+    let result = match timeout {
+        Some(limit) => tokio::time::timeout(limit, body)
+            .await
+            .map_err(|_| crate::error::respond(Error::Deadline))?,
+        None => body.await,
+    };
+    result.map_err(|e| {
+        if e.source()
+            .is_some_and(|s| s.is::<http_body_util::LengthLimitError>())
+        {
+            return if json {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+            .into_response();
+        }
+        let message = if timeout.is_some() {
+            "failed to read management request body"
+        } else {
+            "failed to read request body"
+        };
+        crate::error::respond(Error::BadRequest(message.into()))
+    })
+}
 
 pub(crate) fn reserved(path: &str) -> bool {
     path == "/std" || path.starts_with("/std/") || path == "/sys" || path.starts_with("/sys/")

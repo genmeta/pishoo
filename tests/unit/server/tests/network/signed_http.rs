@@ -162,7 +162,7 @@ async fn signed_forward_checks_appointment_and_records_the_authenticated_result(
             )
             .header("pishoo-as".parse().unwrap(), "bob".parse().unwrap())
             .header(
-                "pishoo-package-version".parse().unwrap(),
+                crate::test_support::SELECT_VERSION.parse().unwrap(),
                 "0.3.8".parse().unwrap(),
             )
     };
@@ -194,14 +194,12 @@ async fn signed_forward_checks_appointment_and_records_the_authenticated_result(
             proof["signature_input"]
                 .as_str()
                 .unwrap()
-                .contains("\"pishoo-package-version\"")
+                .contains(&format!("\"{}\"", crate::test_support::SELECT_VERSION))
         );
-        assert!(
-            proof["signed_content"]
-                .as_str()
-                .unwrap()
-                .contains("\"pishoo-package-version\": 0.3.8")
-        );
+        assert!(proof["signed_content"].as_str().unwrap().contains(&format!(
+            "\"{}\": 0.3.8",
+            crate::test_support::SELECT_VERSION
+        )));
         assert_eq!(proof["target_uri"], "https://bob.dhttp.net/std/sys/listen");
         if direction == "in" {
             assert_eq!(proof["appointment_id"], first["version"]);

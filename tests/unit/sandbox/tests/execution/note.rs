@@ -319,7 +319,7 @@ async fn note_sandbox_mounts_only_its_named_database_directory() {
     std::fs::write(profile.join("db/config.db"), b"host-private").unwrap();
     let mut sandbox = Sandbox::new(runtime);
     sandbox.load_libs(&profile).unwrap();
-    let lib = sandbox.libs.get("note").unwrap();
+    let lib = sandbox.lib("note").unwrap();
     assert_eq!(
         call(
             lib,
@@ -333,7 +333,7 @@ async fn note_sandbox_mounts_only_its_named_database_directory() {
         .0,
         201
     );
-    let other = sandbox.libs.get("other").unwrap();
+    let other = sandbox.lib("other").unwrap();
     assert_eq!(
         call(other, &sandbox.tasks, "GET", "/notes", Value::Null, None)
             .await
@@ -388,7 +388,7 @@ async fn note_browser_preview() {
     let data = tempfile::tempdir().unwrap();
     let lib = note_lib(data.path());
     let mut sandbox = Sandbox::new(lib.runtime.clone());
-    sandbox.libs.insert("note".into(), lib);
+    sandbox.insert_lib("note".into(), lib);
     let local = authority("alice.dhttp.net");
     let app = api_router(
         &sandbox,

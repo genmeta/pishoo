@@ -87,12 +87,12 @@ async fn signed_pair_upgrades_in_either_order() {
         let snapshot =
             || crate::package::installed_packages(&server.profile, Some(&other)).unwrap();
         let before = snapshot();
-        let instance = server.sandbox.read().unwrap().libs[&other].clone();
+        let instance = server.sandbox.read().unwrap().lib(&other).unwrap().clone();
         install(&[first]);
         assert_eq!(snapshot(), before);
         assert!(Arc::ptr_eq(
             &instance,
-            &server.sandbox.read().unwrap().libs[&other]
+            server.sandbox.read().unwrap().lib(&other).unwrap()
         ));
         if first_message {
             check(&server, MESSAGE_PATCH.2, GROUP.2).await;

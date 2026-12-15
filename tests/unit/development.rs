@@ -59,7 +59,7 @@ async fn registered_apps_follow_directory_replacement_and_serve_current_files() 
         http::StatusCode::NOT_FOUND
     );
     let state = sandbox.read().unwrap();
-    assert!(state.libs.is_empty());
+    assert!(state.libs_count() == 0);
     assert!(matches!(
         select_library(&state, &Request::get("/stray").body(Body::empty()).unwrap()),
         Err(Error::RouteNotFound)

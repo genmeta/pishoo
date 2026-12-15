@@ -70,9 +70,9 @@ const SIGNED_FIELDS: &[&str] = &[
     "if-reviewed",
     "accept",
     "accept-versions",
-    #[cfg(feature = "multi-version")]
-    "accept-version",
-    "pishoo-package-version",
+];
+
+const SIGNED_AFTER_VERSION: &[&str] = &[
     "expected-package-id",
     "prefer",
     "upload-offset",
@@ -113,7 +113,12 @@ fn base(method: &Method, uri: &Uri, headers: &HeaderMap, params: &str) -> Result
         format!("\"@method\": {method}"),
         format!("\"@target-uri\": {uri}"),
     ];
-    for &key in SIGNED_FIELDS {
+    for key in SIGNED_FIELDS
+        .iter()
+        .copied()
+        .chain(super::lib_version::signed_fields(headers)?)
+        .chain(SIGNED_AFTER_VERSION.iter().copied())
+    {
         if let Some(value) = header(headers, key)? {
             fields.push(key);
             lines.push(format!("\"{key}\": {}", value.trim_matches([' ', '\t'])));
