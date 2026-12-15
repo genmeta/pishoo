@@ -262,32 +262,8 @@ impl WasmRuntime {
 }
 
 pub(super) fn runtime_openapi(bytes: &[u8]) -> Result<oas3::OpenApiV3Spec> {
-    if bytes.len() > 64 * 1024 * 1024 {
-        return Err(Error::InvalidComponent("component exceeds 64 MiB".into()));
-    }
-    // Installation already authenticated the component. Borrow its embedded
-    // metadata directly; no container serialization, copy, or retained archive.
-    let mut document = None;
-    let mut depth = 0;
-    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
-        match payload.map_err(|error| Error::InvalidComponent(error.to_string()))? {
-            wasmparser::Payload::ModuleSection { .. }
-            | wasmparser::Payload::ComponentSection { .. } => depth += 1,
-            wasmparser::Payload::End(_) if depth > 0 => depth -= 1,
-            wasmparser::Payload::CustomSection(section) if section.name() == "pishoo:openapi" => {
-                if depth != 0 || document.is_some() || section.data().len() > 1024 * 1024 {
-                    return Err(Error::InvalidComponent(
-                        "OpenAPI must be a unique bounded top-level section".into(),
-                    ));
-                }
-                document = Some(section.data());
-            }
-            _ => {}
-        }
-    }
-    crate::package::validate_openapi(
-        document.ok_or_else(|| Error::InvalidComponent("missing pishoo:openapi section".into()))?,
-    )
+    use crate::package::{ComponentSource, embedded_openapi, validate_openapi};
+    validate_openapi(embedded_openapi(bytes, ComponentSource::Installed)?)
 }
 
 impl Lib {

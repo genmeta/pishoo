@@ -190,19 +190,23 @@ pub(crate) fn install_archives(
         .iter()
         .map(|entry| verified(dir, *entry))
         .collect::<Vec<_>>();
-    plan::validate(
-        &baseline.installed,
-        releases.iter().map(|r| &r.package.manifest),
-    )?;
+    baseline.validate(&releases)?;
     for release in &releases {
         for edge in release.package.manifest["dependencies"].as_array().unwrap() {
             if !releases
                 .iter()
                 .any(|r| r.package.manifest["name"] == edge["name"])
             {
-                baseline
-                    .reused
-                    .insert(edge["name"].as_str().unwrap().into());
+                let name = edge["name"].as_str().unwrap();
+                let version = baseline
+                    .installed
+                    .versions(name)
+                    .iter()
+                    .filter_map(|row| row["version"].as_str())
+                    .filter(|v| satisfies(v, edge["version"].as_str().unwrap()))
+                    .max_by_key(|v| super::super::version::release(v))
+                    .unwrap();
+                baseline.reused.insert((name.into(), version.into()));
             }
         }
     }
@@ -240,12 +244,12 @@ fn check_installed(
                 Sha256::digest(disk_bytes(profile, &root, &release.id)?)
             );
             assert_eq!(
-                sandbox.libs[&release.id].openapi.info.version,
+                sandbox.lib(&release.id).unwrap().openapi.info.version,
                 actual["version"]
             );
         }
         if actual["has_app"] == true {
-            let (version, dir) = &sandbox.apps[&release.id];
+            let (version, dir) = &sandbox.app(&release.id).unwrap();
             assert_eq!(actual["version"], *version);
             for (key, expected) in &release.package.files {
                 if let Some(relative) = key.strip_prefix("web/") {
@@ -276,8 +280,8 @@ fn signed_release_sets_survive_a_rejected_partial_update_and_restart() {
     let initial = installed_packages(&profile, None).unwrap();
     let profile_id = format!("{AUTHOR}/std/profile");
     let message_id = format!("{AUTHOR}/std/comm/message");
-    let original_profile = sandbox.libs[&profile_id].clone();
-    let original_message = sandbox.libs[&message_id].clone();
+    let original_profile = sandbox.lib(&profile_id).unwrap().clone();
+    let original_message = sandbox.lib(&message_id).unwrap().clone();
     assert!(matches!(
         install_archives(&profile, &mut sandbox, &next, &UPDATE[2..3]),
         Err(Error::PackagePolicy {
@@ -286,7 +290,10 @@ fn signed_release_sets_survive_a_rejected_partial_update_and_restart() {
         })
     ));
     assert_eq!(installed_packages(&profile, None).unwrap(), initial);
-    assert!(Arc::ptr_eq(&original_message, &sandbox.libs[&message_id]));
+    assert!(Arc::ptr_eq(
+        &original_message,
+        sandbox.lib(&message_id).unwrap()
+    ));
     assert!(!original_message.stream_retired.is_cancelled());
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
@@ -297,7 +304,10 @@ fn signed_release_sets_survive_a_rejected_partial_update_and_restart() {
         Err(Error::ConfigDatabase(_))
     ));
     assert_eq!(installed_packages(&profile, None).unwrap(), initial);
-    assert!(Arc::ptr_eq(&original_message, &sandbox.libs[&message_id]));
+    assert!(Arc::ptr_eq(
+        &original_message,
+        sandbox.lib(&message_id).unwrap()
+    ));
     assert!(!original_message.stream_retired.is_cancelled());
     assert_eq!(
         std::fs::read(profile.join("lib/std/comm/message.wasm.0.3.8")).unwrap(),
@@ -308,7 +318,10 @@ fn signed_release_sets_survive_a_rejected_partial_update_and_restart() {
         .unwrap();
     drop(db);
     install_archives(&profile, &mut sandbox, &next, UPDATE).unwrap();
-    assert!(Arc::ptr_eq(&original_profile, &sandbox.libs[&profile_id]));
+    assert!(Arc::ptr_eq(
+        &original_profile,
+        sandbox.lib(&profile_id).unwrap()
+    ));
     assert!(original_message.stream_retired.is_cancelled());
     let final_rows = installed_packages(&profile, None).unwrap();
     for row in initial.as_array().unwrap() {
@@ -322,8 +335,14 @@ fn signed_release_sets_survive_a_rejected_partial_update_and_restart() {
     drop(sandbox);
     let mut restarted = Sandbox::new(runtime);
     restarted.load_libs(&profile).unwrap();
-    assert!(restarted.failures.is_empty());
-    assert_eq!(restarted.libs[&message_id].openapi.info.version, "0.3.9");
-    assert_eq!(restarted.apps[&format!("{AUTHOR}/workspace")].0, "0.4.2");
+    assert!(restarted.no_failures());
+    assert_eq!(
+        restarted.lib(&message_id).unwrap().openapi.info.version,
+        "0.3.9"
+    );
+    assert_eq!(
+        restarted.app(&format!("{AUTHOR}/workspace")).unwrap().0,
+        "0.4.2"
+    );
     assert_eq!(installed_packages(&profile, None).unwrap(), final_rows);
 }

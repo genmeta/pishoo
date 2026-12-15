@@ -48,49 +48,27 @@ pub(super) fn read_package_at(bytes: &[u8], at: i64) -> Result<VerifiedPackage> 
 
 fn validate_contents(files: &PackageFiles) -> Result<(Value, Option<oas3::OpenApiV3Spec>)> {
     let metadata = package_metadata(files)?;
-    if metadata["name"] == "std" {
+    let name = text(&metadata, "name")?;
+    if name == "std" {
         return Err(invalid(
             "package name conflicts with the native std namespace",
         ));
     }
-    if metadata["name"] == "app"
-        && metadata["has_lib"] == true
-        && !crate::package::is_standard_author(metadata["author"].as_str().unwrap_or(""))
-    {
-        return Err(invalid(
-            "ordinary Lib name conflicts with the frontend app namespace",
-        ));
-    }
-    if metadata["has_lib"] == true
-        && !crate::package::is_standard_author(metadata["author"].as_str().unwrap_or(""))
-        && metadata["name"]
-            .as_str()
-            .is_some_and(|name| name == "sys" || name.starts_with("sys/"))
-    {
-        return Err(invalid(
-            "ordinary Lib name conflicts with the device system namespace",
-        ));
-    }
-    if let Some(backend) = waz_backend(files) {
-        if backend.len() > 64 * 1024 * 1024 {
-            return Err(invalid("component exceeds 64 MiB"));
+    if metadata["has_lib"] == true {
+        let standard = super::is_standard_author(text(&metadata, "author")?);
+        if !standard && name == "app" {
+            return Err(invalid(
+                "ordinary Lib name conflicts with the frontend app namespace",
+            ));
         }
-        if backend.get(..8) != Some(b"\0asm\x0d\0\x01\0") {
-            return Err(invalid("backend must be a WASM component"));
-        }
-        for item in wasmparser::Parser::new(0).parse_all(backend) {
-            if let wasmparser::Payload::CustomSection(section) =
-                item.map_err(|_| invalid("malformed backend"))?
-                && section.name() == "pishoo:signature"
-            {
-                return Err(invalid(
-                    "backend must not embed a second publisher signature",
-                ));
-            }
+        if !standard && (name == "sys" || name.starts_with("sys/")) {
+            return Err(invalid(
+                "ordinary Lib name conflicts with the device system namespace",
+            ));
         }
         let raw = package_openapi(files)?;
         let api = super::validate_openapi(raw)?;
-        if crate::package::is_standard_author(metadata["author"].as_str().unwrap_or(""))
+        if standard
             && api
                 .paths
                 .as_ref()
@@ -125,25 +103,7 @@ fn validate_contents(files: &PackageFiles) -> Result<(Value, Option<oas3::OpenAp
 
 pub(crate) fn package_openapi(files: &PackageFiles) -> Result<&[u8]> {
     let backend = waz_backend(files).ok_or_else(|| invalid("package has no backend"))?;
-    let mut document = None;
-    let mut depth = 0;
-    for item in wasmparser::Parser::new(0).parse_all(backend) {
-        match item.map_err(|_| invalid("malformed backend"))? {
-            wasmparser::Payload::ModuleSection { .. }
-            | wasmparser::Payload::ComponentSection { .. } => depth += 1,
-            wasmparser::Payload::End(_) if depth > 0 => depth -= 1,
-            wasmparser::Payload::CustomSection(section) if section.name() == "pishoo:openapi" => {
-                if depth != 0 || document.is_some() || section.data().len() > 1024 * 1024 {
-                    return Err(invalid(
-                        "OpenAPI must be a unique bounded top-level section",
-                    ));
-                }
-                document = Some(section.data());
-            }
-            _ => {}
-        }
-    }
-    document.ok_or_else(|| invalid("missing embedded OpenAPI"))
+    super::embedded_openapi(backend, super::ComponentSource::Archive)
 }
 
 fn verify_signature(files: &PackageFiles, document: &Value) -> Result<()> {

@@ -80,6 +80,25 @@ async fn incoming_application_approval_and_deletion_share_the_identity_database(
             .status(),
         StatusCode::CONFLICT
     );
+    let bad = json!({"action":"approve","alias":"must roll back","granted_access":null});
+    let rejected = router
+        .clone()
+        .oneshot(app_request(Method::PATCH, owner.clone(), bad))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let db = open_config(&state.profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let pending = fact(&db, peer.name()).unwrap();
+    assert_eq!(pending["status"], "applicant");
+    assert!(pending["alias"].is_null());
+    assert!(
+        state
+            .access
+            .list_rules_for_grantee(peer.name())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         router
             .clone()
@@ -499,4 +518,44 @@ async fn standard_contact_readers_include_checkup_and_deny_other_libs() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn approving_an_empty_selection_does_not_install_requested_permissions() {
+    let (_root, state, router) = fixture().await;
+    let peer = Visitor::new(
+        "alice.dhttp.net",
+        SubjectId::parse(&"b".repeat(64)).unwrap(),
+    );
+    let owner = Visitor::new(
+        state.endpoint.name().unwrap(),
+        SubjectId::parse(&"a".repeat(64)).unwrap(),
+    );
+    let body = json!({"requested_access":{"/notes":["POST"]}});
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(app_request(Method::POST, peer.clone(), body))
+            .await
+            .unwrap()
+            .status(),
+        202
+    );
+    let approve = json!({"action":"approve","granted_access":{}});
+    assert_eq!(
+        router
+            .oneshot(app_request(Method::PATCH, owner, approve))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(
+        state
+            .access
+            .list_rules_for_grantee(peer.name())
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

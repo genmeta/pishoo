@@ -57,23 +57,23 @@ fn successful_load_replaces_libs_and_removes_missing_versions() {
     let runtime = Arc::new(WasmRuntime::new().unwrap());
     let mut sandbox = Sandbox::new(runtime.clone());
     sandbox.load_libs(&profile).unwrap();
-    let alpha = sandbox.libs["alice.dhttp.net/alpha"].clone();
+    let alpha = sandbox.lib("alice.dhttp.net/alpha").unwrap().clone();
     let task = sandbox.tasks.token();
 
     remove_lib(&profile, "beta").unwrap();
     install_lib(&profile, "alpha", &component("alpha", "2"), &runtime).unwrap();
     sandbox.load_libs(&profile).unwrap();
-    let replacement = sandbox.libs["alice.dhttp.net/alpha"].clone();
+    let replacement = sandbox.lib("alice.dhttp.net/alpha").unwrap().clone();
     assert!(!Arc::ptr_eq(&alpha, &replacement));
     assert!(alpha.stream_retired.is_cancelled());
     assert!(!replacement.stream_retired.is_cancelled());
-    assert!(!sandbox.libs.contains_key("alice.dhttp.net/beta"));
+    assert!(!sandbox.lib("alice.dhttp.net/beta").is_some());
     assert!(Arc::ptr_eq(&runtime, &sandbox.runtime));
     assert_eq!(sandbox.tasks.len(), 1);
 
     sandbox.close();
     sandbox.close();
-    assert!(sandbox.libs.is_empty());
+    assert!(sandbox.libs_count() == 0);
     assert!(sandbox.tasks.is_closed());
     assert_eq!(sandbox.tasks.len(), 1);
     drop(task);
@@ -96,9 +96,14 @@ fn startup_reads_raw_components_while_inputs_require_source_signatures() {
     assert!(install_lib(&profile, "alpha", &bytes, &runtime).is_err());
     let mut sandbox = Sandbox::new(runtime);
     sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.libs.len(), 2);
+    assert_eq!(sandbox.libs_count(), 2);
     assert_eq!(
-        sandbox.libs["alice.dhttp.net/alpha"].openapi.info.version,
+        sandbox
+            .lib("alice.dhttp.net/alpha")
+            .unwrap()
+            .openapi
+            .info
+            .version,
         "1.0.0"
     );
     assert!(
@@ -117,8 +122,8 @@ fn invalid_candidate_is_isolated_and_a_repaired_file_reloads() {
     let profile = profile(directory.path());
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     sandbox.load_libs(&profile).unwrap();
-    let original = sandbox.libs["alice.dhttp.net/alpha"].clone();
-    let beta = sandbox.libs["alice.dhttp.net/beta"].clone();
+    let original = sandbox.lib("alice.dhttp.net/alpha").unwrap().clone();
+    let beta = sandbox.lib("alice.dhttp.net/beta").unwrap().clone();
     let path = profile.join("lib/alpha.wasm.1.0.0");
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(&path, b"invalid wasm").unwrap();
@@ -126,17 +131,23 @@ fn invalid_candidate_is_isolated_and_a_repaired_file_reloads() {
     Sandbox::refresh_running(&sandbox, &profile, true).unwrap();
     {
         let live = sandbox.read().unwrap();
-        assert!(!live.libs.contains_key("alice.dhttp.net/alpha"));
-        assert!(live.failures.contains("alice.dhttp.net/alpha", "1.0.0"));
-        assert!(Arc::ptr_eq(&beta, &live.libs["alice.dhttp.net/beta"]));
+        assert!(!live.lib("alice.dhttp.net/alpha").is_some());
+        assert!(live.failed("alice.dhttp.net/alpha", "1.0.0"));
+        assert!(Arc::ptr_eq(
+            &beta,
+            live.lib("alice.dhttp.net/beta").unwrap()
+        ));
         assert!(original.stream_retired.is_cancelled());
     }
     std::fs::write(path, bytes).unwrap();
     Sandbox::refresh_running(&sandbox, &profile, true).unwrap();
     let live = sandbox.read().unwrap();
-    assert!(live.libs.contains_key("alice.dhttp.net/alpha"));
-    assert!(!live.failures.contains("alice.dhttp.net/alpha", "1.0.0"));
-    assert!(Arc::ptr_eq(&beta, &live.libs["alice.dhttp.net/beta"]));
+    assert!(live.lib("alice.dhttp.net/alpha").is_some());
+    assert!(!live.failed("alice.dhttp.net/alpha", "1.0.0"));
+    assert!(Arc::ptr_eq(
+        &beta,
+        live.lib("alice.dhttp.net/beta").unwrap()
+    ));
 }
 
 #[test]
@@ -147,9 +158,9 @@ fn missing_registered_files_are_reported_as_failed() {
     sandbox.load_libs(&profile).unwrap();
     std::fs::remove_dir_all(profile.join("lib")).unwrap();
     sandbox.load_libs(&profile).unwrap();
-    assert!(sandbox.libs.is_empty());
-    assert!(sandbox.failures.contains("alice.dhttp.net/alpha", "1.0.0"));
-    assert!(sandbox.failures.contains("alice.dhttp.net/beta", "1.0.0"));
+    assert!(sandbox.libs_count() == 0);
+    assert!(sandbox.failed("alice.dhttp.net/alpha", "1.0.0"));
+    assert!(sandbox.failed("alice.dhttp.net/beta", "1.0.0"));
 }
 
 #[test]
@@ -169,24 +180,24 @@ fn database_registration_selects_the_only_active_filename() {
     db.execute("DELETE FROM package WHERE name='beta'", [])
         .unwrap();
     sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.libs.len(), 1);
-    assert!(sandbox.libs.contains_key("alice.dhttp.net/alpha"));
+    assert_eq!(sandbox.libs_count(), 1);
+    assert!(sandbox.lib("alice.dhttp.net/alpha").is_some());
     assert!(profile.join("lib/beta.wasm.1.0.0").is_file());
     db.execute("UPDATE package SET version='2.0.0' WHERE name='alpha'", [])
         .unwrap();
     sandbox.load_libs(&profile).unwrap();
-    assert!(sandbox.failures.contains("alice.dhttp.net/alpha", "2.0.0"));
+    assert!(sandbox.failed("alice.dhttp.net/alpha", "2.0.0"));
     std::fs::rename(
         profile.join("lib/alpha.wasm.1.0.0"),
         profile.join("lib/alpha.wasm"),
     )
     .unwrap();
     sandbox.load_libs(&profile).unwrap();
-    assert!(sandbox.failures.contains("alice.dhttp.net/alpha", "2.0.0"));
+    assert!(sandbox.failed("alice.dhttp.net/alpha", "2.0.0"));
     db.execute("UPDATE package SET version='1.0.0' WHERE name='alpha'", [])
         .unwrap();
     sandbox.load_libs(&profile).unwrap();
-    assert!(sandbox.failures.contains("alice.dhttp.net/alpha", "1.0.0"));
+    assert!(sandbox.failed("alice.dhttp.net/alpha", "1.0.0"));
     std::fs::rename(
         profile.join("lib/alpha.wasm"),
         profile.join("lib/alpha.wasm.1.0.0"),
@@ -194,7 +205,12 @@ fn database_registration_selects_the_only_active_filename() {
     .unwrap();
     sandbox.load_libs(&profile).unwrap();
     assert_eq!(
-        sandbox.libs["alice.dhttp.net/alpha"].openapi.info.version,
+        sandbox
+            .lib("alice.dhttp.net/alpha")
+            .unwrap()
+            .openapi
+            .info
+            .version,
         "1.0.0"
     );
     assert_eq!(
@@ -257,7 +273,8 @@ fn startup_uses_current_runtime_files_without_integrity_comparison_or_repair() {
     );
     assert_eq!(std::fs::read(&page).unwrap(), b"locally edited page");
     assert_eq!(
-        std::io::read_to_string(app_file(&sandbox.apps[id].1, "index.html").unwrap()).unwrap(),
+        std::io::read_to_string(app_file(&sandbox.app(id).unwrap().1, "index.html").unwrap())
+            .unwrap(),
         "locally edited page"
     );
     assert!(profile.join(".volume/hello").is_dir());
@@ -343,21 +360,21 @@ fn stale_refresh_cannot_republish_after_install_removal_or_close() {
     let first = sandbox.packages.clone();
     let lib = super::api::load(&sandbox, root.path(), r#"{"/read":{"get":{}}}"#);
     sandbox.update_packages(|next| {
-        next.libs.insert("demo".into(), lib.clone());
+        next.insert_lib("demo".into(), lib.clone());
     });
     sandbox.publish_refresh(&first, RuntimePackages::default());
-    assert!(Arc::ptr_eq(&sandbox.libs["demo"], &lib));
+    assert!(Arc::ptr_eq(sandbox.lib("demo").unwrap(), &lib));
     assert!(!lib.stream_retired.is_cancelled());
     let installed = sandbox.packages.clone();
     sandbox.update_packages(|next| next.remove("demo"));
     assert!(lib.stream_retired.is_cancelled());
     sandbox.publish_refresh(&installed, (*installed).clone());
     sandbox.publish_refresh(&first, (*installed).clone());
-    assert!(sandbox.libs.is_empty());
+    assert!(sandbox.libs_count() == 0);
     sandbox.close();
     let closed = sandbox.packages.clone();
     sandbox.publish_refresh(&closed, (*installed).clone());
-    assert!(sandbox.libs.is_empty());
+    assert!(sandbox.libs_count() == 0);
 }
 
 #[test]
@@ -375,11 +392,11 @@ fn replacing_the_authorized_instance_rejects_dispatch_even_at_the_same_version()
         .extensions_mut()
         .insert(AuthorizedProvider(old.clone()));
     sandbox.update_packages(|next| {
-        next.libs.insert("test".into(), old);
+        next.insert_lib("test".into(), old);
     });
     assert!(select_library(&sandbox, &request).is_ok());
     sandbox.update_packages(|next| {
-        next.libs.insert("test".into(), replacement);
+        next.insert_lib("test".into(), replacement);
     });
     assert!(matches!(
         select_library(&sandbox, &request),

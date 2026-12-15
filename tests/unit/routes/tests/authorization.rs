@@ -682,7 +682,7 @@ async fn hierarchical_app_pages_and_head_use_the_complete_registered_root_permis
         .unwrap();
     let root = tempfile::tempdir().unwrap();
     let mut sandbox = crate::sandbox::Sandbox::new(Arc::new(crate::WasmRuntime::new().unwrap()));
-    sandbox.apps.insert(
+    sandbox.insert_app(
         "alice.dhttp.net/live/dashboard".into(),
         (
             "1.0.0".into(),

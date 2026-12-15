@@ -503,7 +503,7 @@ fn signed_floor_is_checked_even_if_a_catalog_omits_it_and_survives_reopening() {
     assert!(!profile.join("app/demo.1.2.0").exists());
     let mut restarted = crate::sandbox::Sandbox::new(runtime);
     restarted.load_libs(&profile).unwrap();
-    assert_eq!(restarted.apps[id].0, "1.0.0");
+    assert_eq!(restarted.app(id).unwrap().0, "1.0.0");
     assert!(!profile.join("app/demo.1.1.0").exists());
     assert_eq!(installed_packages(&profile, None).unwrap(), before);
 }

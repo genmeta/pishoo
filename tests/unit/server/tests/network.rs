@@ -124,8 +124,7 @@ async fn websocket_real_h3_ha_roundtrip() {
                 .sandbox
                 .read()
                 .unwrap()
-                .libs
-                .keys()
+                .lib_ids()
                 .any(|id| crate::package::package_name(id) == "note"),
             loaded_lib
         );
@@ -1001,7 +1000,13 @@ async fn identity_validation_failure_skips_profile_and_loads_other_identities() 
     let local = server.endpoint.local_authority().unwrap().unwrap();
     let caller = visitor.local_authority().unwrap().unwrap();
     let remote = credentials::remote_authority(&caller, &local);
-    let source = server.sandbox.read().unwrap().libs["std.dhttp.net/std/health-probe"].clone();
+    let source = server
+        .sandbox
+        .read()
+        .unwrap()
+        .lib("std.dhttp.net/std/health-probe")
+        .unwrap()
+        .clone();
     let response = server
         .router
         .clone()
@@ -1038,8 +1043,7 @@ async fn identity_validation_failure_skips_profile_and_loads_other_identities() 
             .sandbox
             .read()
             .unwrap()
-            .failures
-            .contains("alice.dhttp.net/broken", "1.0.0")
+            .failed("alice.dhttp.net/broken", "1.0.0")
     );
     assert_eq!(std::fs::read(&old_db).unwrap(), before);
     assert!(!data.join("database").exists());
@@ -1179,8 +1183,7 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
             .sandbox
             .read()
             .unwrap()
-            .libs
-            .keys()
+            .lib_ids()
             .any(|id| crate::package::package_name(id) == "note")
     );
     assert_eq!(
@@ -1194,7 +1197,7 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
         .1[0]["id"],
         "alice.dhttp.net/note"
     );
-    assert!(server.sandbox.read().unwrap().libs.is_empty());
+    assert!(server.sandbox.read().unwrap().libs_count() == 0);
     for (location, upstream) in [
         ("/one", "127.0.0.1:8080"),
         ("/two", "http://127.0.0.1:8081/"),
@@ -1302,8 +1305,7 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
             .sandbox
             .read()
             .unwrap()
-            .libs
-            .keys()
+            .lib_ids()
             .any(|id| crate::package::package_name(id) == "note")
     );
     use http_body_util::BodyExt;
@@ -1379,7 +1381,7 @@ async fn config_api_real_h3_persistence_authorization_and_restart() {
         .0,
         StatusCode::NO_CONTENT
     );
-    assert!(server.sandbox.read().unwrap().libs.is_empty());
+    assert!(server.sandbox.read().unwrap().libs_count() == 0);
     assert!(!server.profile.join("lib/note.wasm.1.0.0").exists());
     assert!(server.profile.join(".volume/note").is_dir());
     // The named peer may list packages. Listen settings require the identity owner.

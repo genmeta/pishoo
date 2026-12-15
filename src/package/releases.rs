@@ -12,10 +12,11 @@ pub(super) fn detail(profile: &IdentityProfile, name: &str, sandbox: &Sandbox) -
     if !crate::setup::multi_version(&tx)? {
         return Err(Error::BadRequest("unexpected package query".into()));
     }
-    let active = registry::package_document(&tx, name)?;
-    let rows = registry::release_documents(&tx)?;
+    let catalog = registry::catalog(&tx)?;
+    let rows = &catalog.releases;
+    let active = catalog.active(name).ok_or(Error::RouteNotFound)?;
     let mut versions = Vec::new();
-    for entry in rows.iter().filter(|row| row["id"] == active["id"]) {
+    for entry in catalog.versions(name) {
         let mut release = entry.clone();
         let id = entry["id"].as_str().unwrap();
         let version = entry["version"].as_str().unwrap();
@@ -26,15 +27,12 @@ pub(super) fn detail(profile: &IdentityProfile, name: &str, sandbox: &Sandbox) -
         let callers = rows
             .iter()
             .filter(|other| {
-                other["dependencies"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|edge| {
-                        edge["name"] == name
-                            && edge["author"] == entry["author"]
-                            && satisfies(version, edge["version"].as_str().unwrap())
-                    })
+                let edges = other["dependencies"].as_array().unwrap();
+                edges.iter().any(|edge| {
+                    edge["name"] == name
+                        && edge["author"] == entry["author"]
+                        && satisfies(version, edge["version"].as_str().unwrap())
+                })
             })
             .map(|other| json!({"name":other["name"],"version":other["version"]}))
             .collect::<Vec<_>>();
@@ -45,6 +43,30 @@ pub(super) fn detail(profile: &IdentityProfile, name: &str, sandbox: &Sandbox) -
         std::cmp::Reverse(super::version::release(r["version"].as_str().unwrap()))
     });
     Ok(json!({"id":active["id"],"default_version":active["version"],"versions":versions}))
+}
+
+pub(super) fn install_target(value: &Value) -> Result<(String, String, String)> {
+    let invalid = || Error::BadRequest("invalid package release fields".into());
+    let fields = value.as_object().ok_or_else(invalid)?;
+    if fields
+        .keys()
+        .any(|k| !matches!(k.as_str(), "name" | "author" | "version"))
+    {
+        return Err(invalid());
+    }
+    let name = value["name"].as_str().ok_or_else(invalid)?;
+    let version = value["version"].as_str().ok_or_else(invalid)?;
+    if package_name(name) != name {
+        return Err(Error::BadRequest(
+            "name must be a local package name".into(),
+        ));
+    }
+    let author = match value.get("author") {
+        None => "",
+        Some(Value::String(a)) if crate::identity::normalize_name(a).as_ref() == Some(a) => a,
+        _ => return Err(Error::BadRequest("invalid author".into())),
+    };
+    Ok((author.into(), name.into(), version.into()))
 }
 
 #[derive(Deserialize)]
@@ -59,20 +81,26 @@ enum Targets {
     Scoped(Vec<Target>),
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Target {
     pub id: String,
-    #[serde(default, deserialize_with = "explicit_version")]
+    #[serde(default, deserialize_with = "explicit_string")]
     pub version: Option<String>,
 }
-fn explicit_version<'de, D: serde::Deserializer<'de>>(
+fn explicit_string<'de, D: serde::Deserializer<'de>>(
     input: D,
 ) -> std::result::Result<Option<String>, D::Error> {
     String::deserialize(input).map(Some)
 }
 
-pub(super) fn parse(bytes: &[u8]) -> Result<(Vec<Target>, bool)> {
+pub(super) enum Removal {
+    Name(String, Option<http::HeaderValue>),
+    Whole(Vec<Target>),
+    Scoped(Vec<Target>),
+}
+
+pub(super) fn parse(bytes: &[u8]) -> Result<Removal> {
     let invalid = || Error::BadRequest("invalid package removal targets".into());
     let batch: Batch = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     let (targets, scoped) = match batch.packages {
@@ -104,5 +132,9 @@ pub(super) fn parse(bytes: &[u8]) -> Result<(Vec<Target>, bool)> {
             return Err(invalid());
         }
     }
-    Ok((targets, scoped))
+    Ok(if scoped {
+        Removal::Scoped(targets)
+    } else {
+        Removal::Whole(targets)
+    })
 }

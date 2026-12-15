@@ -962,12 +962,8 @@ async fn journal_browser_preview() {
     let data = tempfile::tempdir().unwrap();
     let lib = journal_lib(data.path());
     let mut sandbox = Sandbox::new(lib.runtime.clone());
-    sandbox
-        .libs
-        .insert("alice.smith.dhttp.net/journal".into(), lib);
-    sandbox
-        .apps
-        .insert("alice.smith.dhttp.net/journal".into(), journal_app());
+    sandbox.insert_lib("alice.smith.dhttp.net/journal".into(), lib);
+    sandbox.insert_app("alice.smith.dhttp.net/journal".into(), journal_app());
     let app = api_router(
         &sandbox,
         crate::test_support::identity::endpoint("alice.dhttp.net"),
@@ -1038,8 +1034,8 @@ async fn journal_frontend_is_served_from_package_with_daccess_for_every_file() {
     let lib = journal_lib(data.path());
     let mut sandbox = Sandbox::new(lib.runtime.clone());
     let id = "alice.smith.dhttp.net/journal";
-    sandbox.libs.insert(id.into(), lib.clone());
-    sandbox.apps.insert(id.into(), journal_app());
+    sandbox.insert_lib(id.into(), lib.clone());
+    sandbox.insert_app(id.into(), journal_app());
     let app = api_router(
         &sandbox,
         crate::test_support::identity::endpoint("alice.dhttp.net"),
@@ -1206,8 +1202,8 @@ async fn journal_release_registers_capabilities_and_both_runtime_resources() {
     );
     let mut sandbox = Sandbox::new(runtime);
     sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.libs.len(), 1);
-    assert_eq!(sandbox.apps.len(), 1);
+    assert_eq!(sandbox.libs_count(), 1);
+    assert_eq!(sandbox.apps_count(), 1);
     let router = api_router(
         &sandbox,
         crate::test_support::identity::endpoint("alice.dhttp.net"),

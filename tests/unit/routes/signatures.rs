@@ -44,3 +44,63 @@ async fn revocation_closes_a_delegated_sse_stream_without_waiting_for_an_event()
             .is_none()
     );
 }
+
+#[test]
+fn lib_version_fields_agree_across_signatures_cors_and_responses() {
+    use crate::routes::lib_version;
+    let modern = cfg!(feature = "multi-version");
+    let pins = !modern || cfg!(feature = "compat-wire");
+    let mut headers = HeaderMap::new();
+    headers.insert("accept-versions", "v1".parse().unwrap());
+    let mut cors = HeaderMap::new();
+    lib_version::cors(&mut cors, true);
+    assert!(!cors.contains_key("access-control-expose-headers"));
+    let mut actual = HeaderMap::new();
+    lib_version::cors(&mut actual, false);
+    assert!(!actual.contains_key("access-control-allow-headers"));
+    let mut guest = Response::new(Body::empty());
+    for key in ["version", "pishoo-package-version"] {
+        guest.headers_mut().insert(key, "9.9.9".parse().unwrap());
+    }
+    guest
+        .headers_mut()
+        .insert("vary", "Origin, Accept-Encoding".parse().unwrap());
+    let response = lib_version::response(guest, "1.2.3");
+    let contains = |h: &HeaderMap, key: &str, name: &str| {
+        h.get_all(key).iter().any(|v| {
+            v.to_str()
+                .unwrap()
+                .split(',')
+                .any(|field| field.trim().eq_ignore_ascii_case(name))
+        })
+    };
+    assert!(contains(response.headers(), "vary", "origin"));
+    for (request, echo, enabled) in [
+        ("accept-version", "version", modern),
+        ("pishoo-package-version", "pishoo-package-version", pins),
+    ] {
+        assert_eq!(
+            contains(&cors, "access-control-allow-headers", request),
+            modern && enabled
+        );
+        assert_eq!(
+            contains(&actual, "access-control-expose-headers", echo),
+            modern && enabled
+        );
+        assert_eq!(contains(response.headers(), "vary", request), enabled);
+        assert_eq!(
+            response.headers().get(echo).map(|v| v.to_str().unwrap()),
+            enabled.then_some("1.2.3")
+        );
+        headers.insert(request, "1.2.3".parse().unwrap());
+        let result = base(&Method::GET, &"/test".parse().unwrap(), &headers, "");
+        if enabled {
+            let (input, content) = result.unwrap();
+            assert!(input.contains("\"accept-versions\""));
+            assert!(content.contains(&format!("\"{request}\": 1.2.3")));
+        } else {
+            assert!(result.is_err());
+        }
+        headers.remove(request);
+    }
+}

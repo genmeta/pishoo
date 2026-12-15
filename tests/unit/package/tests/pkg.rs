@@ -30,15 +30,15 @@ fn signed_release_packages_install_and_load_together() {
     }
     let mut sandbox = Sandbox::new(runtime);
     sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.libs.len(), 4);
-    assert_eq!(sandbox.apps.len(), 3);
-    assert!(sandbox.libs.contains_key("std.dhttp.net/profile"));
-    assert!(sandbox.libs.contains_key("std.dhttp.net/message"));
-    assert!(sandbox.libs.contains_key("std.dhttp.net/calendar"));
-    assert!(sandbox.libs.contains_key("alice.smith.dhttp.net/journal"));
-    assert!(sandbox.apps.contains_key("std.dhttp.net/workspace"));
-    assert!(sandbox.apps.contains_key("std.dhttp.net/calendar"));
-    assert!(sandbox.apps.contains_key("alice.smith.dhttp.net/journal"));
+    assert_eq!(sandbox.libs_count(), 4);
+    assert_eq!(sandbox.apps_count(), 3);
+    assert!(sandbox.lib("std.dhttp.net/profile").is_some());
+    assert!(sandbox.lib("std.dhttp.net/message").is_some());
+    assert!(sandbox.lib("std.dhttp.net/calendar").is_some());
+    assert!(sandbox.lib("alice.smith.dhttp.net/journal").is_some());
+    assert!(sandbox.app("std.dhttp.net/workspace").is_some());
+    assert!(sandbox.app("std.dhttp.net/calendar").is_some());
+    assert!(sandbox.app("alice.smith.dhttp.net/journal").is_some());
 }
 
 fn package(version: &str, lib: bool, app: bool) -> Vec<u8> {
@@ -80,18 +80,18 @@ fn unified_package_installs_updates_removes_resources_and_preserves_data() {
     );
     let mut sandbox = Sandbox::new(runtime.clone());
     sandbox.load_libs(&profile).unwrap();
-    assert!(sandbox.libs.contains_key(id));
-    assert!(sandbox.apps.contains_key(id));
+    assert!(sandbox.lib(id).is_some());
+    assert!(sandbox.app(id).is_some());
     std::fs::write(profile.join(".volume/calendar/database"), b"data").unwrap();
     install_package(&profile, id, &package("2.0.0", true, false), &runtime).unwrap();
     assert!(!profile.join("app/calendar").exists());
     sandbox.load_libs(&profile).unwrap();
-    assert!(!sandbox.apps.contains_key(id));
+    assert!(!sandbox.app(id).is_some());
     install_package(&profile, id, &package("3.0.0", false, true), &runtime).unwrap();
     assert!(!profile.join("lib/calendar.wasm.2.0.0").exists());
     sandbox.load_libs(&profile).unwrap();
-    assert!(!sandbox.libs.contains_key(id));
-    assert!(sandbox.apps.contains_key(id));
+    assert!(!sandbox.lib(id).is_some());
+    assert!(sandbox.app(id).is_some());
     remove_package(&profile, id).unwrap();
     assert!(!profile.join("app/calendar").exists());
     assert_eq!(

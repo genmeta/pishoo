@@ -59,7 +59,7 @@ fn load_guest(server: &Server, package: &str, wasm: &[u8]) {
         &server.profile.join(format!(".volume/{package}")),
     )
     .unwrap();
-    sandbox.libs.insert(id, Arc::new(lib));
+    sandbox.insert_lib(id, Arc::new(lib));
 }
 
 async fn send(
@@ -570,12 +570,12 @@ async fn exercise_components(archives: Option<&Path>) {
             &alice,
             Method::GET,
             message,
-            &[("pishoo-package-version", "0.3.8")],
+            &[(crate::test_support::SELECT_VERSION, "0.3.8")],
             b"",
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(headers["pishoo-package-version"], "0.3.8");
+        assert_eq!(headers[crate::test_support::EXECUTED_VERSION], "0.3.8");
         let upgrade = |server: &Server| {
             let dir = dir.join("new");
             let profile = server.profile.clone();
@@ -616,9 +616,13 @@ async fn exercise_components(archives: Option<&Path>) {
             assert_eq!(result["seq"], sequence);
             recovered.push(result);
         }
-        let old_message =
-            alice.sandbox.read().unwrap().libs["dev.genmeta.tech.dhttp.net/std/comm/message"]
-                .clone();
+        let old_message = alice
+            .sandbox
+            .read()
+            .unwrap()
+            .lib("dev.genmeta.tech.dhttp.net/std/comm/message")
+            .unwrap()
+            .clone();
         upgrade(&alice).await.unwrap();
         assert!(old_message.stream_retired.is_cancelled());
         drop(old_message);
@@ -634,7 +638,7 @@ async fn exercise_components(archives: Option<&Path>) {
             &alice,
             Method::GET,
             message,
-            &[("pishoo-package-version", "0.3.8")],
+            &[(crate::test_support::SELECT_VERSION, "0.3.8")],
             b"",
         )
         .await;
@@ -644,12 +648,12 @@ async fn exercise_components(archives: Option<&Path>) {
             &alice,
             Method::GET,
             message,
-            &[("pishoo-package-version", "0.3.9")],
+            &[(crate::test_support::SELECT_VERSION, "0.3.9")],
             b"",
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(headers["pishoo-package-version"], "0.3.9");
+        assert_eq!(headers[crate::test_support::EXECUTED_VERSION], "0.3.9");
         // A caller that lost the reply retries the same key and exact bytes
         // after the owner upgrade. A changed payload cannot reuse that key.
         let replay = json_request(
@@ -1099,7 +1103,7 @@ async fn exercise_components(archives: Option<&Path>) {
     {
         let mut sandbox = bob.sandbox.write().unwrap();
         let key = "dev.genmeta.tech.dhttp.net/std/comm/message";
-        let lib = sandbox.libs.remove(key).unwrap();
+        let lib = sandbox.remove_lib(key).unwrap();
         lib.stream_retired.cancel();
     }
     let volume = bob.profile.join(".volume/std/comm/message");

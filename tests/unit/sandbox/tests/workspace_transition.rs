@@ -109,7 +109,7 @@ pub(super) async fn exercise(
         let mut live = sandbox.write().unwrap();
         released::install_archives(profile, &mut live, &dir.join("old"), released::ORIGINAL)
             .unwrap();
-        live.libs.clone()
+        live.libs_snapshot()
     };
     let router = management.merge(Sandbox::api_router(
         sandbox.clone(),
@@ -183,7 +183,7 @@ pub(super) async fn exercise(
     {
         let live = sandbox.read().unwrap();
         for (id, lib) in &original {
-            assert!(Arc::ptr_eq(lib, &live.libs[id]));
+            assert!(Arc::ptr_eq(lib, live.lib(id).unwrap()));
             assert!(!lib.stream_retired.is_cancelled());
         }
     }
@@ -208,8 +208,11 @@ pub(super) async fn exercise(
         let mut live = sandbox.write().unwrap();
         let mut cold = Sandbox::new(live.runtime.clone());
         cold.load_libs(profile).unwrap();
-        assert!(cold.failures.is_empty());
-        assert_eq!(cold.apps["dev.genmeta.tech.dhttp.net/workspace"].0, "0.4.1");
+        assert!(cold.no_failures());
+        assert_eq!(
+            cold.app("dev.genmeta.tech.dhttp.net/workspace").unwrap().0,
+            "0.4.1"
+        );
         *live = cold;
     }
     assert_eq!(after, packages(client).await);

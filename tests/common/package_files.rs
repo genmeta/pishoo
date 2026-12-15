@@ -58,7 +58,7 @@ pub(crate) fn install_package(
     install::install_packages(profile, &[fixture], &mut sandbox)?;
     release_response(
         package_metadata(&package)?,
-        sandbox.libs.get(&id).map(|lib| &lib.openapi),
+        sandbox.lib(&id).map(|lib| &lib.openapi),
     )
 }
 
@@ -99,4 +99,20 @@ fn test_installed(profile: &IdentityProfile, id: &str) -> Result<serde_json::Val
     } else {
         installed_packages(profile, Some(id))
     }
+}
+
+pub(crate) fn remove_package(
+    profile: &crate::identity::IdentityProfile,
+    id: &str,
+) -> crate::Result<()> {
+    let target = super::releases::Target {
+        id: id.into(),
+        version: None,
+    };
+    let mut sandbox = crate::sandbox::Sandbox::new(std::sync::Arc::new(crate::WasmRuntime::new()?));
+    super::install::remove_targets(
+        profile,
+        super::releases::Removal::Whole(vec![target]),
+        &mut sandbox,
+    )
 }

@@ -37,3 +37,61 @@ pub(crate) fn api_router(sandbox: &Sandbox, endpoint: dhttp::Endpoint) -> axum::
         axum::Router::new(),
     )
 }
+
+// Synthetic routers can seed individual resources without an identity database.
+impl RuntimePackages {
+    pub(crate) fn lib(&self, id: &str) -> Option<&Arc<Lib>> {
+        self.active(id)?.lib.as_ref()
+    }
+    pub(crate) fn app(&self, id: &str) -> Option<&App> {
+        self.active(id)?.app.as_ref()
+    }
+    pub(crate) fn libs_count(&self) -> usize {
+        self.default_libs().count()
+    }
+    pub(crate) fn apps_count(&self) -> usize {
+        self.defaults().filter(|(_, s)| s.app.is_some()).count()
+    }
+    pub(crate) fn lib_ids(&self) -> impl Iterator<Item = &str> {
+        self.defaults()
+            .filter_map(|(id, s)| s.lib.as_ref().map(|_| id))
+    }
+    pub(crate) fn libs_snapshot(&self) -> HashMap<String, Arc<Lib>> {
+        self.defaults()
+            .filter_map(|(id, s)| Some((id.into(), s.lib.clone()?)))
+            .collect()
+    }
+    pub(crate) fn failed(&self, id: &str, version: &str) -> bool {
+        self.slot(id, version).is_some_and(|s| !s.errors.is_empty())
+    }
+    pub(crate) fn no_failures(&self) -> bool {
+        self.by_id
+            .values()
+            .all(|p| p.releases.values().all(|s| s.errors.is_empty()))
+    }
+    fn fixture_slot(&mut self, id: String, version: &str) -> &mut ReleaseSlot {
+        let p = self.by_id.entry(id).or_default();
+        if p.default != version {
+            p.default = version.into();
+            p.releases.clear();
+        }
+        p.releases.entry(version.into()).or_default()
+    }
+    pub(crate) fn insert_lib(&mut self, id: String, lib: Arc<Lib>) {
+        self.fixture_slot(id, &lib.openapi.info.version).lib = Some(lib.clone());
+    }
+    pub(crate) fn insert_app(&mut self, id: String, app: App) {
+        self.fixture_slot(id, &app.0).app = Some(app.clone());
+    }
+    pub(crate) fn remove_lib(&mut self, id: &str) -> Option<Arc<Lib>> {
+        let p = self.by_id.get_mut(id)?;
+        p.releases.get_mut(&p.default)?.lib.take()
+    }
+    pub(crate) fn remove_app(&mut self, id: &str) -> Option<App> {
+        let p = self.by_id.get_mut(id)?;
+        p.releases.get_mut(&p.default)?.app.take()
+    }
+    pub(crate) fn clear_lib(&mut self) {
+        self.by_id.clear();
+    }
+}

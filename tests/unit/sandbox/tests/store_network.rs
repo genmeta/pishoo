@@ -275,7 +275,12 @@ async fn exercise_store_install(scenario: StoreScenario) {
             .unwrap();
         assert_eq!(initial.status(), http::StatusCode::OK);
         let old = crate::package::installed_packages(&profile, None).unwrap();
-        let active = sandbox.read().unwrap().libs["alice.dhttp.net/group"].clone();
+        let active = sandbox
+            .read()
+            .unwrap()
+            .lib("alice.dhttp.net/group")
+            .unwrap()
+            .clone();
         let path = profile.join(".volume/group/database");
         std::fs::write(&path, b"existing private data").unwrap();
         requests.lock().unwrap().clear();
@@ -325,7 +330,11 @@ async fn exercise_store_install(scenario: StoreScenario) {
         );
         assert!(Arc::ptr_eq(
             &active,
-            &sandbox.read().unwrap().libs["alice.dhttp.net/group"]
+            sandbox
+                .read()
+                .unwrap()
+                .lib("alice.dhttp.net/group")
+                .unwrap()
         ));
         assert!(!active.stream_retired.is_cancelled());
         assert_eq!(
@@ -336,10 +345,18 @@ async fn exercise_store_install(scenario: StoreScenario) {
         assert!(!profile.join("lib/group.wasm.2.0.0").exists());
         let mut restarted = Sandbox::new(sandbox.read().unwrap().runtime.clone());
         restarted.load_libs(&profile).unwrap();
-        assert!(restarted.failures.is_empty());
-        assert_eq!(restarted.apps["alice.dhttp.net/workspace"].0, "1.0.0");
+        assert!(restarted.no_failures());
         assert_eq!(
-            restarted.libs["alice.dhttp.net/group"].openapi.info.version,
+            restarted.app("alice.dhttp.net/workspace").unwrap().0,
+            "1.0.0"
+        );
+        assert_eq!(
+            restarted
+                .lib("alice.dhttp.net/group")
+                .unwrap()
+                .openapi
+                .info
+                .version,
             "1.0.0"
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"existing private data");
@@ -373,10 +390,10 @@ async fn exercise_store_install(scenario: StoreScenario) {
             assert_eq!(result["dependencies"].as_array().unwrap().len(), 3);
             assert_eq!(result["dependencies"][0]["author"], "alice.dhttp.net");
             let loaded = sandbox.read().unwrap();
-            assert_eq!(loaded.libs.len(), 3);
-            assert_eq!(loaded.apps.len(), 2);
+            assert_eq!(loaded.libs_count(), 3);
+            assert_eq!(loaded.apps_count(), 2);
             for name in ["profile", "message", "group"] {
-                let lib = &loaded.libs[&format!("alice.dhttp.net/{name}")];
+                let lib = &loaded.lib(&format!("alice.dhttp.net/{name}")).unwrap();
                 assert_eq!(lib.openapi.info.version, version);
                 assert!(wasmparser::Parser::is_component(
                     &std::fs::read(profile.join(format!("lib/{name}.wasm.{version}"))).unwrap()
@@ -397,7 +414,12 @@ async fn exercise_store_install(scenario: StoreScenario) {
                 "shared direct/transitive dependency must be downloaded only once"
             );
         }
-        let previous = sandbox.read().unwrap().libs["alice.dhttp.net/profile"].clone();
+        let previous = sandbox
+            .read()
+            .unwrap()
+            .lib("alice.dhttp.net/profile")
+            .unwrap()
+            .clone();
         let response = management
             .clone()
             .oneshot(request("workspace", "2.0.0"))
@@ -406,7 +428,11 @@ async fn exercise_store_install(scenario: StoreScenario) {
         assert_eq!(response.status(), http::StatusCode::OK);
         assert!(Arc::ptr_eq(
             &previous,
-            &sandbox.read().unwrap().libs["alice.dhttp.net/profile"]
+            sandbox
+                .read()
+                .unwrap()
+                .lib("alice.dhttp.net/profile")
+                .unwrap()
         ));
         let response = management
             .clone()
@@ -443,7 +469,11 @@ async fn exercise_store_install(scenario: StoreScenario) {
         );
         assert!(Arc::ptr_eq(
             &previous,
-            &sandbox.read().unwrap().libs["alice.dhttp.net/profile"]
+            sandbox
+                .read()
+                .unwrap()
+                .lib("alice.dhttp.net/profile")
+                .unwrap()
         ));
         assert_eq!(
             std::fs::read(profile.join("app/workspace.2.0.0/index.html")).unwrap(),
@@ -536,8 +566,7 @@ async fn exercise_store_install(scenario: StoreScenario) {
             sandbox
                 .read()
                 .unwrap()
-                .failures
-                .contains(&format!("alice.dhttp.net/{name}"), "2.0.0")
+                .failed(&format!("alice.dhttp.net/{name}"), "2.0.0")
         );
     }
     let batch = |name: &str, version: &str| {
@@ -555,15 +584,15 @@ async fn exercise_store_install(scenario: StoreScenario) {
             sandbox
                 .read()
                 .unwrap()
-                .apps
-                .contains_key("alice.dhttp.net/workspace")
+                .app("alice.dhttp.net/workspace")
+                .is_some()
         );
         assert!(
             sandbox
                 .read()
                 .unwrap()
-                .libs
-                .contains_key("alice.dhttp.net/message")
+                .lib("alice.dhttp.net/message")
+                .is_some()
         );
         requests.lock().unwrap().clear();
         let before = crate::package::installed_packages(&profile, None).unwrap();
@@ -588,8 +617,7 @@ async fn exercise_store_install(scenario: StoreScenario) {
             sandbox
                 .read()
                 .unwrap()
-                .failures
-                .contains("alice.dhttp.net/group", "2.0.0")
+                .failed("alice.dhttp.net/group", "2.0.0")
         );
         {
             let requests = requests.lock().unwrap();
@@ -616,8 +644,7 @@ async fn exercise_store_install(scenario: StoreScenario) {
             !sandbox
                 .read()
                 .unwrap()
-                .failures
-                .contains("alice.dhttp.net/group", "2.0.0")
+                .failed("alice.dhttp.net/group", "2.0.0")
         );
         assert!(
             requests
@@ -638,8 +665,7 @@ async fn exercise_store_install(scenario: StoreScenario) {
         sandbox
             .read()
             .unwrap()
-            .failures
-            .contains("alice.dhttp.net/group", "2.0.0")
+            .failed("alice.dhttp.net/group", "2.0.0")
     );
     assert_eq!(
         batch("workspace", "2.0.0").await.unwrap().status(),
@@ -649,8 +675,8 @@ async fn exercise_store_install(scenario: StoreScenario) {
         let id = format!("alice.dhttp.net/{name}");
         {
             let live = sandbox.read().unwrap();
-            assert!(!live.failures.contains(&id, "2.0.0"));
-            assert!(live.libs.contains_key(&id));
+            assert!(!live.failed(&id, "2.0.0"));
+            assert!(live.lib(&id).is_some());
         }
         assert_eq!(
             requests
@@ -682,7 +708,10 @@ async fn exercise_store_install(scenario: StoreScenario) {
             .await
             .unwrap();
         assert_eq!(response.status(), http::StatusCode::CREATED);
-        assert_eq!(response.headers()["pishoo-package-version"], "2.0.0");
+        assert_eq!(
+            response.headers()[crate::test_support::EXECUTED_VERSION],
+            "2.0.0"
+        );
         assert_eq!(
             response
                 .into_body()
@@ -795,9 +824,9 @@ async fn archived_journal_upgrade(
     assert_eq!(*requests.lock().unwrap(), pair("0.1.6"));
     let mut cold = Sandbox::new(sandbox.read().unwrap().runtime.clone());
     cold.load_libs(profile).unwrap();
-    assert!(cold.failures.is_empty());
-    assert_eq!(cold.libs[id].openapi.info.version, "0.1.6");
-    assert_eq!(cold.apps[id].0, "0.1.6");
+    assert!(cold.no_failures());
+    assert_eq!(cold.lib(id).unwrap().openapi.info.version, "0.1.6");
+    assert_eq!(cold.app(id).unwrap().0, "0.1.6");
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep existing volume");
     println!(
         "JOURNAL_REPLAY {}",
@@ -946,7 +975,7 @@ async fn legacy_workspace_upgrade(
         assert!(item.get("load_status").is_none());
         assert!(item.get("load_errors").is_none());
     }
-    assert!(sandbox.read().unwrap().failures.is_empty());
+    assert!(sandbox.read().unwrap().no_failures());
     let (app, body) = call(Method::GET, "/app/workspace/", Vec::new()).await;
     assert_eq!(app.status, StatusCode::OK);
     assert_eq!(body, "0.3.18");

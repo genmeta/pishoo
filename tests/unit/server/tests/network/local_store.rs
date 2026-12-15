@@ -366,7 +366,7 @@ async fn install_from_local_store() {
     check_updates(client, 0).await;
     {
         let active = server.sandbox.read().unwrap();
-        assert!(active.failures.is_empty());
+        assert!(active.no_failures());
         released::check_archives(
             &server.profile,
             &active,
@@ -493,14 +493,21 @@ async fn range_upgrade(alice: &Server, restart: bool) {
         check_updates(&host.endpoint, 2).await;
     }
     let before = crate::package::installed_packages(&alice.profile, None).unwrap();
-    let group =
-        alice.sandbox.read().unwrap().libs["dev.genmeta.tech.dhttp.net/std/comm/group"].clone();
+    let group = alice
+        .sandbox
+        .read()
+        .unwrap()
+        .lib("dev.genmeta.tech.dhttp.net/std/comm/group")
+        .unwrap()
+        .clone();
     let mut state = super::stage3::message_transition::across_message_patch(alice, &bob, async {
         browser(alice).await;
         let active = alice.sandbox.read().unwrap();
         assert!(Arc::ptr_eq(
             &group,
-            &active.libs["dev.genmeta.tech.dhttp.net/std/comm/group"]
+            active
+                .lib("dev.genmeta.tech.dhttp.net/std/comm/group")
+                .unwrap()
         ));
     })
     .await;
