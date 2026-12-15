@@ -358,6 +358,14 @@ fn legacy_identity_imports_active_packages_and_acl_once_then_archives_the_four_d
     let fact = db.query_row("SELECT version,is_root,json_extract(meta_json,'$.title') FROM package WHERE name='notes'", [],
         |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?,row.get::<_,String>(2)?))).unwrap();
     assert_eq!(fact, ("2.0.0".into(), true, "Notes".into()));
+    assert!(
+        db.query_row(
+            "SELECT author_subject IS NULL FROM package WHERE name='reading'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
     assert_eq!(
         db.query_row("SELECT count(*) FROM package", [], |row| row
             .get::<_, i64>(0))
@@ -552,7 +560,23 @@ fn migration_archives_retired_files_and_normalizes_the_active_legacy_filename() 
 fn legacy_inactive_dependency_is_preserved_and_reported_without_rebinding() {
     use serde_json::{Value, json};
 
-    for historical_author in ["std.dhttp.net", "mallory.dhttp.net"] {
+    for (historical_author, change) in [
+        ("std.dhttp.net", ""),
+        ("mallory.dhttp.net", ""),
+        (
+            "std.dhttp.net",
+            "UPDATE package SET author_owner_hash=NULL WHERE version='0.3.1'",
+        ),
+        (
+            "std.dhttp.net",
+            "UPDATE package SET author_owner_hash=printf('%064x',7) WHERE version='0.3.2'",
+        ),
+        ("std.dhttp.net", "DELETE FROM package WHERE version='0.3.1'"),
+        (
+            "std.dhttp.net",
+            "UPDATE package SET name='install' WHERE version='0.3.1'",
+        ),
+    ] {
         let (root, profile) = profile();
         old_db(
             &profile,
@@ -584,6 +608,21 @@ fn legacy_inactive_dependency_is_preserved_and_reported_without_rebinding() {
         legacy
             .execute("UPDATE package SET author_owner_hash=?1", ["a".repeat(64)])
             .unwrap();
+        if !change.is_empty() {
+            legacy.execute(change, []).unwrap();
+            let error = initialize_config(&profile).unwrap_err().to_string();
+            assert!(
+                error.contains(if change.contains("install") {
+                    "legacy package install"
+                } else {
+                    "legacy dependency conflict"
+                }),
+                "{error}"
+            );
+            assert!(profile.join(".volume/sys/pkg/database").is_file());
+            assert!(!profile.join(IDENTITY_DATABASE).exists());
+            continue;
+        }
         drop(legacy);
 
         if historical_author == "mallory.dhttp.net" {
@@ -746,4 +785,204 @@ fn legacy_inactive_dependency_is_preserved_and_reported_without_rebinding() {
             .unwrap();
         assert_eq!(retained, "from WAL");
     }
+}
+
+fn pending_legacy(profile: &IdentityProfile) -> (Connection, Connection) {
+    old_db(
+        profile,
+        "setting",
+        "CREATE TABLE setting(key,value); CREATE TABLE proxy_location(location,proxy_pass);",
+    );
+    let access = old_db(
+        profile,
+        "access",
+        r#"
+        CREATE TABLE contacts(id INTEGER PRIMARY KEY,name,subject_id,alias,description,status,requests,offers,expired_after,created_at,updated_at,class);
+        CREATE TABLE contact_applications(application_id,applicant_name,applicant_sid,payload_hash,status,received_at,expired_after);
+        CREATE TABLE access_rules(id,grantee,method,api,effect,created_at,updated_at);
+        CREATE TABLE access_reviews(id,visitor,visitor_sid,method,api,stage,reason,expired_after,created_at,updated_at,remember,decided_at,grant_expires_at,consumed_at,invalidated_at);
+        INSERT INTO contacts VALUES (7,'peer',zeroblob(32),NULL,'',0,'{"/read":["GET"]}','{"/notes":{"allow":["POST"],"review":[],"deny":[]}}',90,10,12,'Human');
+    "#,
+    );
+    let contact = old_db(profile, "contact", include_str!("outbound_v092.sql"));
+    contact.execute_batch(r#"
+        INSERT INTO outbound_contact_request(target_name,application_id,contact_id,target_subject,description,requested,offered,state,local_deadline,remote_deadline,next_attempt_at,created_at,updated_at)
+        VALUES ('peer',printf('%064x',1),7,printf('%064x',0),'hello','{"access":{"/read":["GET"]},"groups":[]}',
+            '{"access":{"/notes":{"allow":["POST"],"deny":[],"review":[]}},"groups":[]}', 'pending',100,90,16,10,13);
+        PRAGMA user_version=8;
+    "#).unwrap();
+    (access, contact)
+}
+
+#[test]
+fn released_pending_application_requires_direction_and_generation_evidence() {
+    for incoming in [false, true] {
+        let (_root, profile) = profile();
+        let (access, contact) = pending_legacy(&profile);
+        if incoming {
+            contact
+                .execute("DELETE FROM outbound_contact_request", [])
+                .unwrap();
+            access.execute("INSERT INTO contact_applications VALUES(printf('%064x',2),'peer',zeroblob(32),'71859e65e8465e1496e7f4aec0fcc5b3972612e73c1d91fe18970329b18d7471','pending',10,90)",[]).unwrap();
+        }
+        drop((access, contact));
+        initialize_config(&profile).unwrap();
+        initialize_config(&profile).unwrap();
+        let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let row: (String, String, String) = db
+            .query_row(
+                "SELECT status,description,offers_json FROM contact WHERE name='peer'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, if incoming { "applicant" } else { "recipient" });
+        assert_eq!(row.1, if incoming { "" } else { "hello" });
+        assert_eq!(row.2, r#"{"/notes":["POST"]}"#);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM access_rule", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn unconfirmed_request_keeps_its_key_and_content_without_creating_a_relationship() {
+    let (_root, profile) = profile();
+    let (access, contact) = pending_legacy(&profile);
+    access.execute("DELETE FROM contacts", []).unwrap();
+    contact.execute("UPDATE outbound_contact_request SET state='queued',contact_id=NULL,remote_deadline=NULL",[]).unwrap();
+    let read = |db: &Connection| {
+        db.query_row("SELECT application_id,description,requested,offered,state FROM outbound_contact_request",[],|row| {
+        Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?))
+    }).unwrap()
+    };
+    let original = read(&contact);
+    drop((access, contact));
+    initialize_config(&profile).unwrap();
+    let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert!(
+        !db.prepare("SELECT 1 FROM contact")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    let backup = Connection::open_with_flags(
+        profile.join(".volume/sys/.legacy-backup-identity-v1/contact/database"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert_eq!(read(&backup), original);
+}
+
+#[test]
+fn ambiguous_legacy_contacts_never_publish_local_approval_authority() {
+    for change in [
+        "contact_id=8",
+        "target_subject=printf('%064x',3)",
+        "state='queued'",
+        "created_at=9",
+        "remote_deadline=89",
+        r#"requested='{"groups":[],"access":{}}'"#,
+        r#"offered='{"groups":[],"access":{}}'"#,
+        "missing",
+        "both",
+        "blocked",
+        "transferred",
+        "future",
+        "not-an-allow",
+        "wrong-hash",
+    ] {
+        let (_root, profile) = profile();
+        let (access, contact) = pending_legacy(&profile);
+        match change {
+            "missing" => contact.execute("DELETE FROM outbound_contact_request",[]),
+            "both" => access.execute("INSERT INTO contact_applications VALUES(printf('%064x',2),'peer',zeroblob(32),'71859e65e8465e1496e7f4aec0fcc5b3972612e73c1d91fe18970329b18d7471','pending',10,90)",[]),
+            "future" => contact.execute("PRAGMA user_version=9",[]),
+            "wrong-hash" => {
+                contact.execute("DELETE FROM outbound_contact_request",[]).unwrap();
+                access.execute("INSERT INTO contact_applications VALUES(printf('%064x',2),'peer',zeroblob(32),printf('%064x',3),'pending',10,90)",[])
+            }
+            "not-an-allow" => access.execute(r#"UPDATE contacts SET status=2,offers='{"/notes":{"allow":[],"review":["GET"],"deny":["POST"]}}'"#,[]),
+            "blocked" => access.execute("UPDATE contacts SET status=5",[]),
+            "transferred" => access.execute("UPDATE contacts SET status=3",[]),
+            _ => contact.execute(&format!("UPDATE outbound_contact_request SET {change}"),[]),
+        }.unwrap();
+        assert!(initialize_config(&profile).is_err(), "{change}");
+        assert!(!profile.join(IDENTITY_DATABASE).exists());
+        assert!(profile.join(".volume/sys/access/database").exists());
+        assert!(profile.join(".volume/sys/contact/database").exists());
+    }
+}
+
+#[test]
+#[ignore = "requires explicitly selected closed split-database archives via PISHOO_LEGACY_PROFILES"]
+fn released_split_archives_import_only_into_temporary_identities() {
+    let profiles = std::env::var_os("PISHOO_LEGACY_PROFILES").unwrap();
+    let mut checked = 0;
+    for base in std::env::split_paths(&profiles) {
+        let archive = base.join(".volume/sys/.legacy-backup-identity-v1");
+        let root = tempfile::tempdir().unwrap();
+        let profile =
+            IdentityProfile::try_from(root.path().join(base.file_name().unwrap())).unwrap();
+        for name in ["setting", "pkg", "access", "contact"] {
+            let source = archive.join(name);
+            // Only closed archives are eligible for a physical copy. Never
+            // use a bare main file as a snapshot of a running database.
+            for suffix in ["-wal", "-shm", "-journal"] {
+                assert!(
+                    !source
+                        .join(format!("database{suffix}"))
+                        .try_exists()
+                        .unwrap()
+                );
+            }
+            let dir = profile.join(format!(".volume/sys/{name}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            assert!(
+                source
+                    .join("database")
+                    .symlink_metadata()
+                    .unwrap()
+                    .is_file()
+            );
+            std::fs::copy(source.join("database"), dir.join("database")).unwrap();
+        }
+        initialize_config(&profile).unwrap();
+        initialize_config(&profile).unwrap();
+        let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(schema_version(&db).unwrap(), 4);
+        assert!(
+            !db.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        let original = profile.join(".volume/sys/.legacy-backup-identity-v1/contact/database");
+        let drafts =
+            Connection::open_with_flags(original, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut pending=drafts.prepare("SELECT target_name,target_subject,created_at FROM outbound_contact_request WHERE state='pending'").unwrap();
+        let mut rows = pending.query([]).unwrap();
+        let mut matched = 0;
+        while let Some(row) = rows.next().unwrap() {
+            let status: String = db
+                .query_row(
+                    "SELECT status FROM contact WHERE name=?1 AND subject_id=?2 AND created_at=?3",
+                    params![
+                        row.get::<_, String>(0).unwrap(),
+                        row.get::<_, String>(1).unwrap(),
+                        row.get::<_, i64>(2).unwrap()
+                    ],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "recipient");
+            matched += 1;
+        }
+        checked += 1;
+        println!("archive {checked}: {matched} confirmed outbound pending applications");
+    }
+    assert!(checked > 0);
 }

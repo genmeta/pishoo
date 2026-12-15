@@ -3,7 +3,7 @@ use std::{ffi::OsStr, fs::File, os::unix::fs::MetadataExt};
 
 use serde_json::Value;
 
-use super::{package_metadata, package_name};
+use super::package_name;
 use crate::{Error, Result, identity::IdentityProfile};
 
 fn child_dir(parent: &std::fs::File, name: &std::ffi::OsStr) -> Result<std::fs::File> {
@@ -276,13 +276,13 @@ pub(super) fn versioned_app_name(id: &str, metadata: &serde_json::Value) -> Resu
 pub(super) fn write_expanded(
     dir: &std::fs::File,
     package: &super::PackageFiles,
-    id: &str,
+    leaf: &str,
     kind: &str,
 ) -> Result<()> {
     if kind == "lib" {
         write_component(
             dir,
-            &versioned_wasm_name(id, &package_metadata(package)?)?,
+            leaf,
             super::format::waz_backend(package).ok_or_else(expanded_error)?,
         )?;
     } else {
@@ -430,11 +430,11 @@ pub(crate) fn installed_app_directory(root: &File, id: &str, metadata: &Value) -
     resource_directory(root, &versioned_app_name(id, metadata)?, false)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileFingerprint {
     pub(crate) device: u64,
     pub(crate) inode: u64,
-    size: u64,
+    pub(crate) size: u64,
     modified: (i64, i64),
     changed: (i64, i64),
 }
@@ -456,14 +456,20 @@ pub(super) fn regular_fingerprint(root: &File, path: &str) -> Result<FileFingerp
     if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
         return Err(expanded_error());
     }
+    Ok(FileFingerprint::from(stat))
+}
+
+impl From<rustix::fs::Stat> for FileFingerprint {
     #[allow(clippy::unnecessary_cast)]
-    Ok(FileFingerprint {
-        device: stat.st_dev as u64,
-        inode: stat.st_ino as u64,
-        size: stat.st_size as u64,
-        modified: (stat.st_mtime as i64, stat.st_mtime_nsec as i64),
-        changed: (stat.st_ctime as i64, stat.st_ctime_nsec as i64),
-    })
+    fn from(stat: rustix::fs::Stat) -> Self {
+        Self {
+            device: stat.st_dev as u64,
+            inode: stat.st_ino as u64,
+            size: stat.st_size as u64,
+            modified: (stat.st_mtime as i64, stat.st_mtime_nsec as i64),
+            changed: (stat.st_ctime as i64, stat.st_ctime_nsec as i64),
+        }
+    }
 }
 
 pub(crate) fn registered_wasm_fingerprint(

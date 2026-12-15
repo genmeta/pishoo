@@ -128,21 +128,21 @@ async fn local_service_admission_uses_the_bound_provider_authorization_declarati
     let mut target = host_lib(&root.path().join("target"));
     Arc::get_mut(&mut target).unwrap().id = "dev.genmeta.tech.dhttp.net/std/comm/message".into();
     Arc::get_mut(&mut target).unwrap().openapi = serde_json::from_value(json!({
-        "openapi":"3.1.0","info":{"title":"Message","version":"2"},
+        "openapi":"3.1.0","info":{"title":"Message","version":"2.0.0"},
         "paths":{"/comm/message/list":{"get":{}}},"x-pishoo-service-authorization":true
     }))
     .unwrap();
     let mut older = host_lib(&root.path().join("older"));
     Arc::get_mut(&mut older).unwrap().id = target.id.clone();
     Arc::get_mut(&mut older).unwrap().openapi = serde_json::from_value(json!({
-        "openapi":"3.1.0","info":{"title":"Message","version":"1"},
+        "openapi":"3.1.0","info":{"title":"Message","version":"1.0.0"},
         "paths":{"/comm/message/list":{"get":{}}}
     }))
     .unwrap();
     let mut standard = host_lib(&root.path().join("standard"));
     Arc::get_mut(&mut standard).unwrap().id = target.id.clone();
     Arc::get_mut(&mut standard).unwrap().openapi = serde_json::from_value(json!({
-        "openapi":"3.1.0","info":{"title":"Message","version":"3"},
+        "openapi":"3.1.0","info":{"title":"Message","version":"3.0.0"},
         "paths":{
             "/comm/message/list":{"get":{}},
             "/comm/message/{topic}/photo":{"get":{},"delete":{}}
@@ -202,7 +202,7 @@ async fn local_service_admission_uses_the_bound_provider_authorization_declarati
         request.extensions_mut().insert(endpoint.clone());
         if provider
             .as_ref()
-            .is_some_and(|provider| provider.openapi.info.version == "3")
+            .is_some_and(|provider| provider.openapi.info.version == "3.0.0")
         {
             sandbox
                 .write()

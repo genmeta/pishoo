@@ -1,8 +1,10 @@
-//! Each Lib has a bounded pool for its private SQLite database.
+//! All live instances using one business volume share admission and SQLite leases.
 use std::{
-    path::PathBuf,
+    collections::HashMap,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -15,6 +17,10 @@ use rusqlite::{
     types::{Value as SqlValue, ValueRef},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::{
+    sync::CancellationToken,
+    task::{TaskTracker, task_tracker::TaskTrackerToken},
+};
 use wasmtime::component::Resource;
 
 use super::{
@@ -26,48 +32,178 @@ type Result<T> = std::result::Result<T, DbError>;
 const CONNECTIONS: usize = 8;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
+mod inspect;
+pub(crate) use inspect::StorageCheck;
+
+type Directory = (u64, u64);
+
+fn directory_id(path: &Path) -> std::io::Result<Directory> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::other("invalid Lib volume"));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+// A retired instance can still own a lease or a running Wasm task. Weak
+// entries allow its replacement to find it without keeping any volume alive.
+#[derive(Default)]
+pub(in crate::sandbox) struct Pools(Mutex<HashMap<Directory, Weak<Pool>>>);
+
+impl Pools {
+    // A missing or newly created directory at an existing volume's path
+    // cannot take over that volume while any instance still holds it.
+    fn check_unbound(pools: &HashMap<Directory, Weak<Pool>>, path: &Path) -> std::io::Result<()> {
+        if pools
+            .values()
+            .filter_map(Weak::upgrade)
+            .any(|pool| pool.path == path)
+        {
+            return Err(std::io::Error::other(
+                "live Lib volume was moved or replaced",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(in crate::sandbox) fn check_missing(&self, directory: &Path) -> std::io::Result<()> {
+        Self::check_unbound(&self.0.lock().unwrap(), &directory.join("database"))
+    }
+
+    pub(in crate::sandbox) fn get(&self, directory: &Path) -> std::io::Result<Arc<Pool>> {
+        let key = directory_id(directory)?;
+        let path = directory.join("database");
+        let mut pools = self.0.lock().unwrap();
+        if let Some(pool) = pools.get(&key).and_then(Weak::upgrade) {
+            if pool.path != path {
+                return Err(std::io::Error::other("aliased Lib volume"));
+            }
+            return Ok(pool);
+        }
+        pools.retain(|_, pool| pool.strong_count() != 0);
+        Self::check_unbound(&pools, &path)?;
+        let pool = Arc::new(Pool {
+            path,
+            directory: key,
+            state: Mutex::default(),
+            permits: Arc::new(Semaphore::new(CONNECTIONS)),
+            active: TaskTracker::new(),
+        });
+        pools.insert(key, Arc::downgrade(&pool));
+        Ok(pool)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    idle: Vec<Connection>,
+    opened_inode: Option<u64>,
+    // Closing a raw descriptor before the SQLite handles can drop POSIX locks.
+    // Retain at most the main/WAL pair until drain or final pool destruction.
+    readers: HashMap<String, Arc<std::fs::File>>,
+    stopping: CancellationToken,
+}
+
 pub(in crate::sandbox) struct Pool {
     path: PathBuf,
-    idle: Mutex<Vec<Connection>>,
+    directory: Directory,
+    state: Mutex<State>,
     permits: Arc<Semaphore>,
+    active: TaskTracker,
+}
+
+// Only this guard can resume a paused volume. The guard must outlive
+// exclusive work; cancellation while waiting restores normal admission.
+pub(in crate::sandbox) struct Pause(Arc<Pool>);
+
+// The execution, its leases, and any detached cleanup own the same
+// admission. Neither tracker can finish while one of those references lives.
+pub(in crate::sandbox) struct Admission {
+    pool: Arc<Pool>,
+    _volume: TaskTrackerToken,
+    _server: TaskTrackerToken,
+}
+
+impl Pause {
+    pub(in crate::sandbox) fn is_drained(&self) -> bool {
+        let state = self.0.state.lock().unwrap();
+        state.idle.is_empty() && state.readers.is_empty() && self.0.active.is_empty()
+    }
+
+    pub(in crate::sandbox) async fn drain(self) -> Self {
+        let idle = std::mem::take(&mut self.0.state.lock().unwrap().idle);
+        if !idle.is_empty() {
+            // Closing the last WAL connection may checkpoint. Keep the worker
+            // counted even if this waiter times out and another pause begins.
+            let pool = self.0.clone();
+            self.0.active.spawn_blocking(move || {
+                drop(idle);
+                drop(pool);
+            });
+        }
+        self.0.active.wait().await;
+        {
+            let mut state = self.0.state.lock().unwrap();
+            state.readers.clear();
+            state.opened_inode = None;
+        }
+        self
+    }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        // Old queued borrowers and returning leases retain their cancelled
+        // token. The semaphore was never closed and keeps its original limit.
+        self.0.active.reopen();
+        state.stopping = CancellationToken::new();
+    }
 }
 
 impl Pool {
-    pub(in crate::sandbox) fn new(path: PathBuf) -> Pool {
-        Self {
-            path,
-            idle: Mutex::new(Vec::new()),
-            permits: Arc::new(Semaphore::new(CONNECTIONS)),
+    pub(in crate::sandbox) fn pause(self: &Arc<Self>) -> Option<Pause> {
+        let state = self.state.lock().unwrap();
+        if state.stopping.is_cancelled() {
+            return None;
         }
+        state.stopping.cancel();
+        self.active.close();
+        Some(Pause(self.clone()))
     }
 
-    async fn run<T: Send + 'static>(
+    pub(in crate::sandbox) fn admit(
         self: &Arc<Self>,
-        operation: impl FnOnce(Lease) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        // An invocation holding its own transactions must never wait indefinitely
-        // for another connection when all concurrent invocations do the same.
-        let permit =
-            tokio::time::timeout(Duration::from_secs(3), self.permits.clone().acquire_owned())
-                .await
-                .map_err(|_| DbError::Busy)?
-                .map_err(internal)?;
-        let pool = self.clone();
-        cancellable(move |aborted| {
-            let idle = pool.idle.lock().unwrap().pop();
-            let connection = match idle {
-                Some(connection) => connection,
-                None => pool.connect()?,
-            };
-            let lease = Lease {
-                connection: Some(connection),
-                pool,
-                _permit: permit,
-            };
-            watch(lease.connection(), aborted);
-            operation(lease)
+        tasks: &TaskTracker,
+    ) -> Option<Arc<Admission>> {
+        let state = self.state.lock().unwrap();
+        (!state.stopping.is_cancelled()).then(|| {
+            Arc::new(Admission {
+                pool: self.clone(),
+                _volume: self.active.token(),
+                _server: tasks.token(),
+            })
         })
-        .await
+    }
+
+    fn file_inode(&self) -> std::io::Result<u64> {
+        let meta = self.path.symlink_metadata()?;
+        if !meta.is_file() || meta.dev() != self.directory.0 || meta.nlink() != 1 {
+            return Err(std::io::Error::other("invalid managed database file"));
+        }
+        Ok(meta.ino())
+    }
+
+    // Never silently create a replacement after the previously opened
+    // database disappeared, or lend a handle to an unlinked database.
+    fn verify_source(&self) -> std::io::Result<()> {
+        let expected = self.state.lock().unwrap().opened_inode;
+        if let Some(inode) = expected
+            && self.file_inode()? != inode
+        {
+            return Err(std::io::Error::other("managed database file changed"));
+        }
+        Ok(())
     }
 
     fn connect(&self) -> Result<Connection> {
@@ -85,6 +221,7 @@ impl Pool {
             Err(error) => return Err(internal(error)),
         }
         crate::fs::secure_database_files(&directory).map_err(internal)?;
+        let inode = self.file_inode().map_err(internal)?;
         let connection = Connection::open_with_flags(
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -112,14 +249,72 @@ impl Pool {
             )
             .map_err(sql_error)?;
         crate::fs::secure_database_files(&directory).map_err(internal)?;
+        if self.file_inode().map_err(internal)? != inode
+            || *self.state.lock().unwrap().opened_inode.get_or_insert(inode) != inode
+        {
+            return Err(internal("managed database changed during open"));
+        }
         Ok(connection)
+    }
+}
+
+impl Admission {
+    async fn run<T: Send + 'static>(
+        self: &Arc<Self>,
+        operation: impl FnOnce(Lease) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let stopping = {
+            let state = self.pool.state.lock().unwrap();
+            if state.stopping.is_cancelled() {
+                return Err(DbError::Busy);
+            }
+            state.stopping.clone()
+        };
+        let permit = tokio::select! {
+            biased;
+            _ = stopping.cancelled() => return Err(DbError::Busy),
+            permit = tokio::time::timeout(Duration::from_secs(3), self.pool.permits.clone().acquire_owned()) => {
+                permit.map_err(|_| DbError::Busy)?.map_err(internal)?
+            }
+        };
+        let admission = self.clone();
+        cancellable(move |aborted| {
+            let pool = &admission.pool;
+            if directory_id(pool.path.parent().unwrap()).map_err(internal)? != pool.directory {
+                return Err(internal("Lib volume changed"));
+            }
+            pool.verify_source().map_err(internal)?;
+            let idle = {
+                let mut state = pool.state.lock().unwrap();
+                if stopping.is_cancelled() {
+                    return Err(DbError::Busy);
+                }
+                state.idle.pop()
+            };
+            let connection = match idle {
+                Some(connection) => connection,
+                None => pool.connect()?,
+            };
+            let lease = Lease {
+                connection: Some(connection),
+                stopping,
+                _permit: permit,
+                admission,
+            };
+            watch(lease.connection(), aborted);
+            operation(lease)
+        })
+        .await
     }
 }
 
 struct Lease {
     connection: Option<Connection>,
-    pool: Arc<Pool>,
+    stopping: CancellationToken,
     _permit: OwnedSemaphorePermit,
+    // Released only after Lease::drop has rolled back and returned or closed
+    // the physical connection, including Transaction::drop on a blocking worker.
+    admission: Arc<Admission>,
 }
 
 impl Lease {
@@ -133,7 +328,10 @@ impl Drop for Lease {
         let connection = self.connection.take().unwrap();
         connection.progress_handler(0, None::<fn() -> bool>);
         if connection.is_autocommit() || connection.execute_batch("ROLLBACK").is_ok() {
-            self.pool.idle.lock().unwrap().push(connection);
+            let mut state = self.admission.pool.state.lock().unwrap();
+            if !self.stopping.is_cancelled() {
+                state.idle.push(connection);
+            }
         }
     }
 }
@@ -329,12 +527,6 @@ fn batch(conn: &Connection, sql: &str) -> Result<()> {
 }
 
 impl StoreData {
-    fn database(&self) -> Result<Arc<Pool>> {
-        self.database
-            .clone()
-            .ok_or_else(|| internal("no Lib database"))
-    }
-
     async fn transaction<T: Send + 'static>(
         &mut self,
         handle: Resource<Transaction>,
@@ -384,19 +576,19 @@ impl StoreData {
 
 impl db::Host for StoreData {
     async fn query(&mut self, sql: String, params: Vec<Value>) -> Result<Vec<Row>> {
-        self.database()?
+        self.admission
             .run(move |lease| query(lease.connection(), &sql, params))
             .await
     }
 
     async fn execute(&mut self, sql: String, params: Vec<Value>) -> Result<ExecResult> {
-        self.database()?
+        self.admission
             .run(move |lease| execute(lease.connection(), &sql, params))
             .await
     }
 
     async fn execute_batch(&mut self, sql: String) -> Result<()> {
-        self.database()?
+        self.admission
             .run(move |lease| batch(lease.connection(), &sql))
             .await
     }
@@ -408,7 +600,7 @@ impl db::Host for StoreData {
             .try_acquire_owned()
             .map_err(|_| DbError::Busy)?;
         let transaction = self
-            .database()?
+            .admission
             .run(move |lease| {
                 lease
                     .connection()

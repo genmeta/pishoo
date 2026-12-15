@@ -268,17 +268,43 @@ fn owner_transfer_and_missing_old_evidence_cannot_seed_an_update_from_new_claims
         [],
     )
     .unwrap();
-    let mut legitimate = fixture("root", "2.0.0", 'a', &[]);
+    let legitimate = fixture("root", "2.0.0", 'a', &[]);
     assert!(
-        crate::package::install::install_packages(&profile, &[legitimate.clone()], &mut sandbox)
-            .is_err()
+        crate::package::install::install_packages(
+            &profile,
+            std::slice::from_ref(&legitimate),
+            &mut sandbox
+        )
+        .is_err()
     );
     let mut forged = legitimate.clone();
     forged.2["_previous_release"] = old.2.clone();
-    forged.2["_previous_release"]["publication_receipt"] = Value::Null;
+    // Even authentic historical data embedded in a new response is not
+    // evidence from an independent lookup.
     assert!(crate::package::install::install_packages(&profile, &[forged], &mut sandbox).is_err());
-    legitimate.2["_previous_release"] = old.2;
-    crate::package::install::install_packages(&profile, &[legitimate], &mut sandbox).unwrap();
+    let (id, bytes, proof) = legitimate;
+    let package =
+        crate::package::store::verify_release(&bytes, &proof, "alice.dhttp.net", "root", "2.0.0")
+            .unwrap();
+    let mut releases = [crate::package::store::Release {
+        id,
+        package,
+        proof,
+        previous: Some(old.2),
+        requested: true,
+    }];
+    let compiled =
+        crate::package::install::compile_releases(&sandbox.runtime, &profile, &mut releases)
+            .unwrap();
+    let baseline = crate::package::plan::Baseline::read(&profile).unwrap();
+    crate::package::install::install_precompiled(
+        &profile,
+        &releases,
+        compiled,
+        &mut sandbox,
+        &baseline,
+    )
+    .unwrap();
 }
 
 #[test]

@@ -16,6 +16,11 @@ mod runtime;
 pub(crate) const IDENTITY_DATABASE: &str = ".volume/sys/database";
 pub(crate) const LEGACY_SETTING: &str = ".volume/sys/setting/database";
 const SCHEMA_VERSION: i64 = 4;
+pub(crate) fn multi_version(db: &Connection) -> Result<bool> {
+    Ok(cfg!(feature = "multi-version") && schema_version(db)? == 5)
+}
+#[cfg(feature = "multi-version")]
+mod releases;
 const V2_PERMISSION_CATALOG: &str = include_str!("sql/migrations/v2_permission_catalog.sql");
 const V3_CONTACT_APPLICATION_STATUS: &str =
     include_str!("sql/migrations/v3_contact_application_status.sql");
@@ -31,6 +36,13 @@ pub(super) fn has_host_config(profile: &IdentityProfile) -> Result<bool> {
 }
 
 pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
+    initialize(profile, false)
+}
+
+// Merely discovering a v4 profile must never migrate it. The multi-version
+// build opts one profile in through the existing explicit configure --init.
+pub(crate) fn initialize(profile: &IdentityProfile, opt_in: bool) -> Result<()> {
+    let upgrade = cfg!(feature = "multi-version") && opt_in;
     let database = profile.join(IDENTITY_DATABASE);
     DirBuilder::new()
         .recursive(true)
@@ -41,17 +53,28 @@ pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
     if database.try_exists()? {
         let conn = connect_config(profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let version = schema_version(&conn)?;
-        if matches!(version, 1..=3) {
+        if (1..SCHEMA_VERSION).contains(&version) || (version == 4 && upgrade) {
             drop(conn);
             let mut conn = connect_config(profile, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if schema_version(&tx)? != version {
+                return Err(Error::InvalidConfig(
+                    "identity schema changed during migration".into(),
+                ));
+            }
             if version == 1 {
                 tx.execute_batch(V2_PERMISSION_CATALOG)?;
             }
             if version <= 2 {
                 tx.execute_batch(V3_CONTACT_APPLICATION_STATUS)?;
             }
-            tx.execute_batch(V4_CONTACT_WITHOUT_APPLICATION_ID)?;
+            if version <= 3 {
+                tx.execute_batch(V4_CONTACT_WITHOUT_APPLICATION_ID)?;
+            }
+            #[cfg(feature = "multi-version")]
+            if upgrade {
+                releases::upgrade(&tx)?;
+            }
             tx.commit()?;
         } else {
             require_version(&conn)?;
@@ -86,9 +109,9 @@ pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
     access_control::init_schema(&tx)?;
     tx.execute_batch(include_str!("sql/identity.sql"))?;
     if legacy {
-        migration::import(sys, &tx)?;
+        migration::import(sys, profile.name(), &tx)?;
         tx.execute_batch(V2_PERMISSION_CATALOG)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.pragma_update(None, "user_version", 4)?;
     } else {
         tx.execute_batch(
             "INSERT INTO access_rule (grantee,method,api,effect,created_at,updated_at) VALUES
@@ -104,6 +127,10 @@ pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
              VALUES (?1,'GET','/std/acl/review/list','allow',unixepoch(),unixepoch())",
             [profile.name()],
         )?;
+    }
+    #[cfg(feature = "multi-version")]
+    if upgrade {
+        releases::upgrade(&tx)?;
     }
     tx.commit()?;
     conn.close().map_err(|(_, error)| error)?;
@@ -177,7 +204,7 @@ fn schema_version(conn: &Connection) -> Result<i64> {
 
 pub(super) fn require_version(conn: &Connection) -> Result<()> {
     let version = schema_version(conn)?;
-    if version != SCHEMA_VERSION {
+    if version != SCHEMA_VERSION && !(cfg!(feature = "multi-version") && version == 5) {
         return Err(Error::InvalidConfig(format!(
             "unsupported identity database schema {version}"
         )));

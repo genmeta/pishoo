@@ -20,7 +20,11 @@ fn file_error(error: FsError) -> Error {
 }
 
 impl Storage {
-    pub(in crate::sandbox) async fn migrate(self: &Arc<Self>, subject: &str) -> Result<()> {
+    pub(in crate::sandbox) async fn migrate(
+        self: &Arc<Self>,
+        subject: &str,
+        admission: Arc<crate::sandbox::Admission>,
+    ) -> Result<()> {
         if !matches!(self.namespace.as_str(), MESSAGE | GROUP | PROFILE) {
             return Ok(());
         }
@@ -28,7 +32,11 @@ impl Storage {
             .get_or_try_init(|| async {
                 let storage = self.clone();
                 let subject = subject.to_owned();
-                tokio::task::spawn_blocking(move || storage.migrate_released(&subject)).await?
+                tokio::task::spawn_blocking(move || {
+                    let _admission = admission;
+                    storage.migrate_released(&subject)
+                })
+                .await?
             })
             .await?;
         Ok(())

@@ -242,7 +242,61 @@ async fn sandbox_close_retires_standard_http_streams() {
         .execute(request("/idle", empty()))
         .await
         .unwrap();
-    sandbox.close();
-    Sandbox::wait(sandbox.tasks.clone()).await.unwrap();
+    sandbox.close().wait().await.unwrap();
     drop(response);
+}
+
+#[tokio::test]
+async fn shared_volume_admission_lasts_until_the_guest_exits_after_early_headers() {
+    let directory = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(WasmRuntime::new().unwrap());
+    let load = |path: &Path, version: &str| {
+        let mut lib = Lib::load(runtime.clone(), "test".into(), &component(EARLY), path).unwrap();
+        lib.openapi.info.version = version.to_owned();
+        Arc::new(lib)
+    };
+    let old = load(directory.path(), "0.3.9");
+    let next = load(directory.path(), "0.3.10");
+    let independent = load(other.path(), "0.3.10");
+    assert!(Arc::ptr_eq(&old.database, &next.database));
+    assert!(!Arc::ptr_eq(&old.database, &independent.database));
+    let tasks = TaskTracker::new();
+    let (tx, body) = upload();
+    let response = invoke(old.clone(), &tasks)
+        .await
+        .execute(request("/early", body))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.headers()["x-handler-mode"],
+        "respond-then-read-request"
+    );
+    let mut drain = Box::pin(next.database.pause().unwrap().drain());
+    assert!(futures::poll!(&mut drain).is_pending());
+    assert!(old.admit(&tasks).is_err());
+    assert!(next.admit(&tasks).is_err());
+    assert!(independent.admit(&tasks).is_ok());
+    drop(response);
+    drop(tx);
+    let pause = tokio::time::timeout(Duration::from_secs(5), drain)
+        .await
+        .unwrap();
+    assert!(pause.is_drained());
+    assert!(tasks.is_empty());
+    drop(pause);
+    assert!(next.admit(&tasks).is_ok());
+}
+
+#[tokio::test]
+async fn stopping_during_a_prepared_invocation_counts_it_before_the_first_poll() {
+    let directory = tempfile::tempdir().unwrap();
+    let lib = load(READ, directory.path());
+    let tasks = TaskTracker::new();
+    let invocation = invoke(lib.clone(), &tasks).await;
+    let mut drain = Box::pin(lib.database.pause().unwrap().drain());
+    assert!(futures::poll!(&mut drain).is_pending());
+    assert_eq!(tasks.len(), 1);
+    drop(invocation);
+    assert!(drain.await.is_drained());
 }

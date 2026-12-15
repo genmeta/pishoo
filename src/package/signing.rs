@@ -191,9 +191,7 @@ pub(super) fn verify_receipt(metadata: &Value, at: i64) -> Result<()> {
     #[cfg(not(test))]
     let root = dhttp::DHTTP_ROOT_CA_DER.to_vec();
     #[cfg(test)]
-    let root = crate::package::tests::packages::signing_root()
-        .as_ref()
-        .to_vec();
+    let root = test_support::registry_anchor();
     verify_receipt_with_root(metadata, at, &root)
 }
 
@@ -414,4 +412,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "../../tests/common/package_signing.rs"]
-mod test_support;
+pub(super) mod test_support;

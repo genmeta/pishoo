@@ -11,24 +11,33 @@ mod files;
 mod format;
 pub(crate) mod install;
 mod manifest;
+mod permissions;
+mod plan;
 mod registry;
+mod releases;
 mod signing;
 mod store;
+mod version;
 
 pub(crate) use files::{
     FileFingerprint, app_file, app_mount, app_name, identity_lock, installed_app_directory,
     lib_data_path, move_identity_resource, read_runtime_wasm, registered_app_inode,
     registered_wasm_file, registered_wasm_fingerprint, resource_directory, valid_id,
 };
+pub(crate) use format::PackageFiles;
 #[cfg(test)]
 pub(crate) use format::read_package;
-pub(crate) use format::{PackageFiles, package_metadata, package_openapi, release_version};
+#[cfg(test)]
+pub(crate) use format::{package_metadata, package_openapi};
 pub(crate) use manifest::{api_path_matches, api_paths_overlap};
 pub use manifest::{validate_lib, validate_openapi};
-pub(crate) use registry::installed_packages;
+#[cfg(feature = "multi-version")]
+pub(crate) use registry::checked_documents;
+pub(crate) use registry::{installed_packages, release_snapshot};
 pub(crate) use store::install_store_package;
 #[cfg(test)]
 pub(crate) use store::{STORE_NAME, STORE_OWNER};
+pub(crate) use version::{release_version, satisfies};
 #[cfg(test)]
 #[path = "../tests/common/package_files.rs"]
 mod fixture_files;
@@ -50,42 +59,41 @@ pub(crate) fn is_standard_author(author: &str) -> bool {
     matches!(author, "std.dhttp.net" | "dev.genmeta.tech.dhttp.net")
 }
 
-fn lib_metadata(package: &PackageFiles, id: Option<&str>) -> serde_json::Value {
-    // Installed packages are trusted after installation. Catalog reads parse
-    // display metadata without repeating package or OpenAPI policy validation.
-    let mut value = match package_metadata(package) {
-        Ok(value) => value,
-        Err(error) => return serde_json::json!({"id":id,"error":error.to_string()}),
-    };
+/// Derive the mount from the verified full package identity. A local
+/// name beginning with "std/" does not confer a standard publisher.
+pub(crate) fn api_prefix(id: &str) -> String {
+    if id
+        .split_once('/')
+        .is_some_and(|(author, _)| is_standard_author(author))
+    {
+        "/std".to_owned()
+    } else {
+        format!("/{}", package_name(id))
+    }
+}
+
+// The published same-version response includes the OpenAPI document but
+// leaves the registry's endpoints array empty. Detail and new installs expand it.
+fn describe_api(
+    value: &mut serde_json::Value,
+    api: &oas3::OpenApiV3Spec,
+    expand: bool,
+) -> Result<()> {
+    value["openapi"] =
+        serde_json::to_value(api).map_err(|error| Error::InvalidComponent(error.to_string()))?;
+    if !expand {
+        return Ok(());
+    }
+    let id = value["id"].as_str().ok_or_else(files::expanded_error)?;
+    let prefix = api_prefix(id);
     let mut endpoints = Vec::new();
-    if format::waz_backend(package).is_some() {
-        let identity = id.unwrap_or_else(|| value["id"].as_str().unwrap());
-        let prefix = if crate::package::is_standard_author(identity.split('/').next().unwrap_or(""))
-        {
-            "/std".to_owned()
-        } else {
-            format!(
-                "/{}",
-                identity.split_once('/').map_or(identity, |(_, name)| name)
-            )
-        };
-        let openapi: oas3::OpenApiV3Spec = match package_openapi(package).and_then(|bytes| {
-            serde_json::from_slice(bytes)
-                .map_err(|error| Error::InvalidComponent(error.to_string()))
-        }) {
-            Ok(openapi) => openapi,
-            Err(error) => return serde_json::json!({"id":id,"error":error.to_string()}),
-        };
-        if let Some(paths) = &openapi.paths {
-            for (path, item) in paths {
-                for (method, operation) in item.methods() {
-                    let path = format!("{prefix}{path}");
-                    endpoints.push(serde_json::json!({"method":method.as_str(),"path":path,
-                        "description":operation.summary.as_deref().or(operation.description.as_deref())}));
-                }
-            }
+    for (path, item) in api.paths.iter().flatten() {
+        for (method, operation) in item.methods() {
+            endpoints.push(serde_json::json!({
+                "method":method.as_str(),"path":format!("{prefix}{path}"),
+                "description":operation.summary.as_deref().or(operation.description.as_deref()),
+            }));
         }
-        value["openapi"] = serde_json::to_value(&openapi).unwrap();
     }
     endpoints.sort_by(|a, b| {
         a["path"]
@@ -94,10 +102,43 @@ fn lib_metadata(package: &PackageFiles, id: Option<&str>) -> serde_json::Value {
             .then_with(|| a["method"].as_str().cmp(&b["method"].as_str()))
     });
     value["endpoints"] = endpoints.into();
-    if let Some(id) = id {
-        value["id"] = id.into();
+    Ok(())
+}
+
+pub(crate) fn check_host(requirement: Option<&serde_json::Value>) -> crate::Result<()> {
+    let Some(raw) = requirement else {
+        return Ok(());
+    };
+    let (floor, required) = raw
+        .as_str()
+        .and_then(version::host_requirement)
+        .ok_or_else(|| {
+            crate::Error::InvalidComponent("invalid Pishoo version requirement".into())
+        })?;
+    let running = version::release(env!("CARGO_PKG_VERSION"))
+        .ok_or_else(|| crate::Error::InvalidConfig("invalid running Pishoo version".into()))?;
+    if !required.matches(&running) {
+        return Err(crate::Error::PackagePolicy {
+            code: if running < floor {
+                "host_version_too_low"
+            } else {
+                "host_version_too_high"
+            },
+            status: http::StatusCode::CONFLICT,
+        });
     }
-    value
+    Ok(())
+}
+
+fn release_response(
+    mut manifest: serde_json::Value,
+    api: Option<&oas3::OpenApiV3Spec>,
+) -> Result<serde_json::Value> {
+    manifest["endpoints"] = serde_json::json!([]);
+    if let Some(api) = api {
+        describe_api(&mut manifest, api, true)?;
+    }
+    Ok(manifest)
 }
 
 pub(crate) fn runtime_dependencies(
@@ -207,7 +248,11 @@ async fn pkg_management_request(
     let installing = method == Method::POST;
     let batch_remove = method == Method::DELETE && id.is_none();
     let reads_json = installing || batch_remove;
-    if request.uri().query().is_some() {
+    let all_versions = cfg!(feature = "multi-version")
+        && method == Method::GET
+        && id.is_some()
+        && request.uri().query() == Some("versions=all");
+    if request.uri().query().is_some() && !all_versions {
         return Err(Error::BadRequest("unexpected package query".into()));
     }
     if let Some(id) = &id {
@@ -279,29 +324,22 @@ async fn pkg_management_request(
         }
     };
     if batch_remove {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct RemovePackages {
-            packages: Vec<String>,
-        }
-        let input: RemovePackages = serde_json::from_slice(&bytes)
-            .map_err(|_| Error::BadRequest("invalid package removal JSON".into()))?;
-        if !(1..=100).contains(&input.packages.len()) {
-            return Err(Error::BadRequest("packages requires 1 to 100 IDs".into()));
-        }
+        let (targets, scoped) = releases::parse(&bytes)?;
         tokio::task::spawn_blocking(move || {
             let mut sandbox = sandbox.write().unwrap();
             if sandbox.tasks.is_closed() {
                 return Err(Error::Denied);
             }
-            let ids = input
-                .packages
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>();
-            install::remove_packages(&profile, &ids)?;
-            for id in ids {
-                retire_package(&mut sandbox, id);
+            if scoped {
+                install::remove_targets(&profile, &targets, &mut sandbox)?;
+            } else {
+                let ids = targets.iter().map(|t| t.id.as_str()).collect::<Vec<_>>();
+                install::remove_packages(&profile, &ids)?;
+                sandbox.update_packages(|next| {
+                    for id in ids {
+                        next.remove(id);
+                    }
+                });
             }
             Ok::<_, Error>(())
         })
@@ -369,6 +407,12 @@ async fn pkg_management_request(
         let detail = id.is_some();
         let (mut value, loaded) = tokio::task::spawn_blocking(move || -> Result<_> {
             let sandbox = sandbox.read().unwrap();
+            if all_versions {
+                return Ok((
+                    releases::detail(&profile, id.as_deref().unwrap(), &sandbox)?,
+                    None,
+                ));
+            }
             let mut value = installed_catalog(&profile, id.as_deref())?;
             let loaded = if detail {
                 sandbox.failures.describe(&mut value);
@@ -383,32 +427,7 @@ async fn pkg_management_request(
         })
         .await??;
         if let Some(lib) = loaded {
-            let id = value["id"].as_str().unwrap();
-            let prefix = if crate::package::is_standard_author(id.split('/').next().unwrap_or("")) {
-                "/std".to_owned()
-            } else {
-                format!("/{}", id.split_once('/').map_or(id, |(_, name)| name))
-            };
-            let mut endpoints = Vec::new();
-            if let Some(paths) = &lib.openapi.paths {
-                for (path, item) in paths {
-                    for (method, operation) in item.methods() {
-                        endpoints.push(serde_json::json!({
-                                "method": method.as_str(), "path": format!("{prefix}{path}"),
-                                "description": operation.summary.as_deref().or(operation.description.as_deref()),
-                            }));
-                    }
-                }
-            }
-            endpoints.sort_by(|a, b| {
-                a["path"]
-                    .as_str()
-                    .cmp(&b["path"].as_str())
-                    .then_with(|| a["method"].as_str().cmp(&b["method"].as_str()))
-            });
-            value["openapi"] = serde_json::to_value(&lib.openapi)
-                .map_err(|error| Error::InvalidComponent(error.to_string()))?;
-            value["endpoints"] = endpoints.into();
+            describe_api(&mut value, &lib.openapi, true)?;
         }
         let package_id = value
             .get("id")
@@ -455,19 +474,11 @@ async fn pkg_management_request(
             ));
         }
         install::remove_package(&profile, &registered)?;
-        retire_package(&mut sandbox, &registered);
+        sandbox.update_packages(|next| next.remove(&registered));
         Ok(())
     })
     .await??;
     Ok(StatusCode::NO_CONTENT.into_response())
-}
-
-fn retire_package(sandbox: &mut Sandbox, id: &str) {
-    sandbox.failures.remove(id);
-    sandbox.apps.remove(id);
-    if let Some(old) = sandbox.libs.remove(id) {
-        old.stream_retired.cancel();
-    }
 }
 
 #[cfg(test)]

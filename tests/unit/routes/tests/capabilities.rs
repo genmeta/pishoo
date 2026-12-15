@@ -30,8 +30,7 @@ async fn permission_catalog_uses_openapi_from_the_active_release() {
             Default::default(),
             &crate::package::tests::publisher("alice.dhttp.net", 'a'),
         );
-        let mut proof = crate::package::tests::packages::with_proof((id.to_owned(), bytes));
-        proof.2["_requested"] = true.into();
+        let proof = crate::package::tests::packages::with_proof((id.to_owned(), bytes));
         crate::package::install::install_packages(
             &profile,
             &[proof],
@@ -64,4 +63,81 @@ async fn permission_catalog_uses_openapi_from_the_active_release() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn catalog_keeps_full_mounts_and_reports_ambiguous_legacy_labels() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let sandbox = Arc::new(std::sync::RwLock::new(crate::sandbox::Sandbox::new(
+        Arc::new(crate::WasmRuntime::new().unwrap()),
+    )));
+    let router = capabilities_router(sandbox.clone());
+    let author = crate::package::tests::publisher("alice.dhttp.net", 'a');
+    let id = "alice.dhttp.net/suite/notes";
+    for (version, second_title) in [("1.0.0", "Write"), ("2.0.0", "阅读 / Read")] {
+        let document = json!({
+            "openapi":"3.1.0",
+            "info":{"title":"Notes","version":version,"description":"test","license":{"name":"MIT"}},
+            "x-pishoo":{"publisher":author.name(),"name":"suite/notes"},
+            "x-access-groups":{
+                "read":{"title":{"en":"Read","zh-CN":"阅读"},"app":true,"operations":["read","check"]},
+                "write":{"title":second_title,"operations":["write"]}
+            },
+            "paths":{"/entry/{id}":{
+                "get":{"operationId":"read","summary":"read","x-access-group":"read","responses":{"200":{"description":"ok"}}},
+                "head":{"operationId":"check","summary":"check","x-pishoo":{"access-group":"read"},"responses":{"200":{"description":"ok"}}},
+                "put":{"operationId":"write","summary":"write","x-access-group":"write","responses":{"200":{"description":"ok"}}},
+                "delete":{"operationId":"delete","summary":"not grouped","responses":{"204":{"description":"deleted"}}}
+            }}
+        });
+        let bytes = crate::package::tests::package_fixture(
+            &document,
+            include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm"),
+            std::collections::BTreeMap::from([("index.html".into(), b"Notes".to_vec())]),
+            &author,
+        );
+        crate::package::tests::install_fixture_packages(
+            &profile,
+            &[(id.to_owned(), bytes)],
+            &mut sandbox.write().unwrap(),
+        )
+        .unwrap();
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get("/std/acl/permission/list?details=1")
+                    .body(AxumBody::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(!response.headers().contains_key("Pishoo-Permission-Keys"));
+        let status = response.status();
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if version == "1.0.0" {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                body[format!("{id} · 阅读 / Read")]["endpoints"],
+                json!({
+                    "/app/suite/notes":["GET"],"/suite/notes/entry/{id}":["GET","HEAD"]
+                })
+            );
+            assert_eq!(
+                body[format!("{id} · Write")]["endpoints"],
+                json!({"/suite/notes/entry/{id}":["PUT"]})
+            );
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["error"], "conflict");
+            assert!(body.get(format!("{id} · 阅读 / Read")).is_none());
+        }
+    }
 }

@@ -378,8 +378,7 @@ async fn note_sandbox_mounts_only_its_named_database_directory() {
             .is_err()
         );
     }
-    sandbox.close();
-    Sandbox::wait(sandbox.tasks.clone()).await.unwrap();
+    sandbox.close().wait().await.unwrap();
 }
 
 /// Temporary loopback UI fixture; every API request still executes the real guest.
@@ -434,6 +433,5 @@ async fn note_browser_preview() {
         _ = serving => (),
         _ = tokio::time::sleep(Duration::from_secs(300)) => (),
     }
-    sandbox.close();
-    Sandbox::wait(sandbox.tasks.clone()).await.unwrap();
+    sandbox.close().wait().await.unwrap();
 }

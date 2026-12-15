@@ -3,31 +3,33 @@ use super::*;
 #[tokio::test]
 async fn sandbox_database_limits_sqlite_allocations_before_materializing_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = Arc::new(Pool::new(
-        dir.path().canonicalize().unwrap().join("database"),
-    ));
-    pool.run(|lease| {
-        let conn = lease.connection();
-        assert_eq!(conn.limit(Limit::SQLITE_LIMIT_LENGTH), MAX_BYTES as i32);
-        assert_eq!(conn.limit(Limit::SQLITE_LIMIT_SQL_LENGTH), 1024 * 1024);
-        assert!(matches!(
-            query(conn, "SELECT zeroblob(20000000)", vec![]),
-            Err(DbError::ResultTooLarge)
-        ));
-        assert!(matches!(
-            query(conn, "SELECT randomblob(20000000)", vec![]),
-            Err(DbError::ResultTooLarge)
-        ));
-        let sql = format!("SELECT 1{}", " ".repeat(1024 * 1024));
-        assert!(matches!(
-            query(conn, &sql, vec![]),
-            Err(DbError::InvalidSql(_))
-        ));
-        assert_eq!(query(conn, "SELECT zeroblob(1)", vec![])?.len(), 1);
-        Ok(())
-    })
-    .await
-    .unwrap();
+    let pool = Pools::default()
+        .get(&dir.path().canonicalize().unwrap())
+        .unwrap();
+    pool.admit(&TaskTracker::new())
+        .unwrap()
+        .run(|lease| {
+            let conn = lease.connection();
+            assert_eq!(conn.limit(Limit::SQLITE_LIMIT_LENGTH), MAX_BYTES as i32);
+            assert_eq!(conn.limit(Limit::SQLITE_LIMIT_SQL_LENGTH), 1024 * 1024);
+            assert!(matches!(
+                query(conn, "SELECT zeroblob(20000000)", vec![]),
+                Err(DbError::ResultTooLarge)
+            ));
+            assert!(matches!(
+                query(conn, "SELECT randomblob(20000000)", vec![]),
+                Err(DbError::ResultTooLarge)
+            ));
+            let sql = format!("SELECT 1{}", " ".repeat(1024 * 1024));
+            assert!(matches!(
+                query(conn, &sql, vec![]),
+                Err(DbError::InvalidSql(_))
+            ));
+            assert_eq!(query(conn, "SELECT zeroblob(1)", vec![])?.len(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
 }
 
 #[test]
@@ -37,4 +39,164 @@ fn extended_sqlite_authorization_failures_are_denied() {
         None,
     );
     assert!(matches!(sql_error(error), DbError::Denied(_)));
+}
+
+fn pool(dir: &tempfile::TempDir) -> Arc<Pool> {
+    Pools::default()
+        .get(&dir.path().canonicalize().unwrap())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn stop_rejects_queued_and_new_borrows_and_closes_idle_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(&dir);
+    let tasks = TaskTracker::new();
+    let admission = pool.admit(&tasks).unwrap();
+    let all = pool
+        .permits
+        .clone()
+        .acquire_many_owned(CONNECTIONS as u32)
+        .await
+        .unwrap();
+    let mut queued = Box::pin(admission.run::<()>(|_| panic!("queued before the pause")));
+    assert!(futures::poll!(&mut queued).is_pending());
+    let pause = pool.pause().unwrap();
+    assert!(pool.admit(&tasks).is_none());
+    assert!(pool.pause().is_none());
+    assert!(matches!(
+        admission.run(|_| Ok(())).await,
+        Err(DbError::Busy)
+    ));
+    // Even a waiter polled only after resume belongs to the old generation.
+    drop(pause);
+    drop(all);
+    assert!(matches!(queued.await, Err(DbError::Busy)));
+    admission
+        .run(|lease| batch(lease.connection(), "CREATE TABLE item(v)"))
+        .await
+        .unwrap();
+    drop(admission);
+    assert_eq!(pool.state.lock().unwrap().idle.len(), 1);
+    let pause = pool.pause().unwrap().drain().await;
+    assert!(pause.is_drained());
+    assert!(pool.admit(&tasks).is_none());
+    drop(pause);
+    let admission = pool.admit(&tasks).unwrap();
+    admission
+        .run(|lease| batch(lease.connection(), "INSERT INTO item VALUES (1)"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_sql_keeps_the_volume_and_server_alive_through_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(&dir);
+    let tasks = TaskTracker::new();
+    let admission = pool.admit(&tasks).unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (finish, wait) = std::sync::mpsc::channel();
+    let sql = tokio::spawn(async move {
+        admission
+            .run(move |lease| {
+                lease
+                    .connection()
+                    .execute_batch(
+                        "CREATE TABLE item(v); BEGIN IMMEDIATE; INSERT INTO item VALUES(1)",
+                    )
+                    .unwrap();
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+            .await
+    });
+    ready.await.unwrap();
+    sql.abort();
+    assert!(sql.await.unwrap_err().is_cancelled());
+    tasks.close();
+    let mut drain = Box::pin(pool.pause().unwrap().drain());
+    assert!(futures::poll!(&mut drain).is_pending());
+    assert!(!tasks.is_empty());
+    finish.send(()).unwrap();
+    let pause = tokio::time::timeout(Duration::from_secs(3), drain)
+        .await
+        .unwrap();
+    assert!(pause.is_drained());
+    tasks.wait().await;
+    let db = Connection::open_with_flags(&pool.path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM item", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn implicit_transaction_cleanup_waits_for_the_last_lease_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(&dir);
+    let tasks = TaskTracker::new();
+    let admission = pool.admit(&tasks).unwrap();
+    let lease = admission
+        .run(|lease| {
+            lease
+                .connection()
+                .execute_batch("CREATE TABLE item(v); BEGIN IMMEDIATE; INSERT INTO item VALUES(3)")
+                .unwrap();
+            Ok(lease)
+        })
+        .await
+        .unwrap();
+    let live = Arc::new(Mutex::new(lease));
+    let tx = Transaction {
+        connection: Some(live.clone()),
+        _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+    };
+    drop(admission);
+    drop(tx);
+    let mut drain = Box::pin(pool.pause().unwrap().drain());
+    assert!(futures::poll!(&mut drain).is_pending());
+    assert_eq!(tasks.len(), 1);
+    tokio::task::spawn_blocking(move || drop(live))
+        .await
+        .unwrap();
+    let pause = tokio::time::timeout(Duration::from_secs(3), drain)
+        .await
+        .unwrap();
+    assert!(pause.is_drained());
+    let db = Connection::open_with_flags(&pool.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM item", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_drain_preserves_outstanding_work_and_allows_a_clean_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(&dir);
+    let tasks = TaskTracker::new();
+    let active = pool.admit(&tasks).unwrap();
+    let ran = Arc::new(AtomicBool::new(false));
+    let result = tokio::time::timeout(Duration::from_secs(1), async {
+        let _exclusive = pool.pause().unwrap().drain().await;
+        ran.store(true, Ordering::SeqCst);
+    })
+    .await;
+    assert!(result.is_err());
+    assert!(!ran.load(Ordering::SeqCst));
+    assert!(!pool.path.exists());
+    let recovered = pool.admit(&tasks).unwrap();
+    let mut retry = Box::pin(pool.pause().unwrap().drain());
+    drop(recovered);
+    assert!(futures::poll!(&mut retry).is_pending());
+    drop(active);
+    let pause = retry.await;
+    assert!(pause.is_drained());
+    drop(pause);
+    assert!(pool.admit(&tasks).is_some());
 }

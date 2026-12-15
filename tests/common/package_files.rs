@@ -54,10 +54,12 @@ pub(crate) fn install_package(
     } else {
         id.to_owned()
     };
-    let mut fixture = tests::packages::with_proof((id.clone(), bytes.to_vec()));
-    fixture.2["_requested"] = true.into();
+    let fixture = tests::packages::with_proof((id.clone(), bytes.to_vec()));
     install::install_packages(profile, &[fixture], &mut sandbox)?;
-    Ok(lib_metadata(&package, Some(&id)))
+    release_response(
+        package_metadata(&package)?,
+        sandbox.libs.get(&id).map(|lib| &lib.openapi),
+    )
 }
 
 pub(crate) fn install_lib(

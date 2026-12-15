@@ -25,18 +25,14 @@ mod execution;
 mod resources;
 #[path = "tests/store_network.rs"]
 mod store_network;
+#[path = "tests/versions.rs"]
+mod versions;
 
 // Independent fixture routers own a collection initialized from each test's
 // supplied resources. Live management tests share one Sandbox between routers.
 pub(crate) fn api_router(sandbox: &Sandbox, endpoint: dhttp::Endpoint) -> axum::Router {
     Sandbox::api_router(
-        Arc::new(RwLock::new(Sandbox {
-            libs: sandbox.libs.clone(),
-            apps: sandbox.apps.clone(),
-            failures: sandbox.failures.clone(),
-            runtime: sandbox.runtime.clone(),
-            tasks: sandbox.tasks.clone(),
-        })),
+        Arc::new(RwLock::new(sandbox.clone())),
         endpoint.clone(),
         axum::Router::new(),
     )
