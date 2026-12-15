@@ -58,19 +58,19 @@ async fn pinned(server: &Server, path: &str, version: &str) -> Value {
         server,
         Method::GET,
         path,
-        &[("pishoo-package-version", version)],
+        &[(crate::test_support::SELECT_VERSION, version)],
         b"",
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{path}: {body:?}");
-    assert_eq!(headers["pishoo-package-version"], version);
+    assert_eq!(headers[crate::test_support::EXECUTED_VERSION], version);
     serde_json::from_slice(&body).unwrap()
 }
 
 async fn reject_single(alice: &Server) {
     let installed = catalog(alice);
     let before = database(alice);
-    let old = alice.sandbox.read().unwrap().libs.clone();
+    let old = alice.sandbox.read().unwrap().libs_snapshot();
     let history = pinned(alice, GROUP_MESSAGES, "0.3.8").await;
     let rejected = json_request(&alice.endpoint, alice, Method::POST, "/std/sys/pkg/install",
         json!({"author":"dev.genmeta.tech.dhttp.net", "name":"std/comm/message", "version":"0.3.9"}),
@@ -79,7 +79,10 @@ async fn reject_single(alice: &Server) {
     assert_eq!(catalog(alice), installed);
     assert_eq!(database(alice), before);
     for (id, lib) in old {
-        assert!(Arc::ptr_eq(&lib, &alice.sandbox.read().unwrap().libs[&id]));
+        assert!(Arc::ptr_eq(
+            &lib,
+            alice.sandbox.read().unwrap().lib(&id).unwrap()
+        ));
         assert!(!lib.stream_retired.is_cancelled());
     }
     assert_eq!(history, pinned(alice, GROUP_MESSAGES, "0.3.8").await);
@@ -94,7 +97,7 @@ async fn reject_single(alice: &Server) {
         alice,
         Method::GET,
         GROUP_MESSAGES,
-        &[("pishoo-package-version", "0.3.9")],
+        &[(crate::test_support::SELECT_VERSION, "0.3.9")],
         b"",
     )
     .await;
@@ -272,12 +275,12 @@ async fn verify_history(alice: &Server, bob: &Server, versions: [&str; 2], state
             bob,
             Method::GET,
             &path,
-            &[("pishoo-package-version", versions[1])],
+            &[(crate::test_support::SELECT_VERSION, versions[1])],
             b"",
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{bytes:?}");
-        assert_eq!(headers["pishoo-package-version"], versions[1]);
+        assert_eq!(headers[crate::test_support::EXECUTED_VERSION], versions[1]);
         assert_eq!(format!("{:x}", Sha256::digest(&bytes)), doc["sha256"]);
     }
 }
@@ -568,7 +571,7 @@ pub(in super::super) async fn check_group_patch(
 
 pub(in super::super) async fn verify_restarted_patch(alice: &Server, bob: &Server, state: Value) {
     for (server, name) in [(alice, "owner"), (bob, "member")] {
-        assert!(server.sandbox.read().unwrap().failures.is_empty());
+        assert!(server.sandbox.read().unwrap().no_failures());
         assert_eq!(catalog(server), state[name]);
     }
     assert_eq!(database(alice), state["db"]);

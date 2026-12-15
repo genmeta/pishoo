@@ -23,9 +23,9 @@ pub(crate) use host::db::StorageCheck;
 mod host;
 mod runtime;
 mod version_router;
+use crate::routes::lib_version::response as version_response;
 pub(crate) use runtime::CompiledLib;
 pub(crate) use version_router::select_library;
-use version_router::version_response;
 
 use crate::package::{
     FileFingerprint, app_file, identity_lock, installed_app_directory, lib_data_path, package_name,
@@ -49,19 +49,25 @@ pub(crate) struct Sandbox {
 
 #[derive(Clone, Default)]
 pub(crate) struct RuntimePackages {
-    pub(crate) libs: HashMap<String, Arc<Lib>>,
-    pub(crate) apps: HashMap<String, (String, Arc<std::fs::File>)>,
-    pub(crate) failures: PackageFailures,
-    // The existing maps project only the default release for legacy readers.
-    retained: HashMap<String, BTreeMap<semver::Version, ReleaseSlot>>,
+    by_id: HashMap<String, PackageRuntime>,
 }
 
 #[derive(Clone, Default)]
-struct ReleaseSlot {
-    lib: Option<Arc<Lib>>,
-    app: Option<(String, Arc<std::fs::File>)>,
-    lib_failure: Option<LoadFailure>,
-    app_failure: Option<LoadFailure>,
+struct PackageRuntime {
+    default: String,
+    // Retain even a malformed historical registration as an isolated failure.
+    // Only parsed release versions participate in ordered selection.
+    releases: HashMap<String, ReleaseSlot>,
+}
+
+type App = (String, Arc<std::fs::File>);
+
+#[derive(Clone, Default)]
+pub(crate) struct ReleaseSlot {
+    pub(crate) lib: Option<Arc<Lib>>,
+    pub(crate) app: Option<App>,
+    errors: BTreeMap<&'static str, String>,
+    standard_paths: Vec<String>,
 }
 
 impl std::ops::Deref for Sandbox {
@@ -82,200 +88,86 @@ impl std::ops::DerefMut for Sandbox {
 }
 
 impl RuntimePackages {
-    pub(crate) fn all_libs(&self) -> impl Iterator<Item = &Arc<Lib>> {
-        self.libs.values().chain(
-            self.retained
-                .values()
-                .flat_map(|versions| versions.values().filter_map(|slot| slot.lib.as_ref())),
-        )
+    fn defaults(&self) -> impl Iterator<Item = (&str, &ReleaseSlot)> {
+        self.by_id
+            .iter()
+            .filter_map(|(id, p)| Some((id.as_str(), p.releases.get(&p.default)?)))
     }
 
-    fn retained_slot(&self, id: &str, version: &str) -> Option<&ReleaseSlot> {
-        self.retained
-            .get(id)?
-            .get(&semver::Version::parse(version).ok()?)
+    pub(crate) fn active(&self, id: &str) -> Option<&ReleaseSlot> {
+        let p = self.by_id.get(id)?;
+        p.releases.get(&p.default)
+    }
+
+    pub(crate) fn default_libs(&self) -> impl Iterator<Item = &Arc<Lib>> {
+        self.defaults().filter_map(|(_, slot)| slot.lib.as_ref())
+    }
+
+    pub(crate) fn all_libs(&self) -> impl Iterator<Item = &Arc<Lib>> {
+        self.by_id
+            .values()
+            .flat_map(|p| p.releases.values())
+            .filter_map(|s| s.lib.as_ref())
+    }
+
+    fn slot(&self, id: &str, version: &str) -> Option<&ReleaseSlot> {
+        self.by_id.get(id)?.releases.get(version)
+    }
+
+    // Only newly staged instances are unique in an unpublished snapshot.
+    pub(crate) fn new_lib(&mut self, id: &str, version: &str) -> Option<&mut Lib> {
+        let slot = self.by_id.get_mut(id)?.releases.get_mut(version)?;
+        Some(Arc::get_mut(slot.lib.as_mut()?).expect("unpublished Lib"))
     }
 
     pub(crate) fn lib_at(&self, id: &str, version: &str) -> Option<&Arc<Lib>> {
-        self.libs
-            .get(id)
-            .filter(|lib| lib.openapi.info.version == version)
-            .or_else(|| self.retained_slot(id, version)?.lib.as_ref())
+        self.slot(id, version)?.lib.as_ref()
     }
 
     pub(crate) fn describe_release(&self, entry: &mut serde_json::Value) {
-        self.failures.describe(entry);
-        let id = entry["id"].as_str().unwrap();
-        let version = entry["version"].as_str().unwrap();
-        if let Some(slot) = self.retained_slot(id, version) {
-            let errors: serde_json::Map<_, _> =
-                [("lib", &slot.lib_failure), ("app", &slot.app_failure)]
-                    .into_iter()
-                    .filter_map(|(kind, failure)| {
-                        Some((kind.to_owned(), failure.as_ref()?.reason.clone().into()))
-                    })
-                    .collect();
-            if !errors.is_empty() {
-                entry["load_status"] = "failed".into();
-                entry["load_errors"] = errors.into();
-            }
+        if let Some(slot) = self.slot(
+            entry["id"].as_str().unwrap(),
+            entry["version"].as_str().unwrap(),
+        ) && !slot.errors.is_empty()
+        {
+            entry["load_status"] = "failed".into();
+            entry["load_errors"] = serde_json::json!(slot.errors);
         }
     }
 
     pub(crate) fn in_use(&self, id: &str, version: &str) -> bool {
-        self.lib_at(id, version)
-            .is_some_and(|lib| Arc::strong_count(lib) > 1)
-            || self
-                .apps
-                .get(id)
-                .filter(|a| a.0 == version)
-                .or_else(|| self.retained_slot(id, version)?.app.as_ref())
-                .is_some_and(|(_, dir)| Arc::strong_count(dir) > 1)
+        self.slot(id, version).is_some_and(|s| {
+            s.lib.as_ref().is_some_and(|l| Arc::strong_count(l) > 1)
+                || s.app
+                    .as_ref()
+                    .is_some_and(|(_, dir)| Arc::strong_count(dir) > 1)
+        })
     }
 
-    fn take_retained(&mut self, id: &str, version: &semver::Version) -> Option<ReleaseSlot> {
-        let versions = self.retained.get_mut(id)?;
-        let slot = versions.remove(version);
-        if versions.is_empty() {
-            self.retained.remove(id);
-        }
-        slot
-    }
-
-    fn take_default(&mut self, id: &str) -> ReleaseSlot {
-        ReleaseSlot {
-            lib: self.libs.remove(id),
-            app: self.apps.remove(id),
-            lib_failure: self.failures.libs.remove(id),
-            app_failure: self.failures.apps.remove(id),
-        }
+    pub(crate) fn put(&mut self, id: &str, version: &str, default: &str, slot: ReleaseSlot) {
+        let package = self.by_id.entry(id.into()).or_default();
+        package.default = default.into();
+        package.releases.insert(version.into(), slot);
     }
 
     pub(crate) fn remove_release(&mut self, id: &str, version: &str) {
-        if let Ok(key) = semver::Version::parse(version) {
-            self.take_retained(id, &key);
+        if let Some(p) = self.by_id.get_mut(id) {
+            p.releases.remove(version);
         }
     }
 
-    // Reuse the exact instances (including load failures) already serving this
-    // release. Do not reinitialize storage or retire its in-flight streams.
-    pub(crate) fn replace_default(&mut self, id: &str, version: &semver::Version) -> Result<()> {
-        let slot = self
-            .take_retained(id, version)
-            .ok_or(Error::PackagePolicy {
-                code: "package_identity_changed",
-                status: http::StatusCode::CONFLICT,
-            })?;
-        self.take_default(id);
-        if let Some(lib) = slot.lib {
-            self.libs.insert(id.to_owned(), lib);
-        }
-        if let Some(app) = slot.app {
-            self.apps.insert(id.to_owned(), app);
-        }
-        if let Some(error) = slot.lib_failure {
-            self.failures.libs.insert(id.to_owned(), error);
-        }
-        if let Some(error) = slot.app_failure {
-            self.failures.apps.insert(id.to_owned(), error);
-        }
+    pub(crate) fn replace_default(&mut self, id: &str, version: &str) -> Result<()> {
+        let p = self
+            .by_id
+            .get_mut(id)
+            .filter(|p| p.releases.contains_key(version))
+            .ok_or_else(|| crate::package::conflict("package_identity_changed"))?;
+        p.default = version.into();
         Ok(())
     }
 
-    pub(crate) fn promote(&mut self, id: &str, version: &str) {
-        let old = self.take_default(id);
-        let previous = old
-            .lib
-            .as_ref()
-            .map(|l| &l.openapi.info.version)
-            .or_else(|| old.app.as_ref().map(|a| &a.0))
-            .or_else(|| old.lib_failure.as_ref().map(|f| &f.version))
-            .or_else(|| old.app_failure.as_ref().map(|f| &f.version));
-        let retained = self.retained.entry(id.to_owned()).or_default();
-        if let Some(key) = previous.and_then(|v| semver::Version::parse(v).ok()) {
-            retained.insert(key, old);
-        }
-        retained.remove(&semver::Version::parse(version).expect("validated release version"));
-    }
-
     pub(crate) fn remove(&mut self, id: &str) {
-        self.retained.remove(id);
-        self.failures.remove(id);
-        self.apps.remove(id);
-        self.libs.remove(id);
-    }
-}
-
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct PackageFailures {
-    libs: HashMap<String, LoadFailure>,
-    apps: HashMap<String, LoadFailure>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct LoadFailure {
-    version: String,
-    reason: String,
-    standard_paths: Vec<String>,
-}
-
-impl LoadFailure {
-    fn record(profile: &IdentityProfile, id: &str, version: &str, error: Error) -> Self {
-        tracing::warn!(identity = profile.name(), package_id = id, version, %error, "Package could not be loaded");
-        Self {
-            version: version.to_owned(),
-            reason: error.to_string(),
-            standard_paths: Vec::new(),
-        }
-    }
-}
-
-impl PackageFailures {
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.libs.is_empty() && self.apps.is_empty()
-    }
-
-    pub(crate) fn contains(&self, id: &str, version: &str) -> bool {
-        self.for_release(id, version)
-            .into_iter()
-            .any(|(_, failure)| failure.is_some())
-    }
-
-    pub(crate) fn describe(&self, package: &mut serde_json::Value) {
-        let id = package["id"].as_str().unwrap();
-        let version = package["version"].as_str().unwrap();
-        let errors: serde_json::Map<_, _> = self
-            .for_release(id, version)
-            .into_iter()
-            .filter_map(|(kind, failure)| Some((kind.to_owned(), failure?.reason.clone().into())))
-            .collect();
-        if !errors.is_empty() {
-            package["load_status"] = "failed".into();
-            package["load_errors"] = errors.into();
-        }
-    }
-
-    pub(crate) fn remove(&mut self, id: &str) {
-        self.libs.remove(id);
-        self.apps.remove(id);
-    }
-
-    fn for_release(&self, id: &str, version: &str) -> [(&'static str, Option<&LoadFailure>); 2] {
-        [
-            (
-                "lib",
-                self.libs
-                    .get(id)
-                    .filter(|failure| failure.version == version),
-            ),
-            (
-                "app",
-                self.apps
-                    .get(id)
-                    .filter(|failure| failure.version == version),
-            ),
-        ]
+        self.by_id.remove(id);
     }
 }
 
@@ -446,6 +338,7 @@ impl Sandbox {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn update_packages(&mut self, edit: impl FnOnce(&mut RuntimePackages)) {
         let mut next = (*self.packages).clone();
         edit(&mut next);
@@ -459,138 +352,64 @@ impl Sandbox {
     ) -> Result<RuntimePackages> {
         let root = identity_lock(profile, rustix::fs::FlockOperation::LockShared)?;
         let registrations = crate::package::release_snapshot(profile)?;
-        let mut retained = HashMap::<String, BTreeMap<semver::Version, ReleaseSlot>>::new();
-        let mut libs = HashMap::new();
-        let mut apps = HashMap::new();
+        let mut next = RuntimePackages::default();
         let mut mounts = std::collections::HashSet::new();
         let mut routes = BTreeMap::new();
-        let mut failures = PackageFailures::default();
-        let mut entries = registrations.iter().collect::<Vec<_>>();
-        let mut releases = HashMap::<&str, Vec<&str>>::new();
-        for entry in &entries {
-            releases
-                .entry(entry["id"].as_str().unwrap())
-                .or_default()
-                .push(entry["version"].as_str().unwrap());
-        }
-        // When repairing resources on disk, newly loaded routes must preserve
-        // the providers that were already serving the identity.
+        let graph = crate::package::ReleaseGraph::installed(&registrations.releases);
+        let mut entries = registrations.releases.iter().collect::<Vec<_>>();
+        // Preserve existing providers when refreshing repaired resources.
         entries.sort_by_key(|entry| {
-            let id = entry["id"].as_str().unwrap();
-            (!self.libs.contains_key(id), !self.apps.contains_key(id))
+            let active = self.active(entry["id"].as_str().unwrap());
+            (
+                active.is_none_or(|s| s.lib.is_none()),
+                active.is_none_or(|s| s.app.is_none()),
+            )
         });
         for entry in entries {
-            let id = entry["id"]
-                .as_str()
-                .ok_or_else(|| Error::InvalidConfig("missing installed identity".into()))?;
-            let version = entry["version"]
-                .as_str()
-                .ok_or_else(|| Error::InvalidConfig("missing installed version".into()))?;
-            if entry["name"].as_str() != Some(package_name(id)) {
+            let id = entry["id"].as_str().unwrap();
+            let version = entry["version"].as_str().unwrap();
+            if entry["name"] != package_name(id) {
                 return Err(Error::InvalidConfig(
                     "invalid installed package name".into(),
                 ));
             }
             let mut slot = ReleaseSlot::default();
-            let primary = releases[id][0] == version;
-            let dependencies = runtime_dependencies(entry);
-            let unavailable = dependencies
-                .iter()
-                .filter(|(_, (provider, expected))| {
-                    releases.get(provider.as_str()).is_none_or(|available| {
-                        !available
-                            .iter()
-                            .any(|actual| crate::package::satisfies(actual, expected))
-                    })
-                })
-                .min_by_key(|(name, _)| *name);
-            let dependency_error = || -> Result<()> {
-                crate::package::check_host(entry.get("pishoo_version"))?;
-                if !crate::package::release_version(version) {
-                    return Err(Error::InvalidConfig(format!(
-                        "invalid registered version {version} for {id}"
-                    )));
-                }
-                if let Some((_, (provider, expected))) = unavailable {
-                    let actual = releases
-                        .get(provider.as_str())
-                        .and_then(|v| v.first())
-                        .copied()
-                        .unwrap_or("<missing>");
-                    return Err(Error::InvalidConfig(format!(
-                        "requires {provider} {expected}; active version is {actual}"
-                    )));
-                }
-                Ok(())
+            let mut fail = |kind, error: &Error| {
+                tracing::warn!(identity = profile.name(), package_id = id, version, %error, "Package could not be loaded");
+                slot.errors.insert(kind, error.to_string());
             };
-            if entry["has_lib"] == true {
-                let loaded = dependency_error().and_then(|()| {
-                    self.registered_lib(profile, &root, entry, refresh, &mut routes)
-                });
-                match loaded {
-                    Ok(lib) => {
-                        if primary {
-                            libs.insert(id.to_owned(), lib);
-                        } else {
-                            slot.lib = Some(lib);
-                        }
+            if let Err(error) = registrations.check_dependencies(&graph, entry) {
+                if entry["has_lib"] == true {
+                    fail("lib", &error);
+                }
+                if entry["has_app"] == true {
+                    fail("app", &error);
+                }
+            } else {
+                if entry["has_lib"] == true {
+                    match self.registered_lib(profile, &root, entry, refresh, &mut routes) {
+                        Ok(lib) => slot.lib = Some(lib),
+                        Err(error) => fail("lib", &error),
                     }
-                    Err(error) => {
-                        let mut failure = LoadFailure::record(profile, id, version, error);
-                        if standard_author(id) {
-                            failure.standard_paths = self.standard_paths(&root, id, entry);
-                        }
-                        if primary {
-                            failures.libs.insert(id.to_owned(), failure);
-                        } else {
-                            slot.lib_failure = Some(failure);
-                        }
+                }
+                if entry["has_app"] == true {
+                    let mount = crate::package::app_name(id);
+                    match self.registered_app(&root, id, entry) {
+                        Ok(_) if registrations.is_default(entry) && !mounts.insert(mount) => fail(
+                            "app",
+                            &Error::InvalidConfig(format!("duplicate App mount /app/{mount}")),
+                        ),
+                        Ok(dir) => slot.app = Some((version.into(), dir)),
+                        Err(error) => fail("app", &error),
                     }
                 }
             }
-            if entry["has_app"] == true {
-                let mount = crate::package::app_name(id);
-                let loaded = dependency_error()
-                    .and_then(|()| self.registered_app(&root, id, entry))
-                    .and_then(|directory| {
-                        if primary && !mounts.insert(mount) {
-                            return Err(Error::InvalidConfig(format!(
-                                "duplicate App mount /app/{mount}"
-                            )));
-                        }
-                        Ok(directory)
-                    });
-                match loaded {
-                    Ok(directory) => {
-                        let app = (version.to_owned(), directory);
-                        if primary {
-                            apps.insert(id.to_owned(), app);
-                        } else {
-                            slot.app = Some(app);
-                        }
-                    }
-                    Err(error) => {
-                        let failure = LoadFailure::record(profile, id, version, error);
-                        if primary {
-                            failures.apps.insert(id.to_owned(), failure);
-                        } else {
-                            slot.app_failure = Some(failure);
-                        }
-                    }
-                }
+            if slot.errors.contains_key("lib") && standard_author(id) {
+                slot.standard_paths = self.standard_paths(&root, id, entry);
             }
-            if !primary {
-                let key = semver::Version::parse(version)
-                    .map_err(|_| Error::InvalidConfig("invalid retained version".into()))?;
-                retained.entry(id.to_owned()).or_default().insert(key, slot);
-            }
+            next.put(id, version, &registrations.defaults[package_name(id)], slot);
         }
-        Ok(RuntimePackages {
-            retained,
-            libs,
-            apps,
-            failures,
-        })
+        Ok(next)
     }
 
     fn standard_paths(
@@ -604,23 +423,13 @@ impl Sandbox {
             let bytes = read_runtime_wasm(registered_wasm_file(&root, id, entry)?)?;
             runtime::runtime_openapi(&bytes)
         };
+        let old = self.slot(id, entry["version"].as_str().unwrap());
         read()
             .ok()
-            .or_else(|| {
-                self.libs
-                    .get(id)
-                    .filter(|lib| entry["version"] == lib.openapi.info.version)
-                    .map(|lib| lib.openapi.clone())
-            })
+            .or_else(|| Some(old?.lib.as_ref()?.openapi.clone()))
             .and_then(|api| api.paths)
             .map(|paths| paths.into_iter().map(|(path, _)| path).collect())
-            .or_else(|| {
-                self.failures
-                    .libs
-                    .get(id)
-                    .filter(|failure| entry["version"] == failure.version)
-                    .map(|failure| failure.standard_paths.clone())
-            })
+            .or_else(|| Some(old?.standard_paths.clone()))
             .unwrap_or_default()
     }
 
@@ -661,7 +470,10 @@ impl Sandbox {
         let version = entry["version"]
             .as_str()
             .ok_or_else(|| Error::InvalidConfig("missing package version".into()))?;
-        if self.failures.contains(id, version) {
+        if self
+            .slot(id, version)
+            .is_none_or(|slot| !slot.errors.is_empty())
+        {
             return Ok(false);
         }
         if entry["has_lib"] == true {
@@ -675,12 +487,7 @@ impl Sandbox {
             }
         }
         if entry["has_app"] == true {
-            let Some((loaded, dir)) = self
-                .apps
-                .get(id)
-                .filter(|a| a.0 == version)
-                .or_else(|| self.retained_slot(id, version)?.app.as_ref())
-            else {
+            let Some((loaded, dir)) = self.slot(id, version).and_then(|s| s.app.as_ref()) else {
                 return Ok(false);
             };
             let apps = resource_directory(root, "app", false)?;
@@ -746,7 +553,10 @@ impl Sandbox {
     ) -> Result<Arc<std::fs::File>> {
         let root = resource_directory(root, "app", false)?;
         let inode = registered_app_inode(&root, id, entry)?;
-        if let Some((_, directory)) = self.apps.get(id) {
+        if let Some((_, directory)) = self
+            .slot(id, entry["version"].as_str().unwrap())
+            .and_then(|s| s.app.as_ref())
+        {
             let current = directory.metadata()?;
             if inode == (current.dev(), current.ino()) {
                 app_file(directory, "index.html")?;
@@ -858,17 +668,11 @@ impl Sandbox {
         &self,
         tail: &str,
     ) -> Option<(&str, &str, Option<&Arc<std::fs::File>>)> {
-        self.failures
-            .apps
-            .keys()
-            .map(|id| (id, None))
-            .chain(
-                self.apps
-                    .iter()
-                    .map(|(id, (_, directory))| (id, Some(directory))),
-            )
-            .filter_map(|(id, directory)| {
-                crate::package::app_mount(id, tail).map(|mount| (id.as_str(), mount, directory))
+        self.defaults()
+            .filter(|(_, slot)| slot.app.is_some() || slot.errors.contains_key("app"))
+            .filter_map(|(id, slot)| {
+                crate::package::app_mount(id, tail)
+                    .map(|mount| (id, mount, slot.app.as_ref().map(|(_, d)| d)))
             })
             .max_by_key(|(_, mount, directory)| (mount.len(), directory.is_some()))
     }

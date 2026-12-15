@@ -82,16 +82,19 @@ fn empty_rules() -> Value {
 
 #[derive(Deserialize)]
 struct Update {
-    #[serde(default, deserialize_with = "explicit_alias")]
+    #[serde(default, deserialize_with = "present")]
     alias: Option<Option<String>>,
     action: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     granted_access: Option<Value>,
 }
 
-fn explicit_alias<'de, D: serde::Deserializer<'de>>(
+// Missing fields use the published default. An explicit null is validated
+// by the field's own type or rule validator.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     value: D,
-) -> std::result::Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(value).map(Some)
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
 }
 
 const CONTACT_FACT: &str = "SELECT json_object('name',name,'subject_id',subject_id,'alias',alias,

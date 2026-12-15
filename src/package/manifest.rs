@@ -1,34 +1,62 @@
 use std::collections::HashSet;
 
-use wasmparser::{Encoding, Parser, Payload};
+use wasmparser::{Parser, Payload};
 
 use crate::{Error, Result};
 
 pub fn validate_lib(bytes: &[u8]) -> Result<oas3::OpenApiV3Spec> {
+    validate_openapi(embedded_openapi(bytes, ComponentSource::Standalone)?)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ComponentSource {
+    /// An independent component may carry its own final signature.
+    Standalone,
+    /// The signed WAZ is the only signature authority.
+    Archive,
+    /// Cold load of an already authenticated installation.
+    Installed,
+}
+
+pub(crate) fn embedded_openapi(bytes: &[u8], source: ComponentSource) -> Result<&[u8]> {
     let invalid = |s: &str| Error::InvalidComponent(s.into());
     if bytes.len() > 64 * 1024 * 1024 {
         return Err(invalid("component exceeds 64 MiB"));
     }
+    if source != ComponentSource::Installed && !Parser::is_component(bytes) {
+        return Err(invalid(match source {
+            ComponentSource::Archive => "backend must be a WASM component",
+            _ => "lib.wasm must be a component",
+        }));
+    }
     let mut document = None;
     let mut depth = 0;
-    let mut component = false;
     let mut section_end = 8;
     let mut signature = None;
     for payload in Parser::new(0).parse_all(bytes) {
-        let payload = payload.map_err(|e| Error::InvalidComponent(e.to_string()))?;
-        let next_end = if depth == 0 {
-            payload.as_section().map(|(_, range)| range.end as usize)
-        } else {
-            None
-        };
+        let payload = payload.map_err(|e| {
+            if source == ComponentSource::Archive {
+                invalid("malformed backend")
+            } else {
+                Error::InvalidComponent(e.to_string())
+            }
+        })?;
+        let start = section_end;
+        if depth == 0
+            && let Some((_, range)) = payload.as_section()
+        {
+            section_end = range.end as usize;
+        }
         match payload {
-            Payload::Version {
-                encoding: Encoding::Component,
-                ..
-            } if depth == 0 => component = true,
             Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => depth += 1,
             Payload::End(_) if depth > 0 => depth -= 1,
-            Payload::CustomSection(section) if depth == 0 && section.name() == "pishoo:openapi" => {
+            Payload::CustomSection(section) if section.name() == "pishoo:openapi" => {
+                if source == ComponentSource::Standalone && depth != 0 {
+                    continue;
+                }
+                if depth != 0 {
+                    return Err(invalid("OpenAPI must be a top-level section"));
+                }
                 if document.is_some() {
                     return Err(invalid("duplicate pishoo:openapi section"));
                 }
@@ -37,7 +65,14 @@ pub fn validate_lib(bytes: &[u8]) -> Result<oas3::OpenApiV3Spec> {
                 }
                 document = Some(section.data());
             }
-            Payload::CustomSection(section) if section.name() == "pishoo:signature" => {
+            Payload::CustomSection(section)
+                if section.name() == "pishoo:signature" && source != ComponentSource::Installed =>
+            {
+                if source == ComponentSource::Archive {
+                    return Err(invalid(
+                        "backend must not embed a second publisher signature",
+                    ));
+                }
                 if depth != 0
                     || signature.is_some()
                     || section.range().end as usize != bytes.len()
@@ -45,22 +80,22 @@ pub fn validate_lib(bytes: &[u8]) -> Result<oas3::OpenApiV3Spec> {
                 {
                     return Err(invalid("signature must be a unique bounded final section"));
                 }
-                signature = Some((section_end, section.data()));
+                signature = Some((start, section.data()));
             }
             _ => {}
         }
-        if let Some(end) = next_end {
-            section_end = end;
-        }
     }
-    if !component {
-        return Err(invalid("lib.wasm must be a component"));
-    }
-    let document = document.ok_or_else(|| invalid("missing pishoo:openapi section"))?;
+    let document = document.ok_or_else(|| {
+        invalid(if source == ComponentSource::Archive {
+            "missing embedded OpenAPI"
+        } else {
+            "missing pishoo:openapi section"
+        })
+    })?;
     if let Some((signed_end, envelope)) = signature {
         verify_component_signature(bytes, signed_end, envelope, document)?;
     }
-    validate_openapi(document)
+    Ok(document)
 }
 
 /// Validate an independent OpenAPI document without requiring a WASM section.

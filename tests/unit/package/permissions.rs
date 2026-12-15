@@ -235,14 +235,14 @@ fn existing_grants_are_reported_without_blocking_an_upgrade_or_modifying_the_pol
         db.query_row("SELECT json_group_array(json_array(id,grantee,method,api,effect,created_at,updated_at)) FROM (SELECT * FROM access_rule ORDER BY id)",[],|r|r.get::<_,String>(0)).unwrap()
     };
     let original = fingerprint();
-    let before = sandbox.libs[id].clone();
+    let before = sandbox.lib(id).unwrap().clone();
     crate::package::tests::install_fixture_packages(
         &profile,
         &[release("2.0.0", "/private")],
         &mut sandbox,
     )
     .unwrap();
-    let after = &sandbox.libs[id];
+    let after = sandbox.lib(id).unwrap();
     assert_eq!(after.openapi.info.version, "2.0.0");
     let mut changes = Changes::default();
     changes.record(

@@ -62,7 +62,7 @@ async fn retired_runtime_inspection_routes_are_not_available() {
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     let directory = tempfile::tempdir().unwrap();
     let lib = load(&sandbox, directory.path(), r#"{"/run":{"get":{}}}"#);
-    sandbox.libs.insert("demo".into(), lib);
+    sandbox.insert_lib("demo".into(), lib);
     let router = api_router(&sandbox, crate::test_support::identity::endpoint("alice"));
     for path in [
         "/std/sys/lib/loaded",
@@ -91,9 +91,7 @@ async fn released_profile_gets_select_the_standard_provider_only_with_compat_wir
         directory.path(),
         r#"{"/profile":{"get":{},"patch":{}}}"#,
     );
-    sandbox
-        .libs
-        .insert("dev.genmeta.tech.dhttp.net/std/profile".into(), lib.clone());
+    sandbox.insert_lib("dev.genmeta.tech.dhttp.net/std/profile".into(), lib.clone());
 
     for field in ["nickname", "introduction"] {
         let path = format!("/profile/{field}");
@@ -123,7 +121,7 @@ async fn lib_dispatch_ignores_manifest_operations_and_namespace_never_falls_thro
         directory.path(),
         r#"{"/run":{"get":{},"post":{}},"/explicit":{"head":{},"options":{}}}"#,
     );
-    sandbox.libs.insert("test".into(), lib);
+    sandbox.insert_lib("test".into(), lib);
     let router = api_router(&sandbox, crate::test_support::identity::endpoint("alice"));
     for (method, path, expected) in [
         (Method::GET, "/test/run", StatusCode::INTERNAL_SERVER_ERROR),
@@ -186,9 +184,7 @@ async fn lib_paths_are_scoped_to_the_registered_publisher_and_name() {
         directory.path(),
         r#"{"/profile":{"get":{},"post":{}},"/workspace/context":{"get":{}}}"#,
     );
-    sandbox
-        .libs
-        .insert("publisher.dhttp.net/workspace".into(), lib);
+    sandbox.insert_lib("publisher.dhttp.net/workspace".into(), lib);
     let router = api_router(&sandbox, crate::test_support::identity::endpoint("alice"));
     for path in [
         "/workspace/profile",
@@ -224,12 +220,8 @@ async fn only_standard_publisher_uses_std_and_other_paths_remain_inside_the_pack
         directory.path(),
         r#"{"/std/xxxx":{"post":{}},"/message":{"post":{}}}"#,
     );
-    sandbox
-        .libs
-        .insert("std.dhttp.net/message".into(), standard);
-    sandbox
-        .libs
-        .insert("alice.dhttp.net/journal".into(), ordinary);
+    sandbox.insert_lib("std.dhttp.net/message".into(), standard);
+    sandbox.insert_lib("alice.dhttp.net/journal".into(), ordinary);
     let router = api_router(&sandbox, crate::test_support::identity::endpoint("alice"));
     assert_eq!(
         status(&router, Method::POST, "/std/comm/message").await,
@@ -285,9 +277,7 @@ async fn standard_lib_selection_uses_declared_paths_and_methods() {
         directory.path(),
         r#"{"/comm/group":{"post":{}},"/comm/group/list":{"get":{}}}"#,
     );
-    sandbox
-        .libs
-        .insert("dev.genmeta.tech.dhttp.net/conversations".into(), lib);
+    sandbox.insert_lib("dev.genmeta.tech.dhttp.net/conversations".into(), lib);
     let router = api_router(&sandbox, crate::test_support::identity::endpoint("alice"));
     assert_eq!(
         status(&router, Method::POST, "/std/comm/message").await,
@@ -333,9 +323,7 @@ async fn exact_then_narrower_paths_determine_allow_even_when_a_broader_path_acce
         "/notes/private/latest":{"post":{}}
     }"#,
     );
-    sandbox
-        .libs
-        .insert("dev.genmeta.tech.dhttp.net/std/notes".into(), lib);
+    sandbox.insert_lib("dev.genmeta.tech.dhttp.net/std/notes".into(), lib);
     let router = api_router(&sandbox, crate::test_support::identity::endpoint("alice"));
     for (method, path, allow) in [
         (Method::GET, "/std/notes/private/latest", "POST"),
@@ -388,7 +376,7 @@ async fn standard_routes_follow_replaced_declarations_without_rebuilding_the_rou
             directory.path(),
             &format!(r#"{{"{path}":{{"post":{{}}}}}}"#),
         );
-        sandbox.write().unwrap().libs.insert(id.into(), lib);
+        sandbox.write().unwrap().insert_lib(id.into(), lib);
         assert_eq!(
             status(&router, Method::GET, &format!("/std{path}")).await,
             StatusCode::METHOD_NOT_ALLOWED
@@ -398,7 +386,7 @@ async fn standard_routes_follow_replaced_declarations_without_rebuilding_the_rou
             StatusCode::NOT_FOUND
         );
     }
-    sandbox.write().unwrap().libs.clear();
+    sandbox.write().unwrap().clear_lib();
     assert_eq!(
         status(&router, Method::POST, "/std/rooms/new").await,
         StatusCode::NOT_FOUND
@@ -425,8 +413,7 @@ async fn a_loaded_lib_handles_undeclared_operations_without_rebuilding_the_route
     sandbox
         .write()
         .unwrap()
-        .libs
-        .insert("publisher.dhttp.net/demo".into(), lib);
+        .insert_lib("publisher.dhttp.net/demo".into(), lib);
     for path in ["/demo", "/demo/", "/demo/undeclared/deep?value=a%2Fb"] {
         let mut request = request(Method::POST, path);
         request.extensions_mut().insert(dhttp::HandshakeSummary {
@@ -438,7 +425,7 @@ async fn a_loaded_lib_handles_undeclared_operations_without_rebuilding_the_route
         assert_eq!(response.status(), StatusCode::CREATED, "{path}");
         drop(response);
     }
-    sandbox.write().unwrap().libs.clear();
+    sandbox.write().unwrap().clear_lib();
     assert_eq!(
         status(&router, Method::PATCH, "/demo/undeclared").await,
         StatusCode::NOT_FOUND
@@ -450,12 +437,12 @@ async fn routers_keep_their_lib_snapshot() {
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     let directory = tempfile::tempdir().unwrap();
     let old = load(&sandbox, directory.path(), r#"{"/old":{"post":{}}}"#);
-    sandbox.libs.insert("test".into(), old);
+    sandbox.insert_lib("test".into(), old);
     let endpoint = crate::test_support::identity::endpoint("alice");
     let old_router = api_router(&sandbox, endpoint.clone());
     let new = load(&sandbox, directory.path(), r#"{"/new":{"post":{}}}"#);
-    sandbox.libs.clear();
-    sandbox.libs.insert("replacement".into(), new);
+    sandbox.clear_lib();
+    sandbox.insert_lib("replacement".into(), new);
     let new_router = api_router(&sandbox, endpoint);
     for (router, present, absent) in [
         (&old_router, "/test/undeclared", "/replacement/undeclared"),
@@ -471,7 +458,7 @@ async fn routers_keep_their_lib_snapshot() {
         );
     }
     sandbox.close();
-    assert!(sandbox.libs.is_empty());
+    assert!(sandbox.libs_count() == 0);
 }
 
 #[tokio::test]
@@ -479,7 +466,7 @@ async fn routed_executions_exceed_four_concurrent_requests_and_reap_after_close(
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     let directory = tempfile::tempdir().unwrap();
     let lib = load(&sandbox, directory.path(), r#"{"/run":{"post":{}}}"#);
-    sandbox.libs.insert("test".into(), lib);
+    sandbox.insert_lib("test".into(), lib);
     let endpoint = crate::test_support::identity::endpoint("alice");
     let router = api_router(&sandbox, endpoint.clone());
     assert_eq!(
@@ -515,7 +502,7 @@ async fn app_ranges_and_conditions_follow_the_selected_file_including_spa_fallba
     std::fs::write(root.path().join("index.html"), b"0123456789").unwrap();
     std::fs::write(root.path().join("assets/app.js"), b"script").unwrap();
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    sandbox.apps.insert(
+    sandbox.insert_app(
         "alice.dhttp.net/hello".into(),
         (
             "1.0.0".into(),
@@ -746,7 +733,7 @@ async fn app_static_files_are_read_on_demand_and_open_responses_survive_replacem
     std::fs::write(directory.path().join("index.html"), b"first page").unwrap();
     std::fs::write(directory.path().join("assets/app.js"), b"first script").unwrap();
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    sandbox.apps.insert(
+    sandbox.insert_app(
         "alice.dhttp.net/hello".into(),
         (
             "1.0.0".into(),
@@ -860,7 +847,7 @@ async fn hierarchical_app_routes_keep_the_full_name_for_pages_assets_and_redirec
     std::fs::write(root.path().join("index.html"), b"dashboard").unwrap();
     std::fs::write(root.path().join("assets/app.js"), b"script").unwrap();
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    sandbox.apps.insert(
+    sandbox.insert_app(
         "alice.dhttp.net/live/dashboard".into(),
         (
             "1.0.0".into(),

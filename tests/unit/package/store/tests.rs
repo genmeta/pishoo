@@ -124,7 +124,7 @@ fn complete_ids_conflict_with_legacy_names_and_reject_other_authors() {
     );
     let mut sandbox = super::super::Sandbox::new(runtime.clone());
     sandbox.load_libs(&profile).unwrap();
-    assert!(!sandbox.libs.contains_key("note") && sandbox.libs.contains_key(id));
+    assert!(!sandbox.lib("note").is_some() && sandbox.lib(id).is_some());
     assert!(profile.join(".volume/note").is_dir());
     assert!(!profile.join("db/alice.dhttp.net").exists());
     let (rotated, _) = release('a', "1.2.4");
@@ -202,18 +202,18 @@ fn dependency_closure_preserves_root_and_accepts_cycles() {
         manifest("shared", &[]),
     ];
     use super::super::plan::validate;
-    validate(&[], releases.iter()).unwrap();
+    validate(&[], releases.iter(), false).unwrap();
     releases.reverse();
-    validate(&[], releases.iter()).unwrap();
+    validate(&[], releases.iter(), false).unwrap();
     let cycle = [
         manifest("first", &["second"]),
         manifest("second", &["first"]),
     ];
-    validate(&[], cycle.iter()).unwrap();
-    assert!(validate(&[], cycle[..1].iter()).is_err());
+    validate(&[], cycle.iter(), false).unwrap();
+    assert!(validate(&[], cycle[..1].iter(), false).is_err());
     let mut replacement = cycle[0].clone();
     replacement["version"] = "2.0.0".into();
-    assert!(validate(&cycle, std::slice::from_ref(&replacement).iter()).is_err());
+    assert!(validate(&cycle, std::slice::from_ref(&replacement).iter(), false).is_err());
     let (kind, id, bytes, reused) = package("parent", &["first", "second"]);
     let container = read_package(&bytes).unwrap();
     let document: Value =

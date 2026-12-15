@@ -102,22 +102,11 @@ pub(crate) async fn cors(request: Request<AxumBody>, next: axum::middleware::Nex
         response
             .headers_mut()
             .insert("access-control-allow-methods", method);
-        response.headers_mut().insert(
-            "access-control-allow-headers",
-            if cfg!(feature="multi-version") {"Content-Type, Pishoo-As, If-Reviewed, Idempotency-Key, If-Match, Accept, Accept-Version, Pishoo-Package-Version"} else {"Content-Type, Pishoo-As, If-Reviewed, Idempotency-Key, If-Match, Accept"}
-                .parse()
-                .unwrap(),
-        );
         response
     } else {
         next.run(request).await
     };
-    if cfg!(feature = "multi-version") {
-        response.headers_mut().append(
-            "access-control-expose-headers",
-            http::HeaderValue::from_static("Version, Pishoo-Package-Version"),
-        );
-    }
+    super::lib_version::cors(response.headers_mut(), preflight);
     response
         .headers_mut()
         .insert("access-control-allow-origin", origin);

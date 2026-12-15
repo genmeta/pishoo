@@ -125,40 +125,40 @@ pub(crate) fn check_proxy_mounts(conn: &Connection, proxies: &[ProxyLocation]) -
             "proxy cannot occupy a reserved system path".into(),
         ));
     }
-    let mut apps = conn.prepare(if multi_version(conn)? {
-        "SELECT DISTINCT name FROM package_release WHERE has_app=1 ORDER BY name"
+    let from = if multi_version(conn)? {
+        "package JOIN package_release USING(name)"
     } else {
-        "SELECT name FROM package WHERE has_app=1 ORDER BY name"
-    })?;
-    for name in apps.query_map([], |row| row.get::<_, String>(0))? {
-        let name = name?;
-        if let Some(proxy) = proxies.iter().find(|proxy| {
-            let path = proxy.location.strip_prefix("= ").unwrap_or(&proxy.location);
-            path.strip_prefix("/app/")
-                .and_then(|tail| crate::package::app_mount(&name, tail))
-                .is_some()
-        }) {
-            return Err(Error::InvalidConfig(format!(
-                "proxy {} conflicts with installed App /app/{name}",
-                proxy.location
-            )));
-        }
-    }
-    let mut libs = conn.prepare(
-        if multi_version(conn)? {
-            "SELECT DISTINCT name FROM package JOIN package_release USING(name) WHERE has_lib=1 AND (author IS NULL OR author NOT IN ('std.dhttp.net','dev.genmeta.tech.dhttp.net')) ORDER BY name"
+        "package"
+    };
+    // Check App mounts first, retaining the same conflict order on both schemas.
+    let mut mounts = conn.prepare(&format!(
+        "SELECT 0,name FROM {from} WHERE has_app=1
+         UNION SELECT 1,name FROM {from} WHERE has_lib=1
+           AND (author IS NULL OR author NOT IN ('std.dhttp.net','dev.genmeta.tech.dhttp.net'))
+         ORDER BY 1,2"
+    ))?;
+    let mut rows = mounts.query([])?;
+    while let Some(row) = rows.next()? {
+        let lib: bool = row.get(0)?;
+        let name: String = row.get(1)?;
+        let (kind, mount) = if lib {
+            ("Lib", format!("/{name}"))
         } else {
-            "SELECT name FROM package WHERE has_lib=1 AND (author IS NULL OR author NOT IN ('std.dhttp.net','dev.genmeta.tech.dhttp.net')) ORDER BY name"
-        },
-    )?;
-    for name in libs.query_map([], |row| row.get::<_, String>(0))? {
-        let mount = format!("/{}", name?);
-        if let Some(proxy) = proxies.iter().find(|proxy| {
-            let path = proxy.location.strip_prefix("= ").unwrap_or(&proxy.location);
-            path == mount || path.starts_with(&format!("{mount}/"))
+            ("App", format!("/app/{name}"))
+        };
+        if let Some(proxy) = proxies.iter().find(|p| {
+            let path = p.location.strip_prefix("= ").unwrap_or(&p.location);
+            if lib {
+                path.strip_prefix(&mount)
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+            } else {
+                path.strip_prefix("/app/")
+                    .and_then(|tail| crate::package::app_mount(&name, tail))
+                    .is_some()
+            }
         }) {
             return Err(Error::InvalidConfig(format!(
-                "proxy {} conflicts with installed Lib {mount}",
+                "proxy {} conflicts with installed {kind} {mount}",
                 proxy.location
             )));
         }
@@ -248,12 +248,7 @@ pub(crate) fn config_router(
                     };
                     crate::error::respond_status(status, error)
                 });
-            response
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-            response
-                .headers_mut()
-                .insert("supported-versions", "v1".parse().unwrap());
+            crate::routes::management_headers(response.headers_mut());
             response
         }
     };
@@ -276,17 +271,8 @@ async fn config_request(
     request: Request<Body>,
 ) -> Result<Response> {
     crate::routes::require_owner(&endpoint, request.extensions().get())?;
-    if request.headers().contains_key("accept-versions") {
-        let mut supported = false;
-        for versions in request.headers().get_all("accept-versions") {
-            let versions = versions
-                .to_str()
-                .map_err(|_| Error::BadRequest("invalid Accept-Versions".into()))?;
-            supported |= versions.split(',').any(|version| version.trim() == "v1");
-        }
-        if !supported {
-            return Ok(StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response());
-        }
+    if !crate::routes::accepts_management(request.headers())? {
+        return Ok(StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response());
     }
 
     let method = request.method().clone();
@@ -302,35 +288,9 @@ async fn config_request(
             .into_response());
     }
     let reading = method == Method::GET || method == Method::DELETE;
-    if !reading
-        && !request
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-    {
-        return Ok(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response());
-    }
-    let bytes = match axum::body::to_bytes(request.into_body(), if reading { 0 } else { 64 * 1024 })
-        .await
-    {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            use std::error::Error as _;
-            if error
-                .source()
-                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
-            {
-                return Ok(if reading {
-                    StatusCode::BAD_REQUEST
-                } else {
-                    StatusCode::PAYLOAD_TOO_LARGE
-                }
-                .into_response());
-            }
-            return Err(Error::BadRequest("failed to read request body".into()));
-        }
+    let bytes = match crate::routes::management_body(request, !reading, None).await {
+        Ok(body) => body,
+        Err(response) => return Ok(response),
     };
     let payload = if reading {
         None
