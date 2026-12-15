@@ -209,6 +209,50 @@ fn applies_a_chain_and_rolls_back_if_commit_or_a_script_fails() {
 }
 
 #[test]
+fn rejects_unreachable_gaps_and_duplicate_origins_before_opening_the_database() {
+    let db = MockDb {
+        version: Cell::new(4),
+        ..MockDb::default()
+    };
+    for upgrades in [
+        &[(1, 2, "stranded"), (3, 4, "valid")],
+        &[(1, 4, "first"), (1, 4, "second")],
+    ] {
+        let plan = MigrationPlan {
+            target: 4,
+            upgrades,
+            ..PLAN
+        };
+        assert!(matches!(
+            migrate_with(&&db, &plan),
+            Err(MigrateError::InvalidPlan(_))
+        ));
+        assert!(db.calls.take().is_empty());
+    }
+}
+
+#[test]
+fn uses_the_actual_upgrade_origin_after_taking_the_lock() {
+    let db = MockDb {
+        version: Cell::new(1),
+        version_after_lock: Some(2),
+        ..MockDb::default()
+    };
+    migrate_with(&&db, &PLAN).unwrap();
+    assert_eq!(
+        db.calls.take(),
+        [
+            "read version",
+            "begin",
+            "read version",
+            "second upgrade",
+            "PRAGMA user_version = 3",
+            "commit"
+        ]
+    );
+}
+
+#[test]
 fn rejects_unknown_versions_and_nonempty_version_zero_databases() {
     let db = MockDb {
         existing_tables: true,
