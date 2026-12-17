@@ -133,6 +133,7 @@ pub(crate) async fn forward_dhttp(
             signatures::receipt(&profile, "out", &proof, response.status())?;
         }
         clean_hop_headers(response.headers_mut());
+        response.extensions_mut().insert(super::Upstream);
         if matches!(response.status().as_u16(), 202 | 400) {
             let hops = response
                 .headers()

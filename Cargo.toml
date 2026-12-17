@@ -12,11 +12,9 @@ default-run = "pishoo"
 [features]
 default = ["compat-wire"]
 compat-wire = []
-# Opt-in until the identity upgrade is approved for live profiles.
-multi-version = []
 
 [dependencies]
-zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
+jade-waz = "=0.1.0"
 url = "2"
 ddns = { version = "0.9.0", package = "dyns" }
 dhttp = { version = "0.8.0", features = ["home"] }
@@ -45,7 +43,6 @@ cap-std = "4"
 blake3 = "1.8"
 getrandom = "0.4"
 rustix = { version = "1", features = ["fs", "process"] }
-toml = "0.9"
 form_urlencoded = "1"
 percent-encoding = "2"
 mime_guess = "2"
@@ -72,8 +69,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+toml = "0.9"
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 x509-ocsp = "0.2"
-imagesize = { version = "0.14", default-features = false, features = ["jpeg", "png", "webp"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 hyper = { version = "1", features = ["server", "http1"] }
 tokio = { version = "1", features = ["test-util"] }

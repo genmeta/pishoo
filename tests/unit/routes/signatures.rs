@@ -48,10 +48,8 @@ async fn revocation_closes_a_delegated_sse_stream_without_waiting_for_an_event()
 #[test]
 fn lib_version_fields_agree_across_signatures_cors_and_responses() {
     use crate::routes::lib_version;
-    let modern = cfg!(feature = "multi-version");
-    let pins = !modern || cfg!(feature = "compat-wire");
+    let pins = cfg!(feature = "compat-wire");
     let mut headers = HeaderMap::new();
-    headers.insert("accept-versions", "v1".parse().unwrap());
     let mut cors = HeaderMap::new();
     lib_version::cors(&mut cors, true);
     assert!(!cors.contains_key("access-control-expose-headers"));
@@ -59,7 +57,12 @@ fn lib_version_fields_agree_across_signatures_cors_and_responses() {
     lib_version::cors(&mut actual, false);
     assert!(!actual.contains_key("access-control-allow-headers"));
     let mut guest = Response::new(Body::empty());
-    for key in ["version", "pishoo-package-version"] {
+    for key in [
+        "version",
+        "pishoo-package-version",
+        "supported-versions",
+        "pishoo-version",
+    ] {
         guest.headers_mut().insert(key, "9.9.9".parse().unwrap());
     }
     guest
@@ -75,17 +78,36 @@ fn lib_version_fields_agree_across_signatures_cors_and_responses() {
         })
     };
     assert!(contains(response.headers(), "vary", "origin"));
+    assert!(!contains(response.headers(), "vary", "accept-version"));
+    assert!(!contains(
+        &cors,
+        "access-control-allow-headers",
+        "accept-version"
+    ));
+    assert!(!response.headers().contains_key("supported-versions"));
+    assert!(!response.headers().contains_key("pishoo-version"));
+    assert!(contains(&actual, "access-control-expose-headers", "server"));
+    assert!(contains(
+        &actual,
+        "access-control-expose-headers",
+        "supported-versions"
+    ));
+    assert!(!contains(
+        &cors,
+        "access-control-allow-headers",
+        "supported-versions"
+    ));
     for (request, echo, enabled) in [
-        ("accept-version", "version", modern),
+        ("accept-versions", "version", true),
         ("pishoo-package-version", "pishoo-package-version", pins),
     ] {
         assert_eq!(
             contains(&cors, "access-control-allow-headers", request),
-            modern && enabled
+            enabled
         );
         assert_eq!(
             contains(&actual, "access-control-expose-headers", echo),
-            modern && enabled
+            enabled
         );
         assert_eq!(contains(response.headers(), "vary", request), enabled);
         assert_eq!(
@@ -96,11 +118,36 @@ fn lib_version_fields_agree_across_signatures_cors_and_responses() {
         let result = base(&Method::GET, &"/test".parse().unwrap(), &headers, "");
         if enabled {
             let (input, content) = result.unwrap();
-            assert!(input.contains("\"accept-versions\""));
+            assert_eq!(input.matches(&format!("\"{request}\"")).count(), 1);
             assert!(content.contains(&format!("\"{request}\": 1.2.3")));
         } else {
             assert!(result.is_err());
         }
         headers.remove(request);
+    }
+}
+
+#[test]
+fn accept_versions_has_one_signature_slot_for_each_protocol() {
+    for (path, value) in [
+        ("/std/sys/pkg/list", "v1"),
+        ("/std/demo/message", "0.3, 0.4"),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("accept-versions", value.parse().unwrap());
+        headers.insert("accept", "application/json".parse().unwrap());
+        headers.insert("prefer", "return=minimal".parse().unwrap());
+        let uri = path.parse().unwrap();
+        let (input, content) = base(&Method::GET, &uri, &headers, "").unwrap();
+        assert_eq!(
+            input,
+            r#"op=("@method" "@target-uri" "accept" "accept-versions" "prefer")"#
+        );
+        assert_eq!(
+            content.lines().nth(3).unwrap(),
+            format!("\"accept-versions\": {value}")
+        );
+        headers.insert("accept-version", "0.3".parse().unwrap());
+        assert!(base(&Method::GET, &uri, &headers, "").is_err());
     }
 }

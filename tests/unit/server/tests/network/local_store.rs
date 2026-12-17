@@ -451,7 +451,8 @@ async fn range_upgrade(alice: &Server, restart: bool) {
     let evidence = fixtures().join("message-history.json");
     if restart {
         let state = serde_json::from_slice(&fs::read(evidence).unwrap()).unwrap();
-        super::stage3::message_transition::verify_restarted_patch(alice, &bob, state).await;
+        super::identity_upgrade::message_transition::verify_restarted_patch(alice, &bob, state)
+            .await;
         check_updates(&alice.endpoint, 0).await;
         return;
     }
@@ -500,17 +501,18 @@ async fn range_upgrade(alice: &Server, restart: bool) {
         .lib("dev.genmeta.tech.dhttp.net/std/comm/group")
         .unwrap()
         .clone();
-    let mut state = super::stage3::message_transition::across_message_patch(alice, &bob, async {
-        browser(alice).await;
-        let active = alice.sandbox.read().unwrap();
-        assert!(Arc::ptr_eq(
-            &group,
-            active
-                .lib("dev.genmeta.tech.dhttp.net/std/comm/group")
-                .unwrap()
-        ));
-    })
-    .await;
+    let mut state =
+        super::identity_upgrade::message_transition::across_message_patch(alice, &bob, async {
+            browser(alice).await;
+            let active = alice.sandbox.read().unwrap();
+            assert!(Arc::ptr_eq(
+                &group,
+                active
+                    .lib("dev.genmeta.tech.dhttp.net/std/comm/group")
+                    .unwrap()
+            ));
+        })
+        .await;
     let after = crate::package::installed_packages(&alice.profile, None).unwrap();
     for row in before.as_array().unwrap() {
         if row["name"] != "std/comm/message" {
@@ -567,7 +569,10 @@ async fn range_upgrade(alice: &Server, restart: bool) {
             assert!(current.as_array().unwrap().contains(row));
         }
         state[key] = current;
-        super::stage3::message_transition::check_group_patch(alice, &bob, key, &mut state).await;
+        super::identity_upgrade::message_transition::check_group_patch(
+            alice, &bob, key, &mut state,
+        )
+        .await;
     }
     check_updates(&alice.endpoint, 0).await;
     check_updates(&bob.endpoint, 1).await;

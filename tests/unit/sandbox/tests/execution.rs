@@ -115,8 +115,6 @@ async fn reaped(tasks: &TaskTracker) {
 
 #[path = "execution/isolation.rs"]
 mod isolation;
-#[path = "execution/journal.rs"]
-mod journal;
 #[path = "execution/lifecycle.rs"]
 mod lifecycle;
 #[path = "execution/note.rs"]
@@ -132,5 +130,5 @@ mod host_client;
 #[path = "execution/message_chat.rs"]
 mod message_chat;
 
-#[path = "execution/stage3.rs"]
-mod stage3;
+#[path = "execution/storage.rs"]
+mod storage;

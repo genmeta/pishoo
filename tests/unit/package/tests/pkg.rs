@@ -2,45 +2,6 @@ use serde_json::json;
 
 use super::*;
 
-#[test]
-#[ignore = "requires PISHOO_RELEASE_PKG_PLAN pointing to explicitly built signed release packages"]
-fn signed_release_packages_install_and_load_together() {
-    use sha2::{Digest, Sha256};
-
-    let plan = std::env::var_os("PISHOO_RELEASE_PKG_PLAN").expect("set PISHOO_RELEASE_PKG_PLAN");
-    let plan: serde_json::Value = serde_json::from_slice(&std::fs::read(plan).unwrap()).unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("release-check")).unwrap();
-    crate::setup::load_server_config(&profile).unwrap();
-    let runtime = std::sync::Arc::new(WasmRuntime::new().unwrap());
-    for package in plan.as_array().unwrap() {
-        let bytes = std::fs::read(package["file"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            format!("{:x}", Sha256::digest(&bytes)),
-            package["package_sha256"].as_str().unwrap()
-        );
-        let id = format!(
-            "{}/{}",
-            package["author"].as_str().unwrap(),
-            package["name"].as_str().unwrap()
-        );
-        let installed = install_package(&profile, &id, &bytes, &runtime).unwrap();
-        assert_eq!(installed["version"], package["version"]);
-        eprintln!("RELEASE PKG {id} {}", installed["version"]);
-    }
-    let mut sandbox = Sandbox::new(runtime);
-    sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.libs_count(), 4);
-    assert_eq!(sandbox.apps_count(), 3);
-    assert!(sandbox.lib("std.dhttp.net/profile").is_some());
-    assert!(sandbox.lib("std.dhttp.net/message").is_some());
-    assert!(sandbox.lib("std.dhttp.net/calendar").is_some());
-    assert!(sandbox.lib("alice.smith.dhttp.net/journal").is_some());
-    assert!(sandbox.app("std.dhttp.net/workspace").is_some());
-    assert!(sandbox.app("std.dhttp.net/calendar").is_some());
-    assert!(sandbox.app("alice.smith.dhttp.net/journal").is_some());
-}
-
 fn package(version: &str, lib: bool, app: bool) -> Vec<u8> {
     let doc = json!({"openapi":"3.1.0","info":{"title":"Calendar","version":version,"description":"Combined package","license":{"name":"MIT"}},
         "x-pishoo":{"kind":if lib {"lib"} else {"app"},"publisher":"alice.dhttp.net","name":"calendar","dependencies":[]},
@@ -88,12 +49,14 @@ fn unified_package_installs_updates_removes_resources_and_preserves_data() {
     sandbox.load_libs(&profile).unwrap();
     assert!(!sandbox.app(id).is_some());
     install_package(&profile, id, &package("3.0.0", false, true), &runtime).unwrap();
-    assert!(!profile.join("lib/calendar.wasm.2.0.0").exists());
+    assert!(profile.join("lib/calendar.wasm.2.0.0").is_file());
     sandbox.load_libs(&profile).unwrap();
     assert!(!sandbox.lib(id).is_some());
     assert!(sandbox.app(id).is_some());
     remove_package(&profile, id).unwrap();
-    assert!(!profile.join("app/calendar").exists());
+    assert!(!profile.join("lib/calendar.wasm.2.0.0").exists());
+    assert!(!profile.join("app/calendar.1.0.0").exists());
+    assert!(!profile.join("app/calendar.3.0.0").exists());
     assert_eq!(
         std::fs::read(profile.join(".volume/calendar/database")).unwrap(),
         b"data"

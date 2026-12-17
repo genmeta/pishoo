@@ -47,7 +47,7 @@ fn local_cli_initializes_current_schema_and_preserves_unknown_data() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
     db.pragma_update(None, "user_version", 99).unwrap();
     drop(db);
@@ -170,14 +170,25 @@ fn dev_install_publishes_and_replaces_unsigned_registered_resources() {
         assert!(!profile.join(path).exists(), "{path}");
     }
     let db = rusqlite::Connection::open(profile.join(".volume/sys/database")).unwrap();
-    let (version, unsigned): (String, bool) = db.query_row(
-        "SELECT version, package_sha256 IS NULL AND signer_fp IS NULL FROM package WHERE name='probe'",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).unwrap();
+    let (version, unsigned): (String, bool) = db
+        .query_row(
+            "SELECT p.default_version, r.package_sha256 IS NULL AND r.signer_fp IS NULL
+             FROM package p JOIN package_release r
+               ON r.name=p.name AND r.version=p.default_version
+             WHERE p.name='probe'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
     assert_eq!((version.as_str(), unsigned), ("1.1.0", true));
-    let dependency: String = db.query_row(
-        "SELECT dependency_name||'='||version FROM package_dependency WHERE package_name='probe'", [], |row| row.get(0)
-    ).unwrap();
+    let dependency: String = db
+        .query_row(
+            "SELECT dependency_name||'='||version FROM package_dependency
+             WHERE package_name='probe' AND package_version=?1",
+            [version],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(dependency, "dependency=1.0.0");
 }
 
@@ -255,7 +266,7 @@ fn dev_install_manifest_registers_cycles_and_rolls_back_partial_resource_moves()
     );
     assert_eq!(
         db.query_row(
-            "SELECT version FROM package WHERE name='front'",
+            "SELECT default_version FROM package WHERE name='front'",
             [],
             |row| row.get::<_, String>(0)
         )

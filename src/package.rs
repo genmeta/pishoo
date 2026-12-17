@@ -11,7 +11,7 @@ mod files;
 mod format;
 pub(crate) mod install;
 mod manifest;
-mod permissions;
+mod model;
 mod plan;
 mod registry;
 mod releases;
@@ -31,12 +31,9 @@ pub(crate) use format::read_package;
 pub(crate) use format::{package_metadata, package_openapi};
 pub(crate) use manifest::{ComponentSource, api_path_matches, api_paths_overlap, embedded_openapi};
 pub use manifest::{validate_lib, validate_openapi};
+pub(crate) use model::Registration;
 pub(crate) use plan::ReleaseGraph;
-#[cfg(feature = "multi-version")]
-pub(crate) use registry::checked_documents;
-#[cfg(test)]
-pub(crate) use registry::installed_packages;
-pub(crate) use registry::release_snapshot;
+pub(crate) use registry::{checked_documents, release_snapshot};
 #[cfg(test)]
 pub(crate) use store::install_store_package;
 #[cfg(test)]
@@ -49,8 +46,8 @@ mod fixture_files;
 pub(crate) use fixture_files::remove_package;
 #[cfg(test)]
 pub(crate) use fixture_files::{
-    disk_bytes, install_app, install_lib, install_package, installed_libs, lib_root, remove_app,
-    remove_lib,
+    disk_bytes, install_app, install_lib, install_package, installed_libs, installed_packages,
+    lib_root, remove_app, remove_lib,
 };
 
 pub(crate) fn conflict(code: &'static str) -> Error {
@@ -113,16 +110,13 @@ fn describe_api(
     Ok(())
 }
 
-pub(crate) fn check_host(requirement: Option<&serde_json::Value>) -> crate::Result<()> {
+pub(crate) fn check_host(requirement: Option<&str>) -> crate::Result<()> {
     let Some(raw) = requirement else {
         return Ok(());
     };
-    let (floor, required) = raw
-        .as_str()
-        .and_then(version::host_requirement)
-        .ok_or_else(|| {
-            crate::Error::InvalidComponent("invalid Pishoo version requirement".into())
-        })?;
+    let (floor, required) = version::host_requirement(raw).ok_or_else(|| {
+        crate::Error::InvalidComponent("invalid Pishoo version requirement".into())
+    })?;
     let running = version::release(env!("CARGO_PKG_VERSION"))
         .ok_or_else(|| crate::Error::InvalidConfig("invalid running Pishoo version".into()))?;
     if !required.matches(&running) {
@@ -149,38 +143,34 @@ fn release_response(
     Ok(manifest)
 }
 
-pub(crate) fn runtime_dependencies(
-    document: &serde_json::Value,
-) -> std::collections::HashMap<String, (String, String)> {
-    document["dependencies"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|dependency| {
-            let name = dependency["name"].as_str().unwrap();
-            let id = dependency["author"]
-                .as_str()
-                .map_or_else(|| name.to_owned(), |author| format!("{author}/{name}"));
-            (
-                name.to_owned(),
-                (id, dependency["version"].as_str().unwrap().to_owned()),
-            )
-        })
-        .collect()
-}
-
 fn installed_catalog(
     profile: &IdentityProfile,
     name: Option<&str>,
-) -> Result<(serde_json::Value, bool)> {
+    sandbox: Option<&Sandbox>,
+) -> Result<serde_json::Value> {
     let mut db = crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = db.transaction()?;
+    let describe = |row: &model::InstalledRelease| match sandbox {
+        Some(sandbox) => row.describe(sandbox),
+        None => row.document(),
+    };
     match name {
-        Some(name) => Ok((registry::package_document(&tx, name)?, false)),
-        None => Ok((
-            registry::package_documents(&tx)?.into(),
-            crate::setup::multi_version(&tx)?,
-        )),
+        Some(name) => {
+            let row = registry::active_release(&tx, name)?;
+            let mut value = describe(&row);
+            if let Some(lib) = sandbox
+                .and_then(|s| s.active(&row.release.id))
+                .and_then(|slot| slot.lib.as_ref())
+            {
+                describe_api(&mut value, &lib.openapi, true)?;
+            }
+            Ok(value)
+        }
+        None => Ok(registry::active_releases(&tx)?
+            .iter()
+            .map(describe)
+            .collect::<Vec<_>>()
+            .into()),
     }
 }
 
@@ -214,9 +204,8 @@ pub(crate) fn pkg_management_router(
                     response
                 });
             crate::routes::management_headers(response.headers_mut());
-            response
-                .headers_mut()
-                .insert("pishoo-version", env!("CARGO_PKG_VERSION").parse().unwrap());
+            #[cfg(feature = "compat-wire")]
+            crate::compat::package_host_version(response.headers_mut());
             response
         }
     };
@@ -247,10 +236,8 @@ async fn pkg_management_request(
     let installing = method == Method::POST;
     let batch_remove = method == Method::DELETE && id.is_none();
     let reads_json = installing || batch_remove;
-    let all_versions = cfg!(feature = "multi-version")
-        && method == Method::GET
-        && id.is_some()
-        && request.uri().query() == Some("versions=all");
+    let all_versions =
+        method == Method::GET && id.is_some() && request.uri().query() == Some("versions=all");
     if request.uri().query().is_some() && !all_versions {
         return Err(Error::BadRequest("unexpected package query".into()));
     }
@@ -315,29 +302,12 @@ async fn pkg_management_request(
     }
     if matches!(method, Method::GET | Method::HEAD) {
         let detail = id.is_some();
-        let (value, releases) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let value = tokio::task::spawn_blocking(move || -> Result<_> {
             let sandbox = sandbox.read().unwrap();
             if all_versions {
-                return Ok((
-                    releases::detail(&profile, id.as_deref().unwrap(), &sandbox)?,
-                    false,
-                ));
+                return releases::detail(&profile, id.as_deref().unwrap(), &sandbox);
             }
-            let (mut value, releases) = installed_catalog(&profile, id.as_deref())?;
-            if detail {
-                sandbox.describe_release(&mut value);
-                if let Some(lib) = sandbox
-                    .active(value["id"].as_str().unwrap())
-                    .and_then(|slot| slot.lib.as_ref())
-                {
-                    describe_api(&mut value, &lib.openapi, true)?;
-                }
-            } else {
-                for item in value.as_array_mut().unwrap() {
-                    sandbox.describe_release(item);
-                }
-            }
-            Ok((value, releases))
+            installed_catalog(&profile, id.as_deref(), Some(&sandbox))
         })
         .await??;
         let package_id = value
@@ -349,17 +319,10 @@ async fn pkg_management_request(
         let mut response = axum::Json(value).into_response();
         if let Some(id) = package_id {
             response.headers_mut().insert("package-id", id);
-        } else if !detail && cfg!(feature = "multi-version") {
-            // The host negotiates Lib requests even on a v4 identity. Only
-            // a v5 identity supports the extended release operations.
-            let capabilities = if releases {
-                "accept-version, package-releases"
-            } else {
-                "accept-version"
-            };
+        } else if !detail {
             response.headers_mut().insert(
                 "pishoo-capabilities",
-                http::HeaderValue::from_static(capabilities),
+                http::HeaderValue::from_static("accept-versions, package-releases"),
             );
         }
         return Ok(response);

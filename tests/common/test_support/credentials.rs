@@ -265,3 +265,37 @@ pub(crate) fn remote_authority(
     }
     panic!("verified TLS handshake did not complete");
 }
+
+pub(crate) async fn owner_and_peer(
+    root: &Path,
+) -> (
+    dhttp::LocalAuthority,
+    dhttp::RemoteAuthority,
+    dhttp::RemoteAuthority,
+) {
+    generate(
+        root,
+        &[("alice", "alice.dhttp.net"), ("bob", "bob.dhttp.net")],
+    );
+    qtls::RootCerts::set([qtls::CertificateDer::from(
+        std::fs::read(root.join("ca.der")).unwrap(),
+    )])
+    .unwrap();
+    let mut authorities = Vec::new();
+    for name in ["alice", "bob"] {
+        let profile = crate::identity::IdentityProfile::try_from(root.join(name)).unwrap();
+        authorities.push(
+            dhttp::LocalAuthority::new(
+                &qtls::default_provider(),
+                std::sync::Arc::from(format!("{name}.dhttp.net")),
+                profile.load_certificates().await.unwrap(),
+                profile.load_private_key().await.unwrap(),
+                profile.load_ocsp().await.unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+    let owner = remote_authority(&authorities[0], &authorities[0]);
+    let bob = remote_authority(&authorities[1], &authorities[0]);
+    (authorities.remove(0), owner, bob)
+}

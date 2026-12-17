@@ -12,8 +12,19 @@ pub(crate) fn disk_bytes(profile: &IdentityProfile, root: &File, id: &str) -> Re
     read_runtime_wasm(registered_wasm_file(
         root,
         package["id"].as_str().unwrap(),
-        &package,
+        package["version"].as_str().unwrap(),
     )?)
+}
+
+pub(crate) fn installed_packages(
+    profile: &IdentityProfile,
+    id: Option<&str>,
+) -> Result<serde_json::Value> {
+    let doc = installed_catalog(profile, id.map(package_name), None)?;
+    if id.is_some_and(|id| doc["id"] != id) {
+        return Err(Error::RouteNotFound);
+    }
+    Ok(doc)
 }
 
 pub(crate) fn installed_libs(
@@ -95,7 +106,7 @@ pub(crate) fn remove_app(profile: &IdentityProfile, id: &str) -> Result<()> {
 fn test_installed(profile: &IdentityProfile, id: &str) -> Result<serde_json::Value> {
     if id == package_name(id) {
         let db = crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        registry::package_document(&db, id)
+        Ok(registry::active_release(&db, id)?.document())
     } else {
         installed_packages(profile, Some(id))
     }

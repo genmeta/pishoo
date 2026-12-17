@@ -2,9 +2,6 @@ use serde_json::json;
 
 use super::*;
 
-#[path = "candidate.rs"]
-mod candidate;
-
 fn signed(files: PackageFiles) -> Vec<u8> {
     let signer = crate::package::tests::publisher("alice.dhttp.net", 'a');
     signed_by(files, &signer)
@@ -137,13 +134,14 @@ fn real_signed_zip_packages_use_the_native_reader() {
     for path in std::env::split_paths(&paths) {
         let bytes = std::fs::read(&path).unwrap();
         let files = waz_read(&bytes).unwrap();
-        let (metadata, api) = validate_contents(&files).unwrap();
+        let (manifest, api) = validate_contents(&files).unwrap();
+        let metadata = manifest.document();
         crate::package::signing::test_support::verify_published_chain(
             &files,
             metadata["author"].as_str().unwrap(),
         )
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        verify_signature(&files, &metadata).unwrap();
+        verify_signature(&files, metadata["author"].as_str().unwrap()).unwrap();
         if let Some(api) = api {
             let compiled = runtime
                 .compile_validated_lib(
@@ -423,6 +421,48 @@ readme = "https://example.com/readme"
     assert!(!files.contains_key("signature.json"));
     files.insert("docs/manual.md".into(), b"# Forged\n".to_vec());
     assert!(read_package(&waz_write(&files).unwrap()).is_err());
+}
+
+#[test]
+fn jade_signed_requirements_survive_typed_registration() {
+    let signer = crate::package::tests::publisher("alice.dhttp.net", 'a');
+    let dependencies = json!([
+        {"name":"pinned","version":"1.2.3"},
+        {"name":"compatible","version":"^1.2.3"}
+    ]);
+    let host = ">=0.9.0, <1.0.0";
+    let doc = json!({
+        "format":"waz/2", "web":"web", "dependencies":dependencies,
+        "package":{"author":"alice","name":"demo","version":"1.2.3","title":"Demo",
+            "description":"Test","license":"MIT","release-notes":"Test","pishoo-version":host}
+    });
+    let files = PackageFiles::from([
+        (
+            "manifest.toml".into(),
+            toml::to_string_pretty(&doc).unwrap().into_bytes(),
+        ),
+        ("web/index.html".into(), b"demo".to_vec()),
+    ]);
+    let bytes = jade_waz::signing::sign_v2(files, signer.certificates(), |input| {
+        Ok(signer
+            .sign(qtls::SignatureScheme::ECDSA_NISTP384_SHA384, input)
+            .unwrap())
+    })
+    .unwrap();
+    let package = read_package_at(&bytes, chrono::Utc::now().timestamp()).unwrap();
+    let release = &package.manifest.release;
+    assert_eq!(release.id, "alice.dhttp.net/demo");
+    assert_eq!(release.display.pishoo_version.as_deref(), Some(host));
+    assert_eq!(json!(release.dependencies), dependencies);
+    let pinned = release.dependencies[0].requirement().unwrap();
+    let compatible = release.dependencies[1].requirement().unwrap();
+    assert!(!pinned.matches("1.2.4"));
+    assert!(compatible.matches("1.2.4"));
+    assert!(!compatible.matches("2.0.0"));
+    assert_eq!(
+        release.author_owner_hash.as_deref(),
+        Some(package.facts.author_owner_hash.as_str())
+    );
 }
 
 #[test]

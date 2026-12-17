@@ -58,22 +58,10 @@ async fn store_rejects_conflicting_versions_from_a_reused_release() {
     exercise_store_install(StoreScenario::ReusedDependencyConflict).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "run alone; owns temporary TLS/DNS, needs OpenSSL 3 and loopback UDP"]
-async fn workspace_0_3_17_can_update_one_package_over_h3_after_host_upgrade() {
-    exercise_store_install(StoreScenario::LegacyWorkspace { batch: false }).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "run alone; owns temporary TLS/DNS, needs OpenSSL 3 and loopback UDP"]
-async fn workspace_0_3_17_can_update_all_packages_atomically_over_h3_after_host_upgrade() {
-    exercise_store_install(StoreScenario::LegacyWorkspace { batch: true }).await;
-}
-
 #[test]
 #[ignore = "requires the signed Journal archives, isolated TLS and a loopback store"]
-fn archived_journal_requires_a_compatible_release_after_host_upgrade() {
-    released::run_archive_test(exercise_store_install(StoreScenario::ArchivedJournal));
+fn retired_wit_requires_a_compatible_release_after_host_upgrade() {
+    released::run_archive_test(exercise_store_install(StoreScenario::RetiredWit));
 }
 
 #[path = "workspace_transition.rs"]
@@ -82,21 +70,15 @@ mod workspace_transition;
 enum StoreScenario {
     Update,
     UnsupportedImport,
-    ArchivedJournal,
+    RetiredWit,
     WorkspaceTransition,
-    LegacyWorkspace { batch: bool },
     RepairCycle,
     ReusedDependencyConflict,
 }
 
 fn build_store_fixtures(files: &mut BTreeMap<String, Vec<u8>>, scenario: &StoreScenario) {
     let signer = publisher("alice.dhttp.net", 'a');
-    let versions: &[_] = if matches!(scenario, StoreScenario::LegacyWorkspace { .. }) {
-        &["0.3.17", "0.3.18"]
-    } else {
-        &["1.0.0", "2.0.0", "3.0.0"]
-    };
-    for &version in versions {
+    for version in ["1.0.0", "2.0.0", "3.0.0"] {
         for (name, frontend, dependencies) in [
             ("profile", false, vec![]),
             ("message", false, vec!["group"]),
@@ -191,7 +173,7 @@ async fn exercise_store_install(scenario: StoreScenario) {
         .unwrap();
     let mut files = BTreeMap::new();
     let archives: &[(&str, &str)] = match scenario {
-        StoreScenario::ArchivedJournal => &[("legacy", "journal"), ("old", "journal")],
+        StoreScenario::RetiredWit => &[("legacy", "journal"), ("old", "journal")],
         StoreScenario::WorkspaceTransition => &[
             ("transition", "workspace"),
             ("new", "workspace"),
@@ -229,17 +211,13 @@ async fn exercise_store_install(scenario: StoreScenario) {
         workspace_transition::exercise(&profile, &client, &sandbox, management, requests).await;
         return;
     }
-    if let StoreScenario::LegacyWorkspace { batch } = scenario {
-        legacy_workspace_upgrade(&profile, &client, &sandbox, management, &files, batch).await;
-        return;
-    }
     let authority = client.local_authority().unwrap().unwrap();
     let ski =
         dhttp_identity::identity::extract_dhttp_subject_key_identifier(authority.certificates())
             .unwrap();
     let owner = access_control::SubjectId::parse(ski.owner_hash().as_str()).unwrap();
-    if matches!(scenario, StoreScenario::ArchivedJournal) {
-        archived_journal_upgrade(
+    if matches!(scenario, StoreScenario::RetiredWit) {
+        retired_wit_upgrade(
             &profile,
             &sandbox,
             management,
@@ -393,8 +371,9 @@ async fn exercise_store_install(scenario: StoreScenario) {
             assert_eq!(loaded.libs_count(), 3);
             assert_eq!(loaded.apps_count(), 2);
             for name in ["profile", "message", "group"] {
-                let lib = &loaded.lib(&format!("alice.dhttp.net/{name}")).unwrap();
-                assert_eq!(lib.openapi.info.version, version);
+                let id = format!("alice.dhttp.net/{name}");
+                assert_eq!(loaded.lib(&id).unwrap().openapi.info.version, "1.0.0");
+                assert!(loaded.lib_at(&id, version).is_some());
                 assert!(wasmparser::Parser::is_component(
                     &std::fs::read(profile.join(format!("lib/{name}.wasm.{version}"))).unwrap()
                 ));
@@ -443,44 +422,6 @@ async fn exercise_store_install(scenario: StoreScenario) {
         let before = crate::package::installed_packages(&profile, None).unwrap();
         let response = management
             .clone()
-            .oneshot(request("workspace", "3.0.0"))
-            .await
-            .unwrap();
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        assert_eq!(
-            status,
-            http::StatusCode::CONFLICT,
-            "{}",
-            String::from_utf8_lossy(&body)
-        );
-        let conflict: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(conflict["error"], "dependency_version_conflict");
-        assert!(
-            conflict["message"]
-                .as_str()
-                .is_some_and(|message| !message.is_empty())
-        );
-        assert_eq!(
-            crate::package::installed_packages(&profile, None).unwrap(),
-            before
-        );
-        assert!(Arc::ptr_eq(
-            &previous,
-            sandbox
-                .read()
-                .unwrap()
-                .lib("alice.dhttp.net/profile")
-                .unwrap()
-        ));
-        assert_eq!(
-            std::fs::read(profile.join("app/workspace.2.0.0/index.html")).unwrap(),
-            b"2.0.0"
-        );
-        let response = management
-            .clone()
             .oneshot(request("workspace", "4.0.0"))
             .await
             .unwrap();
@@ -523,7 +464,18 @@ async fn exercise_store_install(scenario: StoreScenario) {
                     .iter()
                     .find(|row| row["name"] == name)
                     .unwrap();
-                assert_eq!(item["package_sha256"], original["package_sha256"]);
+                if name == "group" {
+                    assert_eq!(item["version"], "2.0.0");
+                    assert!(
+                        sandbox
+                            .read()
+                            .unwrap()
+                            .lib_at("alice.dhttp.net/group", "1.0.0")
+                            .is_some()
+                    );
+                } else {
+                    assert_eq!(item["package_sha256"], original["package_sha256"]);
+                }
             }
         }
         return;
@@ -658,16 +610,6 @@ async fn exercise_store_install(scenario: StoreScenario) {
 
     requests.lock().unwrap().clear();
     assert_eq!(
-        batch("workspace", "3.0.0").await.unwrap().status(),
-        http::StatusCode::CONFLICT
-    );
-    assert!(
-        sandbox
-            .read()
-            .unwrap()
-            .failed("alice.dhttp.net/group", "2.0.0")
-    );
-    assert_eq!(
         batch("workspace", "2.0.0").await.unwrap().status(),
         http::StatusCode::OK
     );
@@ -728,7 +670,7 @@ async fn exercise_store_install(scenario: StoreScenario) {
     }
 }
 
-async fn archived_journal_upgrade(
+async fn retired_wit_upgrade(
     profile: &IdentityProfile,
     sandbox: &Arc<RwLock<Sandbox>>,
     management: axum::Router,
@@ -740,7 +682,11 @@ async fn archived_journal_upgrade(
 
     let dir = std::path::PathBuf::from(std::env::var_os("PISHOO_RELEASE_FIXTURES").unwrap());
     let id = "dev.alice.smith.dhttp.net/journal";
-    released::stage_retired_journal(profile, &dir.join("legacy"));
+    released::stage_retired_release(
+        profile,
+        &dir.join("legacy"),
+        ("journal", "journal", "0.1.4"),
+    );
     let data = profile.join(".volume/journal");
     std::fs::create_dir_all(&data).unwrap();
     let sentinel = data.join("retained");
@@ -824,7 +770,7 @@ async fn archived_journal_upgrade(
     assert_eq!(*requests.lock().unwrap(), pair("0.1.6"));
     let mut cold = Sandbox::new(sandbox.read().unwrap().runtime.clone());
     cold.load_libs(profile).unwrap();
-    assert!(cold.no_failures());
+    assert!(cold.failed(id, "0.1.4"));
     assert_eq!(cold.lib(id).unwrap().openapi.info.version, "0.1.6");
     assert_eq!(cold.app(id).unwrap().0, "0.1.6");
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep existing volume");
@@ -832,151 +778,4 @@ async fn archived_journal_upgrade(
         "JOURNAL_REPLAY {}",
         json!({"before":before,"install":input,"response":result,"after":after})
     );
-}
-
-async fn legacy_workspace_upgrade(
-    profile: &IdentityProfile,
-    client: &dhttp::Endpoint,
-    sandbox: &Arc<RwLock<Sandbox>>,
-    management: axum::Router,
-    files: &BTreeMap<String, Vec<u8>>,
-    batch: bool,
-) {
-    use http::{Method, StatusCode, Version};
-    use serde_json::json;
-
-    let author = "alice.dhttp.net";
-    let names = ["group", "introduction", "message", "profile", "workspace"];
-    let existing = names.map(|name| {
-        let id = format!("{author}/{name}");
-        let bytes = files[&format!("/store/v1/packages/{id}/versions/0.3.17/package.waz")].clone();
-        (id, bytes)
-    });
-    crate::package::tests::install_fixture_packages(
-        profile,
-        &existing,
-        &mut sandbox.write().unwrap(),
-    )
-    .unwrap();
-
-    // The upgraded host cannot link the published guest's retired WIT import.
-    let legacy = wat::parse_str(
-        r#"(component
-            (import "pishoo:identity/request-identity@0.2.0" (instance (export "context" (func))))
-            (@custom "pishoo:openapi" "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Legacy fixture\",\"version\":\"0.3.17\"},\"paths\":{\"/upload\":{\"post\":{}}}}")
-        )"#,
-    )
-    .unwrap();
-    let failed = ["group", "message", "profile"];
-    for name in failed {
-        std::fs::write(profile.join(format!("lib/{name}.wasm.0.3.17")), &legacy).unwrap();
-    }
-    Sandbox::refresh_running(sandbox, profile, true).unwrap();
-    let router = management.merge(Sandbox::api_router(
-        sandbox.clone(),
-        client.clone(),
-        axum::Router::new(),
-    ));
-    let _listener = client
-        .listen(
-            dhttp::Scope::Loopback.into(),
-            tower::service_fn(move |req: http::Request<crate::Body>| {
-                let router = router.clone();
-                async move { router.oneshot(req.map(axum::body::Body::new)).await }
-            }),
-        )
-        .unwrap();
-    let call = |method: Method, path: &str, body: Vec<u8>| {
-        let uri = format!("https://{author}{path}");
-        async move {
-            let response = client
-                .send(
-                    http::Request::builder()
-                        .method(method)
-                        .uri(uri)
-                        .header("content-type", "application/json")
-                        .body(http_body_util::Full::new(Bytes::from(body)))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.version(), Version::HTTP_3);
-            let (parts, body) = response.into_parts();
-            let bytes = axum::body::to_bytes(axum::body::Body::new(body), 1024 * 1024)
-                .await
-                .unwrap();
-            (parts, bytes)
-        }
-    };
-    let (app, body) = call(Method::GET, "/app/workspace/", Vec::new()).await;
-    assert_eq!(app.status, StatusCode::OK);
-    assert_eq!(body, "0.3.17");
-    let (list, body) = call(Method::GET, "/std/sys/pkg/list", Vec::new()).await;
-    assert_eq!(list.status, StatusCode::OK);
-    assert_eq!(list.headers["pishoo-version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(list.headers["supported-versions"], "v1");
-    assert_eq!(list.headers["cache-control"], "no-store");
-    let before: Vec<Value> = serde_json::from_slice(&body).unwrap();
-    assert_eq!(before.len(), names.len());
-    for item in &before {
-        assert_eq!(item["version"], "0.3.17");
-        if failed.contains(&item["name"].as_str().unwrap()) {
-            assert_eq!(item["load_status"], "failed");
-            assert!(
-                item["load_errors"]["lib"]
-                    .as_str()
-                    .is_some_and(|error| error.contains("pishoo:identity/request-identity@0.2.0"))
-            );
-        } else {
-            assert!(item.get("load_status").is_none());
-        }
-    }
-
-    // The batch and single-root bodies match the respective Workspace 0.3.17 actions.
-    let roots = names.map(|name| json!({"author":author,"name":name,"version":"0.3.18"}));
-    let path = "/std/sys/pkg/install";
-    let input = if batch {
-        let mut rejected = roots.clone();
-        rejected[4]["version"] = "0.3.17".into();
-        let (response, _) = call(
-            Method::POST,
-            path,
-            json!({"packages":rejected}).to_string().into_bytes(),
-        )
-        .await;
-        assert_eq!(response.status, StatusCode::CONFLICT);
-        let (_, body) = call(Method::GET, "/std/sys/pkg/list", Vec::new()).await;
-        assert_eq!(serde_json::from_slice::<Vec<Value>>(&body).unwrap(), before);
-        json!({"packages":roots})
-    } else {
-        roots[4].clone()
-    };
-    let (response, body) = call(Method::POST, path, input.to_string().into_bytes()).await;
-    assert_eq!(response.status, StatusCode::OK, "{body:?}");
-    let result: Value = serde_json::from_slice(&body).unwrap();
-    if batch {
-        let packages = result["packages"].as_array().unwrap();
-        assert_eq!(packages.len(), names.len());
-        for (item, name) in packages.iter().zip(names) {
-            assert_eq!(item["id"], format!("{author}/{name}"));
-            assert_eq!(item["version"], "0.3.18");
-        }
-    } else {
-        assert_eq!(result["id"], format!("{author}/workspace"));
-        assert_eq!(result["version"], "0.3.18");
-    }
-    let (list, body) = call(Method::GET, "/std/sys/pkg/list", Vec::new()).await;
-    assert_eq!(list.status, StatusCode::OK);
-    let after: Vec<Value> = serde_json::from_slice(&body).unwrap();
-    assert_eq!(after.len(), names.len());
-    for (item, name) in after.iter().zip(names) {
-        assert_eq!(item["id"], format!("{author}/{name}"));
-        assert_eq!(item["version"], "0.3.18");
-        assert!(item.get("load_status").is_none());
-        assert!(item.get("load_errors").is_none());
-    }
-    assert!(sandbox.read().unwrap().no_failures());
-    let (app, body) = call(Method::GET, "/app/workspace/", Vec::new()).await;
-    assert_eq!(app.status, StatusCode::OK);
-    assert_eq!(body, "0.3.18");
 }

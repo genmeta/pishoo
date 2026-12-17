@@ -3,9 +3,44 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use super::{AuthorizedProvider, Lib, Sandbox, package_name, package_unavailable, standard_author};
-use crate::{Error, Result, package::conflict, routes::lib_version::Requested};
+use crate::{
+    Error,
+    package::conflict,
+    routes::lib_version::{self, Requested},
+};
 
 mod negotiation;
+
+#[derive(Debug)]
+pub(crate) enum Rejection {
+    Unavailable(Vec<semver::Version>),
+    DependencyConflict(Vec<semver::Version>),
+    Other(Error),
+}
+
+impl From<Error> for Rejection {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl Rejection {
+    pub(crate) fn into_response(self) -> axum::response::Response {
+        match self {
+            Self::Unavailable(versions) => lib_version::rejection(
+                http::StatusCode::NOT_ACCEPTABLE,
+                "package_version_unavailable",
+                versions,
+            ),
+            Self::DependencyConflict(versions) => lib_version::rejection(
+                http::StatusCode::CONFLICT,
+                "dependency_version_conflict",
+                versions,
+            ),
+            Self::Other(error) => crate::error::respond(error),
+        }
+    }
+}
 
 pub(crate) struct SelectedLibrary {
     pub(crate) lib: Arc<Lib>,
@@ -54,7 +89,7 @@ fn package_prefix(tail: &str, prefix: &str) -> bool {
 pub(crate) fn select_library(
     sandbox: &Sandbox,
     request: &http::Request<axum::body::Body>,
-) -> Result<SelectedLibrary> {
+) -> Result<SelectedLibrary, Rejection> {
     let path = request.uri().path();
     let standard = path.starts_with("/std/");
     let standard_path = path.strip_prefix("/std").unwrap_or(path);
@@ -106,7 +141,7 @@ pub(crate) fn select_library(
         providers.insert(lib.id.as_str());
     }
     if failed_standard && providers.is_empty() {
-        return Err(package_unavailable());
+        return Err(package_unavailable().into());
     }
     let authorized = request.extensions().get::<AuthorizedProvider>();
     let changed = || conflict("package_changed_during_authorization");
@@ -118,7 +153,7 @@ pub(crate) fn select_library(
         }
     };
     if standard && providers.len() > 1 {
-        return Err(conflict("route_conflict"));
+        return Err(conflict("route_conflict").into());
     }
     let id = providers
         .into_iter()
@@ -131,19 +166,37 @@ pub(crate) fn select_library(
         .map(|lib| lib.openapi.info.version.as_str())
         .or_else(|| dependency.map(|(_, version)| version.as_str()));
     if dependency.is_some_and(|(provider, _)| provider != id) && self_call.is_none() {
-        return Err(Error::PackagePolicy {
-            code: "package_version_unavailable",
-            status: http::StatusCode::NOT_ACCEPTABLE,
-        });
+        return Err(Rejection::Unavailable(Vec::new()));
     }
-    let lib = negotiation::select(sandbox, &requested, id, bound_version, self_call)?;
-    let operation = if standard && legacy_provider != Some(package_name(id)) {
+    let check_operation = standard && legacy_provider != Some(package_name(id));
+    let supported = || {
+        // Use the same snapshot and dependency edge. An authorization tied to
+        // one instance never grants visibility into its replacements.
+        if authorized.is_none() {
+            negotiation::supported(sandbox, id, bound_version, |lib| {
+                !check_operation
+                    || declared_path(lib, standard_path).is_some_and(|item| {
+                        item.methods()
+                            .into_iter()
+                            .any(|(method, _)| method == *request.method())
+                    })
+            })
+        } else {
+            Vec::new()
+        }
+    };
+    if bound_version.is_some_and(|bound| !requested.overlaps(bound)) {
+        return Err(Rejection::DependencyConflict(supported()));
+    }
+    let lib = negotiation::select(sandbox, &requested, id, bound_version, self_call)?
+        .ok_or_else(|| Rejection::Unavailable(supported()))?;
+    let operation = if check_operation {
         Some(declared_path(lib, standard_path).ok_or_else(missing)?)
     } else {
         None
     };
     if authorized.is_some_and(|checked| !Arc::ptr_eq(&checked.0, lib)) {
-        return Err(changed());
+        return Err(changed().into());
     }
     let path = if standard {
         standard_path

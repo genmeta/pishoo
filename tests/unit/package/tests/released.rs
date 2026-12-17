@@ -47,25 +47,23 @@ pub(crate) async fn with_archive_receipts<T>(request: impl std::future::Future<O
 
 // Reconstruct a previously committed release. A fresh install would fail
 // because the current host no longer provides the old identity interface.
-pub(crate) fn stage_retired_journal(profile: &IdentityProfile, dir: &Path) {
-    let old = verified(dir, ("journal", "journal", "0.1.4"));
-    let mut metadata = old.package.manifest;
-    metadata["package_sha256"] = old.proof["package_sha256"].clone();
-    metadata["author_owner_hash"] = old.package.facts["author_owner_hash"].clone();
-    metadata["signer_leaf_fingerprint_sha256"] =
-        old.package.facts["leaf_fingerprint_sha256"].clone();
+pub(crate) fn stage_retired_release(profile: &IdentityProfile, dir: &Path, archive: Archive) {
+    let old = verified(dir, archive);
+    let metadata = old.registration();
     let root = std::fs::File::open(profile.path()).unwrap();
-    let lib = files::runtime_parent(&root, &old.id, "lib", true).unwrap();
-    let wasm = files::versioned_wasm_name(&old.id, &metadata).unwrap();
+    let lib = files::runtime_parent(&root, &metadata.id, "lib", true).unwrap();
+    let wasm = files::versioned_wasm_name(&metadata.id, metadata.version.as_str()).unwrap();
     files::write_expanded(&lib, &old.package.files, &wasm, "lib").unwrap();
-    let app = files::runtime_parent(&root, &old.id, "app", true).unwrap();
-    let name = files::versioned_app_name(&old.id, &metadata).unwrap();
+    let app = files::runtime_parent(&root, &metadata.id, "app", true).unwrap();
+    let name = files::versioned_app_name(&metadata.id, metadata.version.as_str()).unwrap();
     let dir = resource_directory(&app, &name, true).unwrap();
     files::write_expanded(&dir, &old.package.files, &name, "app").unwrap();
     let db =
         crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    assert_eq!(metadata["dependencies"], serde_json::json!([]));
-    registry::save_package(&db, &old.id, &metadata, true).unwrap();
+    assert!(metadata.dependencies.is_empty());
+    let tx = db.unchecked_transaction().unwrap();
+    registry::save_package(&tx, metadata, true).unwrap();
+    tx.commit().unwrap();
 }
 
 fn verified(dir: &Path, (file, name, version): (&str, &str, &str)) -> store::Release {
@@ -84,13 +82,12 @@ fn verified(dir: &Path, (file, name, version): (&str, &str, &str)) -> store::Rel
     .unwrap_or_else(|error| panic!("{name} {version}: {error}"));
     let id = format!("{publisher}/{name}");
     println!("verified {id} {version} sha256={}", proof["package_sha256"]);
-    store::Release {
-        id,
-        package,
-        proof,
-        requested: true,
-        previous: None,
-    }
+    assert_eq!(package.manifest.release.id, id);
+    assert_eq!(
+        proof["package_sha256"],
+        package.manifest.release.package_sha256.as_deref().unwrap()
+    );
+    store::Release::new(package, &proof, Some(0))
 }
 
 // Read only the staged release pairs. Never open or configure a running identity.
@@ -192,20 +189,15 @@ pub(crate) fn install_archives(
         .collect::<Vec<_>>();
     baseline.validate(&releases)?;
     for release in &releases {
-        for edge in release.package.manifest["dependencies"].as_array().unwrap() {
-            if !releases
-                .iter()
-                .any(|r| r.package.manifest["name"] == edge["name"])
-            {
-                let name = edge["name"].as_str().unwrap();
-                let version = baseline
-                    .installed
-                    .versions(name)
-                    .iter()
-                    .filter_map(|row| row["version"].as_str())
-                    .filter(|v| satisfies(v, edge["version"].as_str().unwrap()))
-                    .max_by_key(|v| super::super::version::release(v))
-                    .unwrap();
+        for edge in &release.registration().dependencies {
+            if !releases.iter().any(|r| r.registration().name == edge.name) {
+                let name = edge.name.as_str();
+                let graph = ReleaseGraph::installed(baseline.installed.registrations());
+                let version = graph
+                    .matching(name, edge.requirement().unwrap())
+                    .unwrap()
+                    .version
+                    .as_str();
                 baseline.reused.insert((name.into(), version.into()));
             }
         }
@@ -234,23 +226,31 @@ fn check_installed(
     releases: impl IntoIterator<Item = store::Release>,
 ) -> Result<()> {
     for release in releases {
-        let actual = installed_packages(profile, Some(&release.id))?;
-        assert_eq!(actual["version"], release.proof["version"]);
-        assert_eq!(actual["package_sha256"], release.proof["package_sha256"]);
+        let actual = installed_packages(profile, Some(&release.registration().id))?;
+        assert_eq!(actual["version"], release.registration().version.as_str());
+        assert_eq!(
+            actual["package_sha256"],
+            release.registration().package_sha256.as_deref().unwrap()
+        );
         if let Some(expected) = format::waz_backend(&release.package.files) {
             let root = lib_root(profile)?;
             assert_eq!(
                 Sha256::digest(expected),
-                Sha256::digest(disk_bytes(profile, &root, &release.id)?)
+                Sha256::digest(disk_bytes(profile, &root, &release.registration().id)?)
             );
             assert_eq!(
-                sandbox.lib(&release.id).unwrap().openapi.info.version,
+                sandbox
+                    .lib(&release.registration().id)
+                    .unwrap()
+                    .openapi
+                    .info
+                    .version,
                 actual["version"]
             );
         }
         if actual["has_app"] == true {
-            let (version, dir) = &sandbox.app(&release.id).unwrap();
-            assert_eq!(actual["version"], *version);
+            let (version, dir) = sandbox.app(&release.registration().id).unwrap();
+            assert_eq!(actual["version"], version);
             for (key, expected) in &release.package.files {
                 if let Some(relative) = key.strip_prefix("web/") {
                     use std::io::Read;
@@ -322,7 +322,11 @@ fn signed_release_sets_survive_a_rejected_partial_update_and_restart() {
         &original_profile,
         sandbox.lib(&profile_id).unwrap()
     ));
-    assert!(original_message.stream_retired.is_cancelled());
+    assert!(!original_message.stream_retired.is_cancelled());
+    assert!(Arc::ptr_eq(
+        &original_message,
+        sandbox.lib_at(&message_id, "0.3.8").unwrap()
+    ));
     let final_rows = installed_packages(&profile, None).unwrap();
     for row in initial.as_array().unwrap() {
         if !UPDATE.iter().any(|(_, name, _)| row["name"] == *name) {
@@ -336,6 +340,7 @@ fn signed_release_sets_survive_a_rejected_partial_update_and_restart() {
     let mut restarted = Sandbox::new(runtime);
     restarted.load_libs(&profile).unwrap();
     assert!(restarted.no_failures());
+    assert!(restarted.lib_at(&message_id, "0.3.8").is_some());
     assert_eq!(
         restarted.lib(&message_id).unwrap().openapi.info.version,
         "0.3.9"

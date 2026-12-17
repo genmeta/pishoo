@@ -1,8 +1,6 @@
 //! Open and publish package files without following symlinks.
 use std::{ffi::OsStr, fs::File, os::unix::fs::MetadataExt};
 
-use serde_json::Value;
-
 use super::package_name;
 use crate::{Error, Result, identity::IdentityProfile};
 
@@ -245,9 +243,8 @@ fn expanded_file(dir: &std::fs::File, path: &str) -> Result<std::fs::File> {
     Err(expanded_error())
 }
 
-pub(super) fn versioned_wasm_name(id: &str, metadata: &serde_json::Value) -> Result<String> {
+pub(super) fn versioned_wasm_name(id: &str, version: &str) -> Result<String> {
     valid_id(id)?;
-    let version = metadata["version"].as_str().ok_or_else(expanded_error)?;
     validate_resource_version(version)?;
     Ok(format!("{}.wasm.{version}", package_name(id)))
 }
@@ -264,13 +261,10 @@ fn validate_resource_version(version: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn versioned_app_name(id: &str, metadata: &serde_json::Value) -> Result<String> {
-    versioned_wasm_name(id, metadata)?;
-    Ok(format!(
-        "{}.{}",
-        app_name(id),
-        metadata["version"].as_str().ok_or_else(expanded_error)?
-    ))
+pub(super) fn versioned_app_name(id: &str, version: &str) -> Result<String> {
+    valid_id(id)?;
+    validate_resource_version(version)?;
+    Ok(format!("{}.{version}", app_name(id)))
 }
 
 pub(super) fn write_expanded(
@@ -426,8 +420,8 @@ pub(crate) fn identity_lock(
     Ok(root)
 }
 
-pub(crate) fn installed_app_directory(root: &File, id: &str, metadata: &Value) -> Result<File> {
-    resource_directory(root, &versioned_app_name(id, metadata)?, false)
+pub(crate) fn installed_app_directory(root: &File, id: &str, version: &str) -> Result<File> {
+    resource_directory(root, &versioned_app_name(id, version)?, false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,14 +469,14 @@ impl From<rustix::fs::Stat> for FileFingerprint {
 pub(crate) fn registered_wasm_fingerprint(
     root: &File,
     id: &str,
-    metadata: &Value,
+    version: &str,
 ) -> Result<FileFingerprint> {
     let parent = resource_parent(root, id, false)?;
-    regular_fingerprint(&parent, &versioned_wasm_name(id, metadata)?)
+    regular_fingerprint(&parent, &versioned_wasm_name(id, version)?)
 }
 
-pub(crate) fn registered_app_inode(root: &File, id: &str, metadata: &Value) -> Result<(u64, u64)> {
-    let stat = resource_stat(root, &versioned_app_name(id, metadata)?)?;
+pub(crate) fn registered_app_inode(root: &File, id: &str, version: &str) -> Result<(u64, u64)> {
+    let stat = resource_stat(root, &versioned_app_name(id, version)?)?;
     if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory {
         return Err(expanded_error());
     }
@@ -490,9 +484,9 @@ pub(crate) fn registered_app_inode(root: &File, id: &str, metadata: &Value) -> R
     Ok((stat.st_dev as u64, stat.st_ino as u64))
 }
 
-pub(crate) fn registered_wasm_file(root: &File, id: &str, metadata: &Value) -> Result<File> {
+pub(crate) fn registered_wasm_file(root: &File, id: &str, version: &str) -> Result<File> {
     let parent = resource_parent(root, id, false)?;
-    expanded_file(&parent, &versioned_wasm_name(id, metadata)?)
+    expanded_file(&parent, &versioned_wasm_name(id, version)?)
 }
 
 pub(super) fn guess_exists(root: &File, name: &str) -> Result<bool> {

@@ -1,0 +1,142 @@
+//! Release facts shared by verified inputs, the identity database and the runtime.
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+use super::version::{self, Requirement};
+
+/// Keep the exact text for storage, paths and diagnostics. A malformed legacy
+/// version remains addressable for inspection/removal but can never be selected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReleaseVersion {
+    raw: String,
+    parsed: Option<Version>,
+}
+
+impl ReleaseVersion {
+    pub(super) fn new(raw: String) -> Self {
+        Self {
+            parsed: version::release(&raw),
+            raw,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    pub(super) fn parsed(&self) -> Option<&Version> {
+        self.parsed.as_ref()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct DependencyEdge {
+    pub(super) name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) author: Option<String>,
+    version: String,
+    #[serde(skip)]
+    requirement: Option<Requirement>,
+}
+
+impl DependencyEdge {
+    pub(super) fn new(name: String, author: Option<String>, version: String) -> Self {
+        Self {
+            name,
+            author,
+            requirement: Requirement::dependency(&version),
+            version,
+        }
+    }
+
+    pub(super) fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub(super) fn requirement(&self) -> Option<&Requirement> {
+        self.requirement.as_ref()
+    }
+
+    pub(super) fn id(&self) -> String {
+        full_id(self.author.as_deref(), &self.name)
+    }
+}
+
+fn full_id(author: Option<&str>, name: &str) -> String {
+    author.map_or_else(|| name.to_owned(), |a| format!("{a}/{name}"))
+}
+
+/// Only the fields stored in meta_json. Identity and signing facts come
+/// exclusively from their dedicated columns.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DisplayMetadata {
+    pub(super) title: Option<String>,
+    pub(super) description: Option<String>,
+    pub(super) license: Option<String>,
+    pub(super) repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pishoo_version: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Registration {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(super) author: Option<String>,
+    pub(crate) version: ReleaseVersion,
+    pub(crate) has_lib: bool,
+    pub(crate) has_app: bool,
+    pub(crate) author_owner_hash: Option<String>,
+    pub(super) package_sha256: Option<String>,
+    pub(super) signer_leaf_fingerprint_sha256: Option<String>,
+    pub(super) dependencies: Vec<DependencyEdge>,
+    pub(crate) display: DisplayMetadata,
+}
+
+impl Registration {
+    pub(super) fn new(
+        name: String,
+        author: Option<String>,
+        version: String,
+        has_lib: bool,
+        has_app: bool,
+    ) -> Self {
+        Self {
+            id: full_id(author.as_deref(), &name),
+            name,
+            author,
+            version: ReleaseVersion::new(version),
+            has_lib,
+            has_app,
+            author_owner_hash: None,
+            package_sha256: None,
+            signer_leaf_fingerprint_sha256: None,
+            dependencies: Vec::new(),
+            display: DisplayMetadata::default(),
+        }
+    }
+
+    pub(super) fn resources(&self) -> impl Iterator<Item = &'static str> {
+        self.has_lib
+            .then_some("lib")
+            .into_iter()
+            .chain(self.has_app.then_some("app"))
+    }
+
+    pub(crate) fn runtime_dependencies(
+        &self,
+    ) -> std::collections::HashMap<String, (String, String)> {
+        self.dependencies
+            .iter()
+            .map(|edge| (edge.name.clone(), (edge.id(), edge.version.clone())))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InstalledRelease {
+    pub(crate) release: Registration,
+    pub(super) is_root: bool,
+    pub(super) installed_at: i64,
+    pub(super) upgraded_at: i64,
+}

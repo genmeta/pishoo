@@ -21,18 +21,11 @@ pub(super) fn certificates(
         )
     };
     let envelope = super::format::waz_signature(files).map_err(|_| bad())?;
-    envelope["certificates"]
-        .as_array()
-        .filter(|chain| (2..=3).contains(&chain.len()))
-        .ok_or_else(bad)?
-        .iter()
-        .map(|cert| {
-            STANDARD
-                .decode(cert.as_str().ok_or_else(bad)?)
-                .map(qtls::CertificateDer::from)
-                .map_err(|_| bad())
-        })
-        .collect()
+    let chain = jade_waz::signing::certificates(&envelope).map_err(|_| bad())?;
+    if !(2..=3).contains(&chain.len()) {
+        return Err(bad());
+    }
+    Ok(chain)
 }
 
 pub(super) fn verify_chain(
@@ -61,138 +54,78 @@ fn verify_chain_with_root(
             http::StatusCode::UNPROCESSABLE_ENTITY,
         )
     };
-    if !(2..=3).contains(&chain.len()) || at < 0 {
-        return Err(bad());
+    use jade_waz::certificates::{self, ChainError};
+    let at = u64::try_from(at).map_err(|_| bad())?;
+    let mismatch = || policy("signing_identity_mismatch", http::StatusCode::FORBIDDEN);
+    if crate::identity::normalize_name(domain).as_deref() != Some(domain) {
+        return Err(mismatch());
     }
-    let mut parsed = Vec::new();
-    for der in chain {
-        let (remaining, cert) =
-            x509_parser::parse_x509_certificate(der.as_ref()).map_err(|_| bad())?;
-        if !remaining.is_empty() {
-            return Err(bad());
-        }
-        parsed.push(cert);
-    }
-    for (index, cert) in parsed.iter().take(2).enumerate() {
-        // Both the leaf and the dedicated code-signing issuer use P-384.
-        if cert.public_key().algorithm.algorithm.to_id_string() != "1.2.840.10045.2.1"
-            || cert
-                .public_key()
-                .algorithm
-                .parameters
-                .as_ref()
-                .and_then(|p| p.as_oid().ok())
-                .is_none_or(|oid| oid.to_id_string() != "1.3.132.0.34")
-            || cert.signature_algorithm.algorithm.to_id_string() != "1.2.840.10045.4.3.3"
-        {
-            return Err(bad());
-        }
-        let bc = cert
-            .basic_constraints()
-            .map_err(|_| bad())?
-            .ok_or_else(bad)?;
-        let ku = cert.key_usage().map_err(|_| bad())?.ok_or_else(bad)?;
-        let eku = cert
-            .extended_key_usage()
-            .map_err(|_| bad())?
-            .ok_or_else(bad)?;
-        if !bc.critical
-            || !ku.critical
-            || !eku.value.code_signing
-            || eku.value.any
-            || (eku.value.server_auth != eku.value.client_auth)
-            || eku.value.email_protection
-            || eku.value.time_stamping
-            || eku.value.ocsp_signing
-            || !eku.value.other.is_empty()
-            || (index == 0
-                && (bc.value.ca || bc.value.path_len_constraint.is_some() || ku.value.flags != 1))
-            || (index == 1
-                && (!bc.value.ca
-                    || bc.value.path_len_constraint != Some(0)
-                    || ku.value.flags & 33 != 33
-                    || ku.value.flags & !97 != 0))
-        {
-            return Err(policy(
-                "developer_certificate_required",
-                http::StatusCode::UNPROCESSABLE_ENTITY,
-            ));
-        }
-    }
-    let names = parsed[0]
-        .subject_alternative_name()
-        .map_err(|_| bad())?
-        .ok_or_else(bad)?;
-    if names.value.general_names.len() != 1
-        || !matches!(&names.value.general_names[0], x509_parser::extensions::GeneralName::DNSName(name) if *name == domain)
-        || crate::identity::normalize_name(domain).as_deref() != Some(domain)
-    {
-        return Err(policy(
-            "signing_identity_mismatch",
-            http::StatusCode::FORBIDDEN,
-        ));
-    }
-    let common_names = parsed[0].subject().iter_common_name().collect::<Vec<_>>();
-    if common_names.len() != 1 || common_names[0].as_str().ok() != Some(domain) {
-        return Err(policy(
-            "signing_identity_mismatch",
-            http::StatusCode::FORBIDDEN,
-        ));
-    }
-    let ski =
-        dhttp_identity::identity::extract_dhttp_subject_key_identifier(chain).map_err(|_| bad())?;
-    if ski.chain().usage() != dhttp_identity::certificate::CertificateUsage::ClientAndServer {
-        return Err(bad());
-    }
-    let root = qtls::CertificateDer::from(root_der);
-    if chain.len() == 3 && chain[2].as_ref() != root.as_ref() {
-        return Err(bad());
-    }
-    let anchor = webpki::anchor_from_trusted_cert(&root).map_err(|_| bad())?;
-    let leaf = webpki::EndEntityCert::try_from(&chain[0]).map_err(|_| bad())?;
-    leaf.verify_for_usage(
-        webpki::ALL_VERIFICATION_ALGS,
-        &[anchor],
-        &chain[1..2],
-        qtls::UnixTime::since_unix_epoch(Duration::from_secs(at as u64)),
-        webpki::KeyUsage::required(&[0x2b, 6, 1, 5, 5, 7, 3, 3]),
-        None,
-        None,
+    certificates::verify_chain(
+        chain,
+        domain,
+        qtls::UnixTime::since_unix_epoch(Duration::from_secs(at)),
+        root_der,
     )
-    .map_err(|_| bad())?;
-    Ok(())
+    .map_err(|error| match error {
+        ChainError::Usage | ChainError::Constraints => policy(
+            "developer_certificate_required",
+            http::StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ChainError::Subject | ChainError::CommonName => mismatch(),
+        ChainError::Untrusted | ChainError::MissingUsage => bad(),
+    })
 }
 
-pub(super) fn facts(files: &super::PackageFiles, domain: &str, at: i64) -> Result<Value> {
+#[cfg_attr(test, derive(serde::Serialize))]
+pub(super) struct SignerFacts {
+    pub(super) leaf_fingerprint_sha256: String,
+    pub(super) issuer_id: String,
+    pub(super) serial_number: String,
+    pub(super) ski: String,
+    pub(super) author_owner_hash: String,
+}
+
+pub(super) fn facts(files: &super::PackageFiles, domain: &str, at: i64) -> Result<SignerFacts> {
     let chain = certificates(files)?;
     verify_chain(&chain, domain, at)?;
     let (_, leaf) = x509_parser::parse_x509_certificate(chain[0].as_ref()).unwrap();
     let ski = dhttp_identity::identity::extract_dhttp_subject_key_identifier(&chain)
         .map_err(|_| policy("signing_identity_mismatch", http::StatusCode::FORBIDDEN))?;
-    Ok(
-        serde_json::json!({"leaf_fingerprint_sha256":format!("{:x}",Sha256::digest(chain[0].as_ref())),
-        "issuer_id":format!("{:x}",Sha256::digest(chain[1].as_ref())),
-        "serial_number":leaf.raw_serial().iter().map(|b|format!("{b:02X}")).collect::<String>(),
-        "ski":ski.to_string(),"sequence":ski.chain().sequence().get(),"leaf_der":STANDARD.encode(chain[0].as_ref()),"author_owner_hash":ski.owner_hash().as_str(),
-        "valid_not_before":leaf.validity().not_before.timestamp(),"valid_not_after":leaf.validity().not_after.timestamp()}),
-    )
+    Ok(SignerFacts {
+        leaf_fingerprint_sha256: format!("{:x}", Sha256::digest(chain[0].as_ref())),
+        issuer_id: format!("{:x}", Sha256::digest(chain[1].as_ref())),
+        serial_number: leaf
+            .raw_serial()
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect(),
+        ski: ski.to_string(),
+        author_owner_hash: ski.owner_hash().as_str().to_owned(),
+    })
 }
+
 /// Verify portable Registry evidence before its historical time is used.
-pub(super) fn verify_receipt(metadata: &Value, at: i64) -> Result<()> {
-    if at <= 0
-        || at > chrono::Utc::now().timestamp()
-        || metadata["signature"]["purpose"] != "code_signing"
-    {
-        return Err(policy(
-            "package_publication_invalid",
+pub(super) fn verify_receipt(metadata: &Value) -> Result<i64> {
+    let signature = &metadata["signature"];
+    let unsupported = || {
+        policy(
+            "package_policy_upgrade_required",
             http::StatusCode::UNPROCESSABLE_ENTITY,
-        ));
+        )
+    };
+    let at = signature["verified_at"]
+        .as_i64()
+        .filter(|at| *at > 0 && *at <= chrono::Utc::now().timestamp())
+        .ok_or_else(unsupported)?;
+    if signature["purpose"] != "code_signing" {
+        return Err(unsupported());
     }
     #[cfg(not(test))]
     let root = dhttp::DHTTP_ROOT_CA_DER.to_vec();
     #[cfg(test)]
     let root = test_support::registry_anchor();
-    verify_receipt_with_root(metadata, at, &root)
+    verify_receipt_with_root(metadata, at, &root)?;
+    Ok(at)
 }
 
 fn verify_receipt_with_root(metadata: &Value, at: i64, root: &[u8]) -> Result<()> {
@@ -281,7 +214,7 @@ fn verify_receipt_with_root(metadata: &Value, at: i64, root: &[u8]) -> Result<()
 pub(super) fn check_revocations(
     files: &super::PackageFiles,
     db: &Connection,
-    supplied: &Value,
+    supplied: Option<&str>,
     now: i64,
 ) -> Result<()> {
     let chain = certificates(files)?;
@@ -294,7 +227,6 @@ pub(super) fn check_revocations(
         )
         .optional()?;
     let incoming = supplied
-        .as_str()
         .map(|s| {
             STANDARD.decode(s).map_err(|_| {
                 policy(

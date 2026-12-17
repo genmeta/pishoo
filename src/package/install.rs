@@ -1,5 +1,6 @@
 //! Verify, stage and publish releases for one identity under its catalog lock.
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     path::Path,
@@ -8,13 +9,19 @@ use std::{
 
 use rusqlite::{OpenFlags, TransactionBehavior};
 use rustix::fs::FlockOperation;
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::Value;
 
-use super::{Sandbox, files::*, package_name, registry, signing, store};
+use super::{
+    Sandbox,
+    files::*,
+    model::{DependencyEdge, Registration},
+    package_name, registry, signing, store,
+};
 use crate::{Error, Result, identity::IdentityProfile, sandbox::Lib, setup::open_config};
 
+use super::plan::Baseline;
 use super::releases::{Removal, Target};
-use super::{permissions::Changes, plan::Baseline};
 use store::Release;
 
 pub(super) struct Prepared {
@@ -27,18 +34,13 @@ pub(super) fn compile_releases(
     profile: &IdentityProfile,
     packages: &mut [Release],
 ) -> Result<Prepared> {
-    for release in packages.iter() {
-        super::check_host(release.package.manifest.get("pishoo_version"))?;
-    }
     let mut compiled = HashMap::new();
     for release in packages.iter_mut() {
         if let Some(api) = release.package.openapi.take() {
             let wasm =
                 super::format::waz_backend(&release.package.files).ok_or_else(expanded_error)?;
-            compiled.insert(
-                release.id.clone(),
-                runtime.compile_validated_lib(&release.id, wasm, api)?,
-            );
+            let id = &release.registration().id;
+            compiled.insert(id.clone(), runtime.compile_validated_lib(id, wasm, api)?);
         }
     }
     // Capture all managed databases before staging files or initializing any
@@ -66,17 +68,12 @@ pub(crate) fn install_packages(
 ) -> Result<()> {
     let mut releases = packages
         .iter()
-        .map(|(id, bytes, proof)| {
+        .enumerate()
+        .map(|(index, (id, bytes, proof))| {
             let (author, name) = id.split_once('/').ok_or_else(expanded_error)?;
             let version = proof["version"].as_str().ok_or_else(expanded_error)?;
             let package = store::verify_release(bytes, proof, author, name, version)?;
-            Ok(Release {
-                id: id.clone(),
-                package,
-                proof: proof.clone(),
-                requested: true,
-                previous: None,
-            })
+            Ok(Release::new(package, proof, Some(index)))
         })
         .collect::<Result<Vec<_>>>()?;
     let compiled = compile_releases(&sandbox.runtime, profile, &mut releases)?;
@@ -106,11 +103,6 @@ fn commit(
     sandbox: &mut Sandbox,
     baseline: &Baseline,
 ) -> Result<()> {
-    if packages.is_empty() || packages.len() > 100 {
-        return Err(Error::BadRequest(
-            "installation requires 1 to 100 packages".into(),
-        ));
-    }
     if sandbox.tasks.is_closed() {
         return Err(Error::Denied);
     }
@@ -121,17 +113,12 @@ fn commit(
         components: mut compiled,
         storage,
     } = prepared;
-    let multi = crate::setup::multi_version(&tx)?;
-    let mut changed = HashSet::new();
-    if multi != baseline.multi {
-        return Err(Error::InvalidConfig(
-            "identity schema changed during installation".into(),
-        ));
-    }
     let previous = registry::catalog(&tx)?;
     baseline.recheck(
         &previous,
-        packages.iter().map(|release| package_name(&release.id)),
+        packages
+            .iter()
+            .map(|release| release.registration().name.as_str()),
     )?;
     for (name, version) in &baseline.reused {
         let entry = previous
@@ -144,28 +131,11 @@ fn commit(
             ));
         }
     }
-    let mut access = Changes::default();
-    let mut verified = Vec::new();
-    for Release {
-        id,
-        package,
-        proof,
-        previous: history,
-        requested,
-    } in packages
-    {
-        valid_id(id)?;
-        let name = package_name(id);
-        if name == "std" || !changed.insert(name) {
-            return Err(Error::BadRequest(
-                "duplicate or reserved package name".into(),
-            ));
-        }
-        let release = &package.files;
+    for candidate in packages {
         if let Err(error) = signing::check_revocations(
-            release,
+            &candidate.package.files,
             &tx,
-            &proof["revocation_list"],
+            candidate.revocation_list.as_deref(),
             chrono::Utc::now().timestamp(),
         ) {
             if matches!(
@@ -180,59 +150,33 @@ fn commit(
             }
             return Err(error);
         }
-        let mut metadata = package.manifest.clone();
-        metadata["author_owner_hash"] = package.facts["author_owner_hash"].clone();
-        metadata["package_sha256"] = proof["package_sha256"].clone();
-        metadata["signer_leaf_fingerprint_sha256"] =
-            package.facts["leaf_fingerprint_sha256"].clone();
-        let old = previous
-            .get(
-                name,
-                metadata["version"].as_str().ok_or_else(expanded_error)?,
-            )
-            .or_else(|| previous.active(name));
-        if let Some(old) = old {
-            verify_continuity(old, id, &metadata, history.as_ref())?;
-        }
-        let prior_api = old.and_then(|old| {
-            sandbox
-                .lib_at(id, old["version"].as_str()?)
-                .filter(|lib| {
-                    old["version"] == lib.openapi.info.version
-                        && lib.author_owner_hash.as_deref() == old["author_owner_hash"].as_str()
-                })
-                .map(|lib| &lib.openapi)
-        });
-        access.record(
-            id,
-            prior_api,
-            old,
-            compiled.get(id).map(|lib| &lib.openapi),
-            metadata["has_app"] == true,
-        );
-        verified.push((id, release, metadata, *requested));
     }
 
     let mut stage = InstallStage::new(profile, &root)?;
     let mut routes = BTreeMap::new();
-    for (index, (id, release, metadata, requested)) in verified.into_iter().enumerate() {
-        let version = metadata["version"].as_str().unwrap();
-        registry::save_package(&tx, id, &metadata, requested)?;
-        if metadata["has_lib"] == true {
+    for (index, candidate) in packages.iter().enumerate() {
+        let metadata = candidate.registration();
+        let id = &metadata.id;
+        // Only after all CRLs and continuity proofs have passed. A rejected
+        // CRL may commit its cache independently of the package transaction.
+        if let Some(bound) = candidate.previous() {
+            tx.execute(
+                "UPDATE package SET author_subject=?1 WHERE name=?2 AND author_subject IS NULL",
+                rusqlite::params![bound.author_owner_hash, bound.name],
+            )?;
+        }
+        registry::save_package(&tx, metadata, candidate.request_index.is_some())?;
+        if metadata.has_lib {
             let component = compiled.get(id).ok_or_else(expanded_error)?;
-            component.check_version(id, version)?;
             register_routes(&mut routes, id, &component.openapi)?;
         }
 
         let mut resources = Vec::new();
-        for kind in ["lib", "app"] {
-            if metadata[format!("has_{kind}")] != true {
-                continue;
-            }
-            let leaf = resource_name(kind, id, &metadata)?;
+        for kind in metadata.resources() {
+            let leaf = resource_name(kind, metadata)?;
             let source = format!("{index}/{kind}");
             let directory = resource_directory(&stage.dir, &source, true)?;
-            write_expanded(&directory, release, &leaf, kind)?;
+            write_expanded(&directory, &candidate.package.files, &leaf, kind)?;
             let source = if kind == "lib" {
                 format!("{source}/{leaf}")
             } else {
@@ -240,31 +184,30 @@ fn commit(
             };
             resources.push((kind, source));
         }
-        stage.add(id.to_owned(), metadata, resources)?;
+        stage.add(Cow::Borrowed(metadata), resources)?;
     }
 
     for lib in sandbox.all_libs().filter(|lib| {
-        !changed.contains(package_name(&lib.id))
-            || (multi
-                && !stage
-                    .packages
-                    .iter()
-                    .any(|(id, m, _)| *id == lib.id && m["version"] == lib.openapi.info.version))
+        !stage
+            .packages
+            .iter()
+            .any(|(m, _)| m.id == lib.id && m.version.as_str() == lib.openapi.info.version)
     }) {
         register_routes(&mut routes, &lib.id, &lib.openapi)?;
     }
-    let definitions = stage.verify(&tx, profile, access, &storage, Some(&sandbox.runtime))?;
+    let definitions = stage.verify(&tx, profile, &storage, Some(&sandbox.runtime))?;
     // Loading a Lib can migrate its persistent volume. Validate the proposed
     // catalog and mounts before opening any of the new Libs.
     let mut next = (**sandbox).clone();
-    for (id, metadata, resources) in &stage.packages {
+    for (metadata, resources) in &stage.packages {
+        let id = &metadata.id;
         let mut slot = crate::sandbox::ReleaseSlot::default();
-        let version = metadata["version"].as_str().ok_or_else(expanded_error)?;
+        let version = metadata.version.as_str();
         let installed = definitions
             .get(package_name(id), version)
-            .filter(|row| row["id"] == *id)
+            .filter(|row| row.id == *id)
             .ok_or_else(expanded_error)?;
-        if metadata["has_lib"] == true {
+        if metadata.has_lib {
             let component = compiled.remove(id).ok_or_else(expanded_error)?;
             let mut lib = Lib::load_precompiled(
                 sandbox.runtime.clone(),
@@ -272,24 +215,21 @@ fn commit(
                 component,
                 &lib_data_path(profile, id),
             )?;
-            lib.author_owner_hash = metadata["author_owner_hash"].as_str().map(str::to_owned);
-            lib.dependencies = super::runtime_dependencies(installed);
+            lib.author_owner_hash = metadata.author_owner_hash.clone();
+            lib.dependencies = installed.runtime_dependencies();
             slot.lib = Some(Arc::new(lib));
         }
-        if metadata["has_app"] == true {
+        if metadata.has_app {
             let app = resources
                 .iter()
                 .find(|r| r.kind == "app")
                 .ok_or_else(expanded_error)?;
             let directory = resource_directory(&stage.dir, &app.source, false)?;
-            slot.app = Some((version.into(), Arc::new(directory)));
-        }
-        if !multi {
-            next.remove(id);
+            slot.app = Some(Arc::new(directory));
         }
         next.put(id, version, &definitions.defaults[package_name(id)], slot);
     }
-    stage.publish(tx, &previous, multi, Some(&mut next))?;
+    stage.publish(tx, &previous, Some(&mut next))?;
     sandbox.replace_packages(next);
     Ok(())
 }
@@ -318,31 +258,34 @@ pub fn dev_install_packages(profile: &IdentityProfile, options: &[DevInstall<'_>
             "development installation requires 1 to 100 packages".into(),
         ));
     }
-    let root = identity_lock(profile, FlockOperation::LockExclusive)?;
     let mut changed = HashSet::new();
-    let mut db = open_config(profile, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let previous = registry::catalog(&tx)?;
     for item in options {
-        if let Some(floor) = item.pishoo_version {
-            super::check_host(Some(&json!(floor)))?;
-        }
+        super::check_host(item.pishoo_version)?;
         if item.profile.path() != profile.path() || !changed.insert(item.name) {
             return Err(Error::BadRequest(
                 "duplicate development package or mismatched profile".into(),
             ));
         }
     }
+    // A development install can target a configured but disabled v4 identity.
+    // Migrate before acquiring the publication lock, never create a new identity.
+    if crate::setup::legacy_listen(profile)?.is_some() {
+        crate::setup::initialize_config(profile)?;
+    }
+    let root = identity_lock(profile, FlockOperation::LockExclusive)?;
+    let mut db = open_config(profile, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let previous = registry::catalog(&tx)?;
     let unchanged = previous
-        .releases
-        .iter()
-        .filter(|package| !changed.contains(package["name"].as_str().unwrap()));
+        .registrations()
+        .filter(|package| !changed.contains(package.name.as_str()));
     let mut routes = BTreeMap::new();
     for package in unchanged {
-        let id = package["id"].as_str().unwrap();
-        if package["has_lib"] == true {
+        let id = package.id.as_str();
+        if package.has_lib {
             let dir = resource_directory(&root, "lib", false)?;
-            let bytes = read_runtime_wasm(registered_wasm_file(&dir, id, package)?)?;
+            let bytes =
+                read_runtime_wasm(registered_wasm_file(&dir, id, package.version.as_str())?)?;
             register_routes(&mut routes, id, &super::validate_lib(&bytes)?)?;
         }
     }
@@ -353,7 +296,6 @@ pub fn dev_install_packages(profile: &IdentityProfile, options: &[DevInstall<'_>
         .transpose()?;
     let mut stage = InstallStage::new(profile, &root)?;
     let mut storage = BTreeMap::new();
-    let mut access = Changes::default();
     for (index, item) in options.iter().enumerate() {
         let DevInstall {
             name,
@@ -364,77 +306,58 @@ pub fn dev_install_packages(profile: &IdentityProfile, options: &[DevInstall<'_>
             dependencies,
             ..
         } = *item;
-        let id = format!("{author}/{name}");
+        let mut metadata = Registration::new(
+            name.into(),
+            Some(author.into()),
+            version.into(),
+            wasm.is_some(),
+            app.is_some(),
+        );
+        let id = &metadata.id;
         if crate::identity::normalize_name(author).as_deref() != Some(author)
-            || package_name(&id) != name
+            || package_name(id) != name
             || name == "std"
-            || !super::release_version(version)
+            || metadata.version.parsed().is_none()
             || (wasm.is_none() && app.is_none())
         {
             return Err(Error::BadRequest(
                 "invalid development package or missing --wasm/--app".into(),
             ));
         }
-        valid_id(&id)?;
+        valid_id(id)?;
         let mut seen = HashSet::new();
-        let dependencies = dependencies
+        metadata.dependencies = dependencies
             .iter()
             .map(|(dependency, version)| {
-                if dependency == name
-                    || super::version::Requirement::dependency(version).is_none()
-                    || !seen.insert(dependency)
-                {
+                let edge = DependencyEdge::new(dependency.clone(), None, version.clone());
+                if dependency == name || edge.requirement().is_none() || !seen.insert(dependency) {
                     return Err(Error::BadRequest(
                         "invalid or duplicate development dependency".into(),
                     ));
                 }
                 valid_id(&format!("{author}/{dependency}"))?;
-                Ok(json!({"name":dependency,"version":version}))
+                Ok(edge)
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut metadata = json!({
-            "version":version,"has_lib":wasm.is_some(),"has_app":app.is_some(),"dependencies":dependencies,
-        });
-        if let Some(floor) = item.pishoo_version {
-            metadata["pishoo_version"] = floor.into();
-        }
+        metadata.display.pishoo_version = item.pishoo_version.map(str::to_owned);
         let mut resources = Vec::new();
-        let old = previous.active(name).filter(|entry| entry["id"] == id);
         if let Some(wasm) = wasm {
             let bytes = read_runtime_wasm(File::open(wasm)?)?;
             let openapi = super::validate_lib(&bytes)?;
             let runtime = runtime.as_ref().unwrap();
-            let compiled = runtime.compile_validated_lib(&id, &bytes, openapi)?;
-            compiled.check_version(&id, version)?;
-            if let Some(check) = compiled.inspect_storage(runtime, &root, profile, &id)? {
+            let compiled = runtime.compile_validated_lib(id, &bytes, openapi)?;
+            compiled.check_version(id, version)?;
+            if let Some(check) = compiled.inspect_storage(runtime, &root, profile, id)? {
                 storage.insert(id.clone(), check);
             }
-            register_routes(&mut routes, &id, &compiled.openapi)?;
-            let previous_api = old
-                .filter(|entry| entry["has_lib"] == true)
-                .and_then(|entry| {
-                    let dir = resource_directory(&root, "lib", false).ok()?;
-                    let bytes =
-                        read_runtime_wasm(registered_wasm_file(&dir, &id, entry).ok()?).ok()?;
-                    super::validate_lib(&bytes).ok()
-                });
-            access.record(
-                &id,
-                previous_api.as_ref(),
-                old,
-                Some(&compiled.openapi),
-                app.is_some(),
-            );
-            metadata["title"] = compiled.openapi.info.title.into();
-            metadata["description"] = compiled.openapi.info.description.into();
+            register_routes(&mut routes, id, &compiled.openapi)?;
+            metadata.display.title = Some(compiled.openapi.info.title);
+            metadata.display.description = compiled.openapi.info.description;
             let key = format!("backend-{index}");
             write_component(&stage.dir, &key, &bytes)?;
             resources.push(("lib", key));
         }
         if let Some(app) = app {
-            if wasm.is_none() {
-                access.record(&id, None, old, None, true);
-            }
             if stage
                 .temp
                 .path()
@@ -461,66 +384,27 @@ pub fn dev_install_packages(profile: &IdentityProfile, options: &[DevInstall<'_>
             copy_development_app(&source, &directory)?;
             resources.push(("app", key));
         }
-        stage.add(id, metadata, resources)?;
+        stage.add(Cow::Owned(metadata), resources)?;
     }
-    let multi = crate::setup::multi_version(&tx)?;
-    for (id, metadata, _) in &stage.packages {
-        if multi
-            && let [old] = previous.versions(package_name(id))
-            && old["id"] == *id
-            && old["version"] != metadata["version"]
-            && old["author_owner_hash"].is_null()
-            && old["package_sha256"].is_null()
-            && old["signer_leaf_fingerprint_sha256"].is_null()
+    for (metadata, _) in &stage.packages {
+        let name = metadata.name.as_str();
+        if let [old] = previous.versions(name)
+            && old.release.id == metadata.id
+            && old.release.version != metadata.version
+            && old.release.author_owner_hash.is_none()
+            && old.release.package_sha256.is_none()
+            && old.release.signer_leaf_fingerprint_sha256.is_none()
         {
-            let name = package_name(id);
             tx.execute("DELETE FROM package_release WHERE name=?1 AND package_sha256 IS NULL AND signer_fp IS NULL",[name])?;
             tx.execute(
                 "UPDATE package SET default_version=?1 WHERE name=?2 AND author_subject IS NULL",
-                [metadata["version"].as_str().unwrap(), name],
+                [metadata.version.as_str(), name],
             )?;
         }
-        registry::save_package(&tx, id, metadata, true)?;
+        registry::save_package(&tx, metadata, true)?;
     }
-    stage.verify(&tx, profile, access, &storage, runtime.as_ref())?;
-    stage.publish(tx, &previous, false, None)
-}
-
-fn verify_continuity(old: &Value, id: &str, new: &Value, history: Option<&Value>) -> Result<()> {
-    if old["id"] != id {
-        return Err(super::conflict("publisher_ownership_conflict"));
-    }
-    let subject = if old["author_owner_hash"].is_null() {
-        let unavailable = || super::conflict("publisher_ownership_conflict");
-        let prior = history.ok_or_else(unavailable)?;
-        if prior["id"] != id
-            || prior["version"] != old["version"]
-            || (old["package_sha256"].is_string()
-                && prior["package_sha256"] != old["package_sha256"])
-            || prior["signature"]["purpose"] != "code_signing"
-        {
-            return Err(unavailable());
-        }
-        signing::verify_receipt(
-            prior,
-            prior["signature"]["verified_at"]
-                .as_i64()
-                .ok_or_else(unavailable)?,
-        )?;
-        &prior["author_owner_hash"]
-    } else {
-        &old["author_owner_hash"]
-    };
-    if subject != &new["author_owner_hash"] {
-        return Err(super::conflict("publisher_ownership_conflict"));
-    }
-    if old["version"] == new["version"]
-        && !old["package_sha256"].is_null()
-        && old["package_sha256"] != new["package_sha256"]
-    {
-        return Err(super::conflict("package_version_conflict"));
-    }
-    Ok(())
+    stage.verify(&tx, profile, &storage, runtime.as_ref())?;
+    stage.publish(tx, &previous, None)
 }
 
 pub(crate) fn register_routes(
@@ -554,11 +438,10 @@ pub(crate) fn register_routes(
 fn check_app_mounts(definitions: &registry::Catalog) -> Result<()> {
     let mut mounts = HashSet::new();
     for entry in definitions
-        .releases
-        .iter()
+        .registrations()
         .filter(|e| definitions.is_default(e))
     {
-        if entry["has_app"] == true && !mounts.insert(app_name(entry["id"].as_str().unwrap())) {
+        if entry.has_app && !mounts.insert(app_name(&entry.id)) {
             return Err(super::conflict("app_mount_conflict"));
         }
     }
@@ -573,13 +456,7 @@ pub(super) fn remove_targets(
     let root = identity_lock(profile, FlockOperation::LockExclusive)?;
     let mut db = open_config(profile, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let multi = crate::setup::multi_version(&tx)?;
     let scoped = matches!(removal, Removal::Scoped(_));
-    if scoped && !multi {
-        return Err(Error::BadRequest(
-            "versioned removal requires a multi-version profile".into(),
-        ));
-    }
     let catalog = registry::catalog(&tx)?;
     // Resolve the single-name protocol and check its precondition under the
     // same lock and transaction as removal, including the absent-package case.
@@ -589,7 +466,7 @@ pub(super) fn remove_targets(
             let registered = catalog
                 .versions(&name)
                 .first()
-                .and_then(|row| row["id"].as_str());
+                .map(|row| row.release.id.as_str());
             if expected.is_some_and(|id| registered.map(str::as_bytes) != Some(id.as_bytes())) {
                 return Err(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -609,22 +486,22 @@ pub(super) fn remove_targets(
             }]
         }
     };
-    let all = &catalog.releases;
     let mut removed = HashSet::new();
     for target in &targets {
         let name = package_name(&target.id);
         let mut found = false;
-        for row in catalog.versions(name) {
-            if row["id"] != target.id {
+        for entry in catalog.versions(name) {
+            let row = &entry.release;
+            if row.id != target.id {
                 return Err(if scoped {
                     super::conflict("package_identity_changed")
                 } else {
                     Error::RouteNotFound
                 });
             }
-            let version = row["version"].as_str().ok_or_else(expanded_error)?;
+            let version = row.version.as_str();
             if target.version.as_deref().is_none_or(|v| v == version) {
-                if multi && sandbox.in_use(&target.id, version) {
+                if sandbox.in_use(&target.id, version) {
                     return Err(super::conflict("package_busy"));
                 }
                 removed.insert((target.id.as_str(), version));
@@ -635,13 +512,10 @@ pub(super) fn remove_targets(
             return Err(Error::RouteNotFound);
         }
     }
-    let (packages, remaining): (Vec<_>, Vec<_>) = all.iter().partition(|row| {
-        removed.contains(&(
-            row["id"].as_str().unwrap(),
-            row["version"].as_str().unwrap(),
-        ))
-    });
-    let before = super::ReleaseGraph::installed(all);
+    let (packages, remaining): (Vec<_>, Vec<_>) = catalog
+        .registrations()
+        .partition(|row| removed.contains(&(row.id.as_str(), row.version.as_str())));
+    let before = super::ReleaseGraph::installed(catalog.registrations());
     let after = super::ReleaseGraph::installed(remaining.iter().copied());
     let affected = targets
         .iter()
@@ -650,24 +524,18 @@ pub(super) fn remove_targets(
     let mut blocked = Vec::new();
     let mut replacements = Vec::new();
     for caller in &remaining {
-        for edge in caller["dependencies"]
-            .as_array()
-            .ok_or_else(expanded_error)?
-        {
-            if !affected.contains(edge["name"].as_str().ok_or_else(expanded_error)?) {
+        for edge in &caller.dependencies {
+            if !affected.contains(edge.name.as_str()) {
                 continue;
             }
             let Some(provider) = after.provider(edge) else {
-                blocked.push((
-                    caller["id"].as_str().unwrap().to_owned(),
-                    caller["version"].as_str().unwrap().to_owned(),
-                ));
+                blocked.push((caller.id.clone(), caller.version.as_str().to_owned()));
                 break;
             };
             // Only revalidate the providers whose selected version changes.
             if before
                 .provider(edge)
-                .is_none_or(|old| old["version"] != provider["version"])
+                .is_none_or(|old| old.version != provider.version)
             {
                 replacements.push(provider);
             }
@@ -680,27 +548,20 @@ pub(super) fn remove_targets(
     // Remove all outgoing edges before deleting the last version of a cycle.
     for (id, version) in removed {
         let name = package_name(id);
-        if multi {
-            if tx.execute(
-                "DELETE FROM package_release WHERE name=?1 AND version=?2",
-                [name, version],
-            )? != 1
-            {
-                return Err(Error::RouteNotFound);
-            }
-            next.remove_release(id, version);
-        } else {
-            tx.execute(
-                "DELETE FROM package_dependency WHERE package_name=?1",
-                [name],
-            )?;
+        if tx.execute(
+            "DELETE FROM package_release WHERE name=?1 AND version=?2",
+            [name, version],
+        )? != 1
+        {
+            return Err(Error::RouteNotFound);
         }
+        next.remove_release(id, version);
     }
     for removed in packages.iter().filter(|row| catalog.is_default(row)) {
-        let id = removed["id"].as_str().unwrap();
+        let id = removed.id.as_str();
         let name = package_name(id);
         if let Some(row) = after.highest(name) {
-            let version = row["version"].as_str().unwrap();
+            let version = row.version.as_str();
             replacements.push(row);
             next.replace_default(id, version)?;
             tx.execute(
@@ -708,22 +569,20 @@ pub(super) fn remove_targets(
                 [version, name],
             )?;
         } else {
-            if remaining.iter().any(|row| row["name"] == name) {
+            if remaining.iter().any(|row| row.name == name) {
                 return Err(expanded_error());
             }
             tx.execute("DELETE FROM package WHERE name=?1", [name])?;
             next.remove(id);
         }
     }
-    if multi {
-        if !after.ready(replacements, &root, sandbox)? {
-            return Err(signing::policy(
-                "package_load_failed",
-                http::StatusCode::SERVICE_UNAVAILABLE,
-            ));
-        }
-        check_app_mounts(&registry::checked_documents(&tx)?)?;
+    if !after.ready(replacements, &root, sandbox)? {
+        return Err(signing::policy(
+            "package_load_failed",
+            http::StatusCode::SERVICE_UNAVAILABLE,
+        ));
     }
+    check_app_mounts(&registry::checked_documents(&tx)?)?;
     let stage = tempfile::Builder::new()
         .prefix(".pishoo-remove-")
         .tempdir_in(profile.path())?;
@@ -741,12 +600,14 @@ pub(super) fn remove_targets(
     Ok(())
 }
 
-fn retire_package(moves: &mut Vec<Move>, root: &File, stage: &File, row: &Value) -> Result<()> {
-    let id = row["id"].as_str().ok_or_else(expanded_error)?;
-    for kind in ["lib", "app"] {
-        if row[format!("has_{kind}")] == true {
-            retire_resource(moves, root, stage, id, row, kind)?;
-        }
+fn retire_package(
+    moves: &mut Vec<Move>,
+    root: &File,
+    stage: &File,
+    row: &Registration,
+) -> Result<()> {
+    for kind in row.resources() {
+        retire_resource(moves, root, stage, row, kind)?;
     }
     Ok(())
 }
@@ -764,7 +625,7 @@ struct InstallStage<'a> {
     root: &'a File,
     temp: tempfile::TempDir,
     dir: File,
-    packages: Vec<(String, Value, Vec<Resource>)>,
+    packages: Vec<(Cow<'a, Registration>, Vec<Resource>)>,
 }
 
 impl<'a> InstallStage<'a> {
@@ -784,14 +645,13 @@ impl<'a> InstallStage<'a> {
 
     fn add(
         &mut self,
-        id: String,
-        metadata: Value,
+        metadata: Cow<'a, Registration>,
         sources: Vec<(&'static str, String)>,
     ) -> Result<()> {
         let mut resources = Vec::new();
         for (kind, source) in sources {
-            let target = runtime_parent(self.root, &id, kind, true)?;
-            let leaf = resource_name(kind, &id, &metadata)?;
+            let target = runtime_parent(self.root, &metadata.id, kind, true)?;
+            let leaf = resource_name(kind, &metadata)?;
             resources.push(Resource {
                 kind,
                 source,
@@ -799,7 +659,7 @@ impl<'a> InstallStage<'a> {
                 leaf,
             });
         }
-        self.packages.push((id, metadata, resources));
+        self.packages.push((metadata, resources));
         Ok(())
     }
 
@@ -807,20 +667,20 @@ impl<'a> InstallStage<'a> {
         &self,
         tx: &rusqlite::Transaction<'_>,
         profile: &IdentityProfile,
-        access: Changes,
         storage: &BTreeMap<String, crate::sandbox::StorageCheck>,
         runtime: Option<&crate::WasmRuntime>,
     ) -> Result<registry::Catalog> {
-        for (id, metadata, _) in &self.packages {
-            registry::save_dependencies(tx, id, metadata)?;
+        for (metadata, _) in &self.packages {
+            registry::save_dependencies(tx, metadata)?;
         }
         let catalog = registry::checked_documents(tx)?;
         check_app_mounts(&catalog)?;
         let config = crate::setup::read_config(tx)?;
         crate::setup::check_proxy_mounts(tx, &config.proxy_locations)?;
-        access.inspect(tx, profile.name());
-        for (id, check) in storage {
-            check.recheck(runtime.ok_or_else(expanded_error)?, self.root, profile, id)?;
+        if let Some(runtime) = runtime {
+            for (id, check) in storage {
+                check.recheck(runtime, self.root, profile, id)?;
+            }
         }
         Ok(catalog)
     }
@@ -829,23 +689,22 @@ impl<'a> InstallStage<'a> {
         self,
         tx: rusqlite::Transaction<'_>,
         previous: &registry::Catalog,
-        keep_other_versions: bool,
         mut next: Option<&mut crate::sandbox::RuntimePackages>,
     ) -> Result<()> {
         let mut moves = Vec::new();
         let commit = (|| {
-            for (id, metadata, resources) in &self.packages {
-                let version = metadata["version"].as_str().ok_or_else(expanded_error)?;
-                for old in previous.versions(package_name(id)) {
-                    let old_id = old["id"].as_str().ok_or_else(expanded_error)?;
-                    let same = old_id == id && old["version"] == version;
-                    if !same && keep_other_versions {
+            for (metadata, resources) in &self.packages {
+                let id = &metadata.id;
+                let version = metadata.version.as_str();
+                for entry in previous.versions(&metadata.name) {
+                    let old = &entry.release;
+                    let same = old.id == *id && old.version == metadata.version;
+                    if !same && next.is_some() {
                         continue;
                     }
-                    for kind in ["lib", "app"] {
-                        let flag = format!("has_{kind}");
-                        if old[&flag] == true && (!same || metadata[&flag] != true) {
-                            retire_resource(&mut moves, self.root, &self.dir, old_id, old, kind)?;
+                    for kind in old.resources() {
+                        if !same || !metadata.resources().any(|new| new == kind) {
+                            retire_resource(&mut moves, self.root, &self.dir, old, kind)?;
                         }
                     }
                 }
@@ -908,16 +767,15 @@ fn retire_resource(
     moves: &mut Vec<Move>,
     root: &File,
     stage: &File,
-    id: &str,
-    metadata: &Value,
+    metadata: &Registration,
     kind: &str,
 ) -> Result<()> {
-    let target = match runtime_parent(root, id, kind, false) {
+    let target = match runtime_parent(root, &metadata.id, kind, false) {
         Ok(target) => target,
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let leaf = resource_name(kind, id, metadata)?;
+    let leaf = resource_name(kind, metadata)?;
     if guess_exists(&target, &leaf)? {
         let backup = format!("retired-{}", moves.len());
         move_resource(moves, &target, &leaf, stage, &backup, false)?;
@@ -949,10 +807,10 @@ fn rollback(stage: tempfile::TempDir, moves: Vec<Move>, error: Error) -> Error {
     error
 }
 
-fn resource_name(kind: &str, id: &str, metadata: &Value) -> Result<String> {
+fn resource_name(kind: &str, metadata: &Registration) -> Result<String> {
     if kind == "lib" {
-        versioned_wasm_name(id, metadata)
+        versioned_wasm_name(&metadata.id, metadata.version.as_str())
     } else {
-        versioned_app_name(id, metadata)
+        versioned_app_name(&metadata.id, metadata.version.as_str())
     }
 }

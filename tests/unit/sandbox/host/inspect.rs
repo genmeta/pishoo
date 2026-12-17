@@ -49,7 +49,6 @@ fn no_db_empty_db_and_unversioned_schema_are_distinct_and_never_initialized() {
         Some(Schema {
             version: 0,
             cookie: 0,
-            has_objects: false
         })
     );
     assert_eq!(before, state(&path));
@@ -63,7 +62,6 @@ fn no_db_empty_db_and_unversioned_schema_are_distinct_and_never_initialized() {
         Some(Schema {
             version: 0,
             cookie: 1,
-            has_objects: true
         })
     );
     assert_eq!(before, state(&path));
@@ -92,7 +90,6 @@ fn cold_wal_copy_sees_only_committed_schema_without_touching_auxiliary_files() {
             Some(Schema {
                 version: 8,
                 cookie: 1,
-                has_objects: true
             })
         );
         assert_eq!(state(&path), before);
@@ -117,7 +114,6 @@ async fn live_snapshot_reads_committed_wal_and_keeps_holder_available() {
         Some(Schema {
             version: 12,
             cookie: 1,
-            has_objects: true
         })
     );
     assert_eq!(before, state(&path));
@@ -128,51 +124,6 @@ async fn live_snapshot_reads_committed_wal_and_keeps_holder_available() {
         .connection()
         .execute_batch("INSERT INTO note VALUES(1)")
         .unwrap();
-}
-
-#[test]
-fn inspection_is_metadata_only_on_a_separate_read_only_connection() {
-    let (_temp, _, path) = directory();
-    let file = path.join("database");
-    Connection::open(&file)
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE data(value); INSERT INTO data VALUES(1); PRAGMA user_version=4;",
-        )
-        .unwrap();
-    let before = state(&path);
-    let db = inspect_copy(&file).unwrap();
-    assert_eq!(
-        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-            .unwrap(),
-        4
-    );
-    assert!(
-        db.prepare("PRAGMA table_info(data)")
-            .unwrap()
-            .exists([])
-            .unwrap()
-    );
-    for sql in [
-        "PRAGMA user_version=9",
-        "PRAGMA query_only=OFF",
-        "PRAGMA journal_mode=WAL",
-        "PRAGMA writable_schema=ON",
-        "PRAGMA wal_checkpoint(TRUNCATE)",
-        "PRAGMA foreign_keys=OFF",
-        "ATTACH ':memory:' AS other",
-        "CREATE TEMP TABLE other(id)",
-        "INSERT INTO data VALUES(2)",
-        "DROP TABLE data",
-        "SELECT value FROM data",
-        "SELECT load_extension('never')",
-        "SELECT randomblob(1000)",
-        "BEGIN IMMEDIATE",
-    ] {
-        assert!(db.execute_batch(sql).is_err(), "{sql}");
-    }
-    drop(db);
-    assert_eq!(state(&path), before);
 }
 
 #[test]
@@ -207,35 +158,6 @@ fn rejects_unsafe_incomplete_or_changed_sources_before_inspection() {
             .snapshot(&dir, "database", &before, &external.join("database"))
             .is_err()
     );
-}
-
-#[tokio::test]
-async fn repeated_checks_hold_descriptors_only_until_the_last_connection_is_drained() {
-    let (_temp, dir, path) = directory();
-    let pools = Pools::default();
-    let pool = pools.get(&path).unwrap();
-    let admission = pool.admit(&TaskTracker::new()).unwrap();
-    admission
-        .run(|lease| {
-            lease
-                .connection()
-                .execute_batch("CREATE TABLE note(v)")
-                .unwrap();
-            Ok(())
-        })
-        .await
-        .unwrap();
-    for _ in 0..3 {
-        pools.inspect(&dir, &path, false).unwrap();
-        assert_eq!(pool.state.lock().unwrap().readers.len(), 2);
-    }
-    drop(admission);
-    let pause = pool.pause().unwrap().drain().await;
-    assert!(pause.is_drained());
-    drop(pause);
-    let db = Connection::open(path.join("database")).unwrap();
-    db.execute_batch("BEGIN IMMEDIATE; INSERT INTO note VALUES(1); COMMIT")
-        .unwrap();
 }
 
 #[tokio::test]

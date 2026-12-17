@@ -18,9 +18,7 @@ mod identity;
 
 #[cfg(test)]
 pub(crate) use identity::LEGACY_SETTING;
-pub(crate) use identity::{
-    IDENTITY_DATABASE, initialize, initialize_config, multi_version, open_config,
-};
+pub(crate) use identity::{IDENTITY_DATABASE, initialize_config, legacy_listen, open_config};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ServerConfig {
@@ -72,7 +70,7 @@ pub(crate) fn load_server_config(profile: &IdentityProfile) -> Result<ServerConf
 }
 
 pub(crate) fn load_enabled_config(profile: &IdentityProfile) -> Result<Option<ServerConfig>> {
-    if !identity::has_host_config(profile)? {
+    if !identity::has_host_config(profile)? || legacy_listen(profile)?.as_deref() == Some("off") {
         return Ok(None);
     }
     let config = load_server_config(profile)?;
@@ -88,8 +86,7 @@ pub(crate) fn read_server_config(conn: &mut Connection) -> Result<ServerConfig> 
     Ok(config)
 }
 
-pub(crate) fn read_config(conn: &Connection) -> Result<ServerConfig> {
-    identity::require_version(conn)?;
+fn read_listen(conn: &Connection) -> Result<String> {
     use rusqlite::OptionalExtension;
     let listen: Option<String> = conn
         .query_row("SELECT value FROM setting WHERE key='listen'", [], |r| {
@@ -106,6 +103,11 @@ pub(crate) fn read_config(conn: &Connection) -> Result<ServerConfig> {
         }
         Some(_) => return Err(Error::InvalidConfig("invalid listen mode".into())),
     };
+    Ok(listen)
+}
+
+pub(crate) fn read_config(conn: &Connection) -> Result<ServerConfig> {
+    let listen = read_listen(conn)?;
     let values = conn
         .prepare("SELECT location,proxy_pass FROM proxy_location ORDER BY location")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -125,18 +127,12 @@ pub(crate) fn check_proxy_mounts(conn: &Connection, proxies: &[ProxyLocation]) -
             "proxy cannot occupy a reserved system path".into(),
         ));
     }
-    let from = if multi_version(conn)? {
-        "package JOIN package_release USING(name)"
-    } else {
-        "package"
-    };
-    // Check App mounts first, retaining the same conflict order on both schemas.
-    let mut mounts = conn.prepare(&format!(
-        "SELECT 0,name FROM {from} WHERE has_app=1
-         UNION SELECT 1,name FROM {from} WHERE has_lib=1
+    let mut mounts = conn.prepare(
+        "SELECT 0,name FROM package_release WHERE has_app=1
+         UNION SELECT 1,name FROM package JOIN package_release USING(name) WHERE has_lib=1
            AND (author IS NULL OR author NOT IN ('std.dhttp.net','dev.genmeta.tech.dhttp.net'))
-         ORDER BY 1,2"
-    ))?;
+         ORDER BY 1,2",
+    )?;
     let mut rows = mounts.query([])?;
     while let Some(row) = rows.next()? {
         let lib: bool = row.get(0)?;
@@ -164,11 +160,6 @@ pub(crate) fn check_proxy_mounts(conn: &Connection, proxies: &[ProxyLocation]) -
         }
     }
     Ok(())
-}
-
-fn upgrade_settings(conn: &Connection) -> Result<()> {
-    let config = read_config(conn)?;
-    check_proxy_mounts(conn, &config.proxy_locations)
 }
 
 fn valid_listen(value: &str) -> bool {
@@ -392,7 +383,6 @@ pub(crate) fn config_database(
         initialize_config(profile)?;
         let mut conn = open_config(profile, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        upgrade_settings(&tx)?;
         if *method == Method::DELETE {
             if let Some(rule) = deletion {
                 let current = read_config(&tx)?;

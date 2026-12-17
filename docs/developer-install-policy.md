@@ -8,8 +8,9 @@ There is one developer signature verification rule set, without a policy version
 or a dedicated capability header. The related signing schemas have not shipped;
 revise their original definitions directly without draft-to-draft migrations.
 
-First release with this policy: Pishoo 0.9.1-preview.1, reported through
-`Pishoo-Version`.
+Pishoo 0.9.1-preview.1 first shipped this policy. Current hosts report their
+build in `Server: pishoo/<version>`. Package management also reports the
+legacy `Pishoo-Version` header when built with `compat-wire`.
 CertServer participates in purchase, certificate issuance and renewal only.
 Jade, Registry and Pishoo do not query `/v2/cert` during package publication or
 installation. Entitlement is represented by the signed codeSigning certificate's
