@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>双向调用测试 · Pishoo</title>
+  <link rel="stylesheet" href="./app.css?v=0.3.13">
+  <script type="module" src="./app.js?v=0.3.14"></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5 11h21l-6-6M27 21H6l6 6"/></svg>Pishoo <span>版本测试</span></div>
+  <code id="host"></code>
+</div></header>
+<main class="wrap">
+  <div class="heading"><h1>双向调用测试</h1><p>分别指定两跳接受的版本，查看每次请求和对应的响应。</p></div>
+  <form id="form">
+    <fieldset id="controls">
+      <div class="direction" role="group" aria-label="调用方向">
+        <button type="button" id="forward" aria-pressed="true">Message → Group</button>
+        <button type="button" id="reverse" aria-pressed="false">Group → Message</button>
+      </div>
+      <div class="flow">
+        <section><div class="step"><span>01</span><h2 id="caller"></h2></div>
+          <label for="outer">Accept-Versions</label><select id="outer"></select>
+          <small id="outerHint"></small></section>
+        <svg class="arrow" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 16h23l-7-7m7 7-7 7"/></svg>
+        <section><div class="step"><span>02</span><h2 id="peer"></h2></div>
+          <label for="inner">Accept-Versions</label><select id="inner"></select>
+          <small id="innerHint"></small></section>
+      </div>
+      <div class="actions"><div class="url"><b>GET</b><code id="path"></code></div>
+        <button class="run" id="run" type="submit">发送请求 <span>↗</span></button>
+      </div>
+    </fieldset>
+  </form>
+  <section class="result" aria-live="polite">
+    <div class="result-title"><h2>调用详情</h2><span id="status"></span><small id="duration"></small></div>
+    <p id="note" hidden></p>
+    <div id="report" hidden></div>
+    <template id="hop">
+      <article class="hop">
+        <div class="step"><span></span><h3></h3><strong></strong></div>
+        <section class="request">
+          <h4>请求</h4>
+          <div class="url"><b></b><code></code></div>
+          <dl></dl>
+        </section>
+        <section class="response">
+          <h4>响应 <code></code></h4>
+          <dl></dl>
+        </section>
+        <details><summary>查看请求与响应明细</summary><pre></pre></details>
+      </article>
+    </template>
+  </section>
+  <aside>第一跳不指定版本时使用默认版。第二跳从调用方声明的范围内选择已安装的最高兼容版。<br>
+    在 Workspace 单独升级任意一个示例，再次发送请求即可对比结果。</aside>
+</main>
+</body>
+</html>
