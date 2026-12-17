@@ -1,0 +1,16 @@
+[package]
+author = "dev.genmeta.tech"
+name = "std/demo/message"
+version = "0.3.14"
+pishoo-version = ">=0.9.3, <0.11.0"
+title = "Demo Message"
+description = "Read the running message and group versions through a local HTTP call."
+license = "MIT"
+release-notes = "Display the local host's observed second request for older Demo callers."
+
+[[dependencies]]
+name = "std/demo/group"
+version = "^0.1.5"
+
+[docs]
+manual = "docs/manual.md"
