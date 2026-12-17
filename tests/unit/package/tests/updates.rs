@@ -89,7 +89,11 @@ fn facts(profile: &IdentityProfile) -> Value {
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     rows.iter()
-        .map(|name| crate::package::registry::package_document(&db, name).unwrap())
+        .map(|name| {
+            crate::package::registry::active_release(&db, name)
+                .unwrap()
+                .document()
+        })
         .collect::<Vec<_>>()
         .into()
 }
@@ -101,7 +105,7 @@ fn dependency_update_switches_direct_and_shared_transitive_dependencies_together
     let mut sandbox = installed(&profile);
     let previous = sandbox.lib("alice.dhttp.net/profile").unwrap().clone();
     let old_page = crate::package::app_file(
-        &sandbox.app("alice.dhttp.net/workspace").unwrap().1,
+        sandbox.app("alice.dhttp.net/workspace").unwrap().1,
         "index.html",
     )
     .unwrap();
@@ -109,7 +113,7 @@ fn dependency_update_switches_direct_and_shared_transitive_dependencies_together
     install_packages(&profile, &next_releases, &mut sandbox).unwrap();
     for name in ["profile", "message"] {
         assert!(profile.join(format!("lib/{name}.wasm.2.0.0")).is_file());
-        assert!(!profile.join(format!("lib/{name}.wasm.1.0.0")).exists());
+        assert!(profile.join(format!("lib/{name}.wasm.1.0.0")).is_file());
         assert!(!profile.join(format!("lib/{name}.wasm")).exists());
     }
     let catalog = installed_packages(&profile, None).unwrap();
@@ -126,7 +130,7 @@ fn dependency_update_switches_direct_and_shared_transitive_dependencies_together
     assert_eq!(
         std::io::read_to_string(
             crate::package::app_file(
-                &sandbox.app("alice.dhttp.net/workspace").unwrap().1,
+                sandbox.app("alice.dhttp.net/workspace").unwrap().1,
                 "index.html"
             )
             .unwrap()
@@ -186,7 +190,7 @@ fn dependency_update_rolls_back_all_files_registration_capabilities_and_runtime_
     let wasm = std::fs::read(profile.join("lib/profile.wasm.1.0.0")).unwrap();
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute_batch("CREATE TABLE fail_commit(name TEXT,version TEXT,FOREIGN KEY(name) REFERENCES package(name) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER reject_update AFTER UPDATE ON package WHEN NEW.name='workspace' AND NEW.version='2.0.0' BEGIN INSERT INTO fail_commit VALUES('missing','0.0.0'); END;").unwrap();
+    db.execute_batch("CREATE TABLE fail_commit(name TEXT,version TEXT,FOREIGN KEY(name) REFERENCES package(name) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER reject_update AFTER UPDATE ON package WHEN NEW.name='workspace' AND NEW.default_version='2.0.0' BEGIN INSERT INTO fail_commit VALUES('missing','0.0.0'); END;").unwrap();
     let mut next = releases("2.0.0");
     next.insert(0, release("extra", "2.0.0", true, &[]));
     assert!(install_packages(&profile, &next, &mut sandbox).is_err());
@@ -303,8 +307,8 @@ async fn batch_removal_of_a_cycle_checks_external_dependents_and_rolls_back_reso
         ),
     ];
     install_packages(&profile, &packages, &mut sandbox).unwrap();
-    let message = sandbox.lib(&packages[0].0).unwrap().clone();
-    let group = sandbox.lib(&packages[1].0).unwrap().clone();
+    let message = sandbox.lib(&packages[0].0).unwrap().stream_retired.clone();
+    let group = sandbox.lib(&packages[1].0).unwrap().stream_retired.clone();
     let sandbox = Arc::new(std::sync::RwLock::new(sandbox));
     let endpoint = crate::test_support::identity::endpoint("alice");
     let router = crate::package::pkg_management_router(profile.clone(), endpoint, sandbox.clone());
@@ -359,8 +363,8 @@ async fn batch_removal_of_a_cycle_checks_external_dependents_and_rolls_back_reso
     assert_eq!(batch().await.unwrap().status(), StatusCode::CONFLICT);
     assert_eq!(std::fs::read(&wasm).unwrap(), bytes);
     assert_eq!(facts(&profile), before);
-    assert!(!message.stream_retired.is_cancelled());
-    assert!(!group.stream_retired.is_cancelled());
+    assert!(!message.is_cancelled());
+    assert!(!group.is_cancelled());
     std::fs::remove_file(&group_parent).unwrap();
     std::fs::rename(&saved, &group_parent).unwrap();
 
@@ -388,8 +392,8 @@ async fn batch_removal_of_a_cycle_checks_external_dependents_and_rolls_back_reso
     assert!(!wasm.exists());
     assert!(!group_parent.join("group.wasm.1.0.0").exists());
     assert!(sandbox.read().unwrap().libs_count() == 0);
-    assert!(message.stream_retired.is_cancelled());
-    assert!(group.stream_retired.is_cancelled());
+    assert!(message.is_cancelled());
+    assert!(group.is_cancelled());
     assert_eq!(std::fs::read(data).unwrap(), b"messages");
 }
 
@@ -462,10 +466,7 @@ async fn same_version_promotes_only_after_a_confirmed_write_and_skips_repeated_w
     db.execute_batch("DROP TRIGGER ignore_promotion;").unwrap();
     let promoted = request().await.unwrap();
     assert_eq!(promoted["is_root"], true);
-    assert_eq!(
-        registry::package_document(&db, "workspace").unwrap()["is_root"],
-        true
-    );
+    assert!(registry::active_release(&db, "workspace").unwrap().is_root);
     db.execute_batch(
         "CREATE TRIGGER forbid_update BEFORE UPDATE ON package
          BEGIN SELECT RAISE(ABORT, 'already promoted'); END;",
@@ -480,15 +481,9 @@ async fn same_version_promotes_only_after_a_confirmed_write_and_skips_repeated_w
 }
 
 fn prepared_release(name: &str, version: &str, deps: &[(&str, &str)]) -> store::Release {
-    let (id, bytes, proof) = super::packages::with_proof(release(name, version, true, deps));
+    let (_, bytes, proof) = super::packages::with_proof(release(name, version, true, deps));
     let package = store::verify_release(&bytes, &proof, "alice.dhttp.net", name, version).unwrap();
-    store::Release {
-        id,
-        package,
-        proof,
-        previous: None,
-        requested: true,
-    }
+    store::Release::new(package, &proof, Some(0))
 }
 
 #[test]
@@ -513,7 +508,9 @@ fn late_download_cannot_restore_a_removed_package_or_overwrite_a_newer_install()
             .unwrap();
         }
         let committed = facts(&profile);
-        let before = sandbox.app(id).cloned();
+        let before = sandbox
+            .app(id)
+            .map(|(version, dir)| (version.to_owned(), dir.clone()));
         let error =
             install::install_precompiled(&profile, &pending, compiled, &mut sandbox, &baseline)
                 .unwrap_err();
@@ -532,7 +529,7 @@ fn late_download_cannot_restore_a_removed_package_or_overwrite_a_newer_install()
         match before {
             Some((version, dir)) => {
                 assert_eq!(version, "3.0.0");
-                assert!(Arc::ptr_eq(&dir, &sandbox.app(id).unwrap().1));
+                assert!(Arc::ptr_eq(&dir, sandbox.app(id).unwrap().1));
                 assert_eq!(
                     std::fs::read(profile.join("app/workspace.3.0.0/index.html")).unwrap(),
                     b"3.0.0"
@@ -593,15 +590,9 @@ fn managed_release_with_backend(name: &str, version: &str, backend: &[u8]) -> st
         BTreeMap::new(),
         &publisher("alice.dhttp.net", 'a'),
     );
-    let (_, bytes, proof) = super::packages::with_proof((id.clone(), bytes));
+    let (_, bytes, proof) = super::packages::with_proof((id, bytes));
     let package = store::verify_release(&bytes, &proof, "alice.dhttp.net", name, version).unwrap();
-    store::Release {
-        id,
-        package,
-        proof,
-        previous: None,
-        requested: true,
-    }
+    store::Release::new(package, &proof, Some(0))
 }
 
 #[test]

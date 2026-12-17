@@ -808,17 +808,22 @@ async fn identity_validation_failure_skips_profile_and_loads_other_identities() 
         load_profile(config, runtime.clone()).await,
         Err(Error::InvalidConfig(_))
     ));
-    let profile = profile(root.path(), "bad-lib");
+    // Seed the released package schema before opting the fixture into upgrades.
+    let profile = IdentityProfile::try_from(root.path().join("bad-lib")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
     crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .unwrap()
         .execute_batch(
             "INSERT INTO setting VALUES ('listen','loopback') ON CONFLICT(key) DO UPDATE SET value='loopback';
-             INSERT INTO package(has_lib,has_app,name,author,version,installed_at,updated_at) VALUES
-             (1,0,'broken','alice.dhttp.net','1.0.0',1,1),
-             (1,0,'std/profile','std.dhttp.net','1.0.0',1,1),
-             (1,0,'std/health-probe','std.dhttp.net','1.0.0',1,1),
-             (0,1,'tools/broken','alice.dhttp.net','1.0.0',1,1);",
+             BEGIN;
+             INSERT INTO package(name,author,default_version,installed_at) VALUES
+             ('broken','alice.dhttp.net','1.0.0',1),('std/profile','std.dhttp.net','1.0.0',1),
+             ('std/health-probe','std.dhttp.net','1.0.0',1),('tools/broken','alice.dhttp.net','1.0.0',1);
+             INSERT INTO package_release(name,version,has_lib,has_app,installed_at,updated_at)
+             SELECT name,default_version,name!='tools/broken',name='tools/broken',1,1 FROM package;
+             COMMIT;",
         ).unwrap();
+    crate::configure(&profile, None, true).unwrap();
     std::fs::create_dir_all(profile.join("lib/std")).unwrap();
     std::fs::write(profile.join("lib/broken.wasm.1.0.0"), b"not WASM").unwrap();
     let mut legacy = wat::parse_str(
@@ -2035,5 +2040,5 @@ async fn contact_direct_delivery_over_quic_and_denial_leave_no_outbound_queue() 
     );
 }
 
-#[path = "network/stage3.rs"]
-mod stage3;
+#[path = "network/identity_upgrade.rs"]
+mod identity_upgrade;

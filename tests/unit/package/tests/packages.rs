@@ -365,7 +365,7 @@ fn expanded_app_loads_installed_public_files_without_revalidation_and_rejects_sy
     sandbox.load_libs(&profile).unwrap();
     assert_eq!(
         std::io::read_to_string(
-            crate::package::app_file(&sandbox.app(id).unwrap().1, "index.html").unwrap()
+            crate::package::app_file(sandbox.app(id).unwrap().1, "index.html").unwrap()
         )
         .unwrap(),
         "modified page"
@@ -379,7 +379,7 @@ fn expanded_app_loads_installed_public_files_without_revalidation_and_rejects_sy
         std::fs::rename(&assets, &outside).unwrap();
         std::os::unix::fs::symlink(&outside, &assets).unwrap();
         sandbox.load_libs(&profile).unwrap();
-        assert!(crate::package::app_file(&sandbox.app(id).unwrap().1, "assets/app.js").is_err());
+        assert!(crate::package::app_file(sandbox.app(id).unwrap().1, "assets/app.js").is_err());
         assert!(outside.join("app.js").is_file());
     }
 }
@@ -389,33 +389,6 @@ pub(crate) fn frontend_files(text: &'static str) -> BTreeMap<String, Vec<u8>> {
         ("index.html".into(), text.as_bytes().to_vec()),
         ("assets/app.js".into(), b"fetch('./hello')".to_vec()),
     ])
-}
-
-pub(crate) fn public_files(root: &std::path::Path) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
-    let mut pending = vec![root.to_path_buf()];
-    let mut files = BTreeMap::new();
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(directory)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                pending.push(entry.path());
-            } else if entry.file_type()?.is_file() {
-                files.insert(
-                    entry
-                        .path()
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .replace('\\', "/"),
-                    std::fs::read(entry.path())?,
-                );
-            } else {
-                return Err(std::io::Error::other("fixture must contain regular files"));
-            }
-        }
-    }
-    Ok(files)
 }
 
 fn frontend_package(version: &str, text: &'static str) -> Vec<u8> {
@@ -707,20 +680,23 @@ fn backend_dependencies_are_multiple_pinned_persistent_and_allow_cycles() {
     );
     let blocked = remove_lib(&profile, "alice.dhttp.net/first").unwrap_err();
     assert!(blocked.to_string().contains("required"));
-    assert!(
-        install_lib(
-            &profile,
-            "alice.dhttp.net/first",
-            &package("first", "2.0.0", json!([])),
-            &runtime
-        )
-        .is_err()
-    );
+    install_lib(
+        &profile,
+        "alice.dhttp.net/first",
+        &package("first", "2.0.0", json!([])),
+        &runtime,
+    )
+    .unwrap();
     let mut sandbox = Sandbox::new(runtime.clone());
     sandbox.load_libs(&profile).unwrap();
+    assert!(sandbox.lib_at("alice.dhttp.net/first", "1.0.0").is_some());
+    assert_eq!(
+        sandbox.lib("alice.dhttp.net/parent").unwrap().dependencies["first"].1,
+        "1.0.0"
+    );
     std::fs::write(profile.join(".volume/first/keep.db"), b"keep").unwrap();
     db.execute(
-        "UPDATE package_dependency SET version='2.0.0' WHERE dependency_name='first'",
+        "UPDATE package_dependency SET version='3.0.0' WHERE dependency_name='first'",
         [],
     )
     .unwrap();
@@ -762,7 +738,7 @@ fn backend_dependencies_are_multiple_pinned_persistent_and_allow_cycles() {
     .unwrap();
     // Startup does not repeat dependency-cycle validation after installation.
     db.execute(
-        "INSERT INTO package_dependency VALUES('second','first','1.0.0',NULL)",
+        "INSERT INTO package_dependency SELECT name,default_version,'first','1.0.0',NULL FROM package WHERE name='second'",
         [],
     )
     .unwrap();
@@ -974,10 +950,10 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
     let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
     crate::setup::load_server_config(&profile).unwrap();
     let runtime = Arc::new(WasmRuntime::new().unwrap());
-    let mut doc = json!({"openapi":"3.1.0","info":{"title":"Journal","version":"1.0.0","description":"test","license":{"name":"MIT"}},
-        "x-pishoo":{"kind":"lib","publisher":"alice.dhttp.net","name":"journal","dependencies":[],
-            "access-groups":{"journal":{"title":"Journal","operations":["write"]}}},
-        "paths":{"/std/xxxx":{"post":{"operationId":"write","summary":"write","x-pishoo":{"access-group":"journal"}}},"/contact":{"get":{"operationId":"contact","summary":"local operation"}}}});
+    let mut doc = json!({"openapi":"3.1.0","info":{"title":"Notebook","version":"1.0.0","description":"test","license":{"name":"MIT"}},
+        "x-pishoo":{"kind":"lib","publisher":"alice.dhttp.net","name":"notebook","dependencies":[],
+            "access-groups":{"notebook":{"title":"Notebook","operations":["write"]}}},
+        "paths":{"/std/xxxx":{"post":{"operationId":"write","summary":"write","x-pishoo":{"access-group":"notebook"}}},"/contact":{"get":{"operationId":"contact","summary":"local operation"}}}});
     let backend = include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm");
     let authority = publisher("alice.dhttp.net", 'a');
     let bytes = package_fixture(&doc, backend, std::collections::BTreeMap::new(), &authority);
@@ -994,7 +970,7 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
         .is_err()
     );
     // A permitted standard path still needs the actual standard publisher signature.
-    doc["paths"] = json!({"/journal":doc["paths"]["/std/xxxx"].clone()});
+    doc["paths"] = json!({"/notebook":doc["paths"]["/std/xxxx"].clone()});
     assert!(
         read_package(&package_fixture(
             &doc,
@@ -1007,8 +983,8 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
         .contains("signing_identity_mismatch")
     );
     let uri = "/std/sys/mount".parse().unwrap();
-    let id = "alice.dhttp.net/journal";
-    for location in ["/journal", "/journal/", "= /journal/std/xxxx"] {
+    let id = "alice.dhttp.net/notebook";
+    for location in ["/notebook", "/notebook/", "= /notebook/std/xxxx"] {
         crate::setup::config_database(
             &profile,
             &Method::PUT,
@@ -1035,7 +1011,7 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
         )
         .unwrap();
     }
-    for location in ["/", "/journalish"] {
+    for location in ["/", "/notebookish"] {
         crate::setup::config_database(
             &profile,
             &Method::PUT,
@@ -1050,9 +1026,9 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
             .as_array()
             .unwrap()
             .iter()
-            .any(|endpoint| endpoint["path"] == "/journal/std/xxxx")
+            .any(|endpoint| endpoint["path"] == "/notebook/std/xxxx")
     );
-    for location in ["/journal", "/journal/", "= /journal/std/xxxx"] {
+    for location in ["/notebook", "/notebook/", "= /notebook/std/xxxx"] {
         assert!(
             crate::setup::config_database(
                 &profile,
@@ -1067,7 +1043,7 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
     sandbox.load_libs(&profile).unwrap();
     let router = api_router(&sandbox, crate::test_support::identity::endpoint("alice"));
     for (path, expected) in [
-        ("/journal/std/xxxx", StatusCode::INTERNAL_SERVER_ERROR),
+        ("/notebook/std/xxxx", StatusCode::INTERNAL_SERVER_ERROR),
         ("/std/xxxx", StatusCode::NOT_FOUND),
     ] {
         let response = router
@@ -1085,7 +1061,7 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
     }
     let mut frontend = doc.clone();
     frontend["info"]["version"] = "2.0.0".into();
-    frontend["paths"] = json!({"/std/xxxx":doc["paths"]["/journal"].clone()});
+    frontend["paths"] = json!({"/std/xxxx":doc["paths"]["/notebook"].clone()});
     frontend["x-pishoo"]["publisher"] = "alice.dhttp.net".into();
     install_package(
         &profile,
@@ -1093,7 +1069,7 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
         &package_fixture(
             &frontend,
             backend,
-            frontend_files("Journal page"),
+            frontend_files("Notebook page"),
             &authority,
         ),
         &runtime,
@@ -1106,7 +1082,7 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/app/journal/std/xxxx")
+                .uri("/app/notebook/std/xxxx")
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -1115,13 +1091,13 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
     assert_eq!(page.status(), StatusCode::OK);
     assert_eq!(
         page.into_body().collect().await.unwrap().to_bytes(),
-        "Journal page"
+        "Notebook page"
     );
     let post = router
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/journal/std/xxxx")
+                .uri("/notebook/std/xxxx")
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -1131,7 +1107,7 @@ async fn ordinary_lib_mounts_bind_signatures_capabilities_and_proxy_conflicts() 
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     db.execute(
-        "INSERT INTO proxy_location VALUES('/journal/blocked','127.0.0.1:8080')",
+        "INSERT INTO proxy_location VALUES('/notebook/blocked','127.0.0.1:8080')",
         [],
     )
     .unwrap();
@@ -1331,8 +1307,11 @@ fn package_catalog_uses_registration_without_a_payload_audit() {
     crate::setup::load_server_config(&profile).unwrap();
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute("INSERT INTO package(name,author,version,meta_json,has_lib,has_app,installed_at,updated_at) VALUES('hello','alice.dhttp.net','1.0.0',json_object('title','Hello'),1,1,1,1)",[]).unwrap();
-    let (value, _) = installed_catalog(&profile, Some("hello")).unwrap();
+    db.execute_batch("BEGIN;
+        INSERT INTO package(name,author,default_version,installed_at) VALUES('hello','alice.dhttp.net','1.0.0',1);
+        INSERT INTO package_release(name,version,meta_json,has_lib,has_app,installed_at,updated_at)
+        VALUES('hello','1.0.0',json_object('title','Hello'),1,1,1,1); COMMIT;").unwrap();
+    let value = installed_catalog(&profile, Some("hello"), None).unwrap();
     assert_eq!(value["id"], "alice.dhttp.net/hello");
     assert_eq!(value["has_lib"], true);
     assert_eq!(value["has_app"], true);
@@ -1345,7 +1324,8 @@ fn package_catalog_uses_registration_without_a_payload_audit() {
         .unwrap()
         .collect::<std::result::Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(columns.len(), 12);
+    assert_eq!(columns.len(), 6);
+    assert!(columns.iter().any(|c| c == "default_version"));
     for removed in ["id", "changelog", "signature_policy_version"] {
         assert!(!columns.iter().any(|c| c == removed));
     }
@@ -1461,4 +1441,58 @@ fn hierarchical_package_names_keep_complete_identity_and_isolated_files() {
     ] {
         assert!(valid_id(&format!("std.dhttp.net/{bad}")).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn malformed_legacy_registrations_stay_visible_without_poisoning_the_catalog() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
+    crate::setup::load_server_config(&profile).unwrap();
+    let db =
+        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    db.execute_batch(
+        r#"BEGIN;
+           INSERT INTO package(name,author,default_version,installed_at) VALUES
+             ('good','alice.dhttp.net','1.2.3',1),('old',NULL,'legacy',3),('caller','alice.dhttp.net','1.0.0',5);
+           INSERT INTO package_release(name,version,meta_json,has_lib,has_app,installed_at,updated_at) VALUES
+            ('good','1.2.3','{"title":"Good","author":"mallory.dhttp.net","version":"9.9.9","has_lib":true,"author_owner_hash":"fake"}',0,1,1,2),
+            ('old','legacy','{}',1,0,3,4),
+            ('caller','1.0.0','{}',0,1,5,6);
+           INSERT INTO package_dependency VALUES('caller','1.0.0','good','not-a-range',NULL); COMMIT;"#,
+    ).unwrap();
+    let apps = profile.join("app/good.1.2.3");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::write(apps.join("index.html"), "healthy").unwrap();
+    let catalog = release_snapshot(&profile).unwrap();
+    let graph = ReleaseGraph::installed(catalog.registrations());
+    assert!(graph.highest("old").is_none());
+    assert_eq!(graph.highest("good").unwrap().version.as_str(), "1.2.3");
+    assert!(registry::checked_documents(&db).is_err());
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    sandbox.load_libs(&profile).unwrap();
+    assert!(sandbox.app("alice.dhttp.net/good").is_some());
+    let items = installed_catalog(&profile, None, Some(&sandbox)).unwrap();
+    assert_eq!(items[0]["dependencies"][0]["author"], "alice.dhttp.net");
+    assert_eq!(items[0]["dependencies"][0]["version"], "not-a-range");
+    assert!(
+        items[0]["load_errors"]["app"]
+            .as_str()
+            .unwrap()
+            .contains("not-a-range")
+    );
+    assert_eq!(items[1]["id"], "alice.dhttp.net/good");
+    assert_eq!(items[1]["version"], "1.2.3");
+    assert_eq!(items[1]["title"], "Good");
+    assert_eq!(items[1]["has_lib"], false);
+    assert!(items[1].get("author_owner_hash").is_none());
+    assert!(items[1].get("load_errors").is_none());
+    assert_eq!(items[2]["id"], "old");
+    assert!(items[2].get("author").is_none());
+    assert_eq!(items[2]["version"], "legacy");
+    assert!(
+        items[2]["load_errors"]["lib"]
+            .as_str()
+            .unwrap()
+            .contains("invalid registered version legacy")
+    );
 }

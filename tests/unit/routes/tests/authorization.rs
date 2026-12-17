@@ -270,7 +270,7 @@ async fn frontend_pages_assets_and_head_share_the_root_get_rule_without_opening_
         }
         for path in [
             "/std/comm/message",
-            "/journal/entries",
+            "/notebook/entries",
             "/app/workspace-other/",
         ] {
             let mut request = anonymous_request();
@@ -284,14 +284,14 @@ async fn frontend_pages_assets_and_head_share_the_root_get_rule_without_opening_
     access
         .set_rule(
             access_control::Method::Specified(Method::GET),
-            "/journal/entries",
+            "/notebook/entries",
             Effect::Allow,
             Grantee::All,
         )
         .await
         .unwrap();
     let mut request = anonymous_request();
-    *request.uri_mut() = "/journal/entries".parse().unwrap();
+    *request.uri_mut() = "/notebook/entries".parse().unwrap();
     assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
 }
 

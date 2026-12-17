@@ -26,12 +26,32 @@ pub(crate) use access::{access_router, authorize};
 pub(crate) use capabilities::capabilities_router;
 pub(crate) use outbound::forward_dhttp;
 
-// Native management protocol. It neither selects a Lib nor reports the binary version.
+pub(crate) const SERVER: http::HeaderValue =
+    http::HeaderValue::from_static(concat!("pishoo/", env!("CARGO_PKG_VERSION")));
+
+// A forwarded response belongs to the upstream, including when it omits Server.
+#[derive(Clone)]
+struct Upstream;
+
+pub(crate) async fn identify_server(
+    request: Request<AxumBody>,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    if response.extensions().get::<Upstream>().is_none() {
+        response.headers_mut().insert(header::SERVER, SERVER);
+    }
+    response
+}
+
+// The route determines whether the list names management protocols or Lib releases.
+pub(crate) const ACCEPT_VERSIONS: &str = "accept-versions";
+const SUPPORTED_VERSIONS: &str = "supported-versions";
 const MANAGEMENT_VERSION: &str = "v1";
 
 pub(crate) fn accepts_management(headers: &http::HeaderMap) -> Result<bool> {
-    let mut supported = !headers.contains_key("accept-versions");
-    for field in headers.get_all("accept-versions") {
+    let mut supported = !headers.contains_key(ACCEPT_VERSIONS);
+    for field in headers.get_all(ACCEPT_VERSIONS) {
         let value = field
             .to_str()
             .map_err(|_| Error::BadRequest("invalid Accept-Versions".into()))?;
@@ -41,12 +61,13 @@ pub(crate) fn accepts_management(headers: &http::HeaderMap) -> Result<bool> {
 }
 
 pub(crate) fn management_headers(headers: &mut http::HeaderMap) {
+    headers.insert(header::SERVER, SERVER);
     headers.insert(
         header::CACHE_CONTROL,
         http::HeaderValue::from_static("no-store"),
     );
     headers.insert(
-        "supported-versions",
+        SUPPORTED_VERSIONS,
         http::HeaderValue::from_static(MANAGEMENT_VERSION),
     );
 }
@@ -266,7 +287,10 @@ pub(crate) async fn proxy_pass(
             request.map(|b| b.map_err(Into::into).boxed_unsync()),
         )
         .await
-        .map(|r| r.map(AxumBody::new))
+        .map(|mut response| {
+            response.extensions_mut().insert(Upstream);
+            response.map(AxumBody::new)
+        })
     }
     .await;
     match result {

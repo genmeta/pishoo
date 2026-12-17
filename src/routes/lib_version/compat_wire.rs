@@ -1,5 +1,4 @@
-//! Exact pin from the published single-release protocol. In a negotiated
-//! build it can only narrow the caller's choices, never override them.
+//! The published exact pin can only narrow the caller's Accept-Versions choices.
 use super::{Choice, Requested, invalid};
 
 pub(super) const PIN: &str = "pishoo-package-version";

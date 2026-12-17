@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-#[cfg(feature = "multi-version")]
 #[path = "tests/mutual.rs"]
 mod mutual;
 
@@ -31,12 +30,15 @@ async fn old_static_files_are_not_exposed_and_proxy_paths_stay_separate() {
                     .serve_connection(
                         TokioIo::new(socket),
                         service_fn(|request: Request<Incoming>| async move {
-                            Ok::<_, std::convert::Infallible>(http::Response::new(
-                                http_body_util::Full::new(bytes::Bytes::from(format!(
-                                    "upstream {}",
-                                    request.uri()
-                                ))),
-                            ))
+                            let mut response = http::Response::new(http_body_util::Full::new(
+                                bytes::Bytes::from(format!("upstream {}", request.uri())),
+                            ));
+                            if request.uri().path() == "/contact" {
+                                response
+                                    .headers_mut()
+                                    .insert("server", "upstream/2.0".parse().unwrap());
+                            }
+                            Ok::<_, std::convert::Infallible>(response)
                         }),
                     )
                     .await
@@ -250,6 +252,16 @@ async fn old_static_files_are_not_exposed_and_proxy_paths_stay_separate() {
         });
         let response = server.router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), expected_status, "{location}: {path}");
+        if path == "/contact" {
+            assert_eq!(response.headers()["server"], "upstream/2.0");
+        } else if expected.starts_with("upstream ") {
+            assert!(!response.headers().contains_key("server"), "{path}");
+        } else {
+            assert_eq!(
+                response.headers()["server"],
+                concat!("pishoo/", env!("CARGO_PKG_VERSION"))
+            );
+        }
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         if expected_status.is_client_error() || expected_status.is_server_error() {
             let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

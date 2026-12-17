@@ -183,8 +183,12 @@ fn database_registration_selects_the_only_active_filename() {
     assert_eq!(sandbox.libs_count(), 1);
     assert!(sandbox.lib("alice.dhttp.net/alpha").is_some());
     assert!(profile.join("lib/beta.wasm.1.0.0").is_file());
-    db.execute("UPDATE package SET version='2.0.0' WHERE name='alpha'", [])
-        .unwrap();
+    db.execute_batch(
+        "BEGIN; INSERT INTO package_release(name,version,has_lib,has_app,installed_at,updated_at)
+        VALUES ('alpha','2.0.0',1,0,1,1);
+        UPDATE package SET default_version='2.0.0' WHERE name='alpha'; COMMIT;",
+    )
+    .unwrap();
     sandbox.load_libs(&profile).unwrap();
     assert!(sandbox.failed("alice.dhttp.net/alpha", "2.0.0"));
     std::fs::rename(
@@ -194,8 +198,11 @@ fn database_registration_selects_the_only_active_filename() {
     .unwrap();
     sandbox.load_libs(&profile).unwrap();
     assert!(sandbox.failed("alice.dhttp.net/alpha", "2.0.0"));
-    db.execute("UPDATE package SET version='1.0.0' WHERE name='alpha'", [])
-        .unwrap();
+    db.execute(
+        "UPDATE package SET default_version='1.0.0' WHERE name='alpha'",
+        [],
+    )
+    .unwrap();
     sandbox.load_libs(&profile).unwrap();
     assert!(sandbox.failed("alice.dhttp.net/alpha", "1.0.0"));
     std::fs::rename(
@@ -214,9 +221,11 @@ fn database_registration_selects_the_only_active_filename() {
         "1.0.0"
     );
     assert_eq!(
-        db.query_row("SELECT version FROM package WHERE name='alpha'", [], |r| {
-            r.get::<_, String>(0)
-        })
+        db.query_row(
+            "SELECT default_version FROM package WHERE name='alpha'",
+            [],
+            |r| { r.get::<_, String>(0) }
+        )
         .unwrap(),
         "1.0.0"
     );
@@ -273,7 +282,7 @@ fn startup_uses_current_runtime_files_without_integrity_comparison_or_repair() {
     );
     assert_eq!(std::fs::read(&page).unwrap(), b"locally edited page");
     assert_eq!(
-        std::io::read_to_string(app_file(&sandbox.app(id).unwrap().1, "index.html").unwrap())
+        std::io::read_to_string(app_file(sandbox.app(id).unwrap().1, "index.html").unwrap())
             .unwrap(),
         "locally edited page"
     );
@@ -400,18 +409,18 @@ fn replacing_the_authorized_instance_rejects_dispatch_even_at_the_same_version()
     });
     assert!(matches!(
         select_library(&sandbox, &request),
-        Err(crate::Error::PackagePolicy {
+        Err(LibraryRejection::Other(crate::Error::PackagePolicy {
             code: "package_changed_during_authorization",
             ..
-        })
+        }))
     ));
     sandbox.update_packages(|next| next.remove("test"));
     assert!(matches!(
         select_library(&sandbox, &request),
-        Err(crate::Error::PackagePolicy {
+        Err(LibraryRejection::Other(crate::Error::PackagePolicy {
             code: "package_changed_during_authorization",
             ..
-        })
+        }))
     ));
 }
 

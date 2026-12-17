@@ -8,10 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use rusqlite::{
-    Connection, OpenFlags,
-    hooks::{AuthAction, AuthContext, Authorization},
-};
+use rusqlite::{Connection, OpenFlags};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
 
 use super::{CONNECTIONS, Pool, Pools};
@@ -21,7 +18,6 @@ use crate::{Error, Result, package::FileFingerprint as Stamp};
 struct Schema {
     version: i32,
     cookie: i64,
-    has_objects: bool,
 }
 
 fn invalid(reason: &str) -> Error {
@@ -108,70 +104,20 @@ fn copy_file(source: &File, expected: Stamp, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn authorize(context: AuthContext<'_>) -> Authorization {
-    let allowed = match context.action {
-        AuthAction::Select => true,
-        AuthAction::Read {
-            table_name: "sqlite_master" | "sqlite_schema",
-            ..
-        } => context.database_name == Some("main"),
-        AuthAction::Pragma {
-            pragma_name,
-            pragma_value: None,
-        } => matches!(
-            pragma_name.to_ascii_lowercase().as_str(),
-            "user_version" | "schema_version"
-        ),
-        AuthAction::Pragma { pragma_name, .. } => matches!(
-            pragma_name.to_ascii_lowercase().as_str(),
-            "table_info"
-                | "table_xinfo"
-                | "index_list"
-                | "index_info"
-                | "index_xinfo"
-                | "foreign_key_list"
-        ),
-        _ => false,
-    };
-    if allowed {
-        Authorization::Allow
-    } else {
-        Authorization::Deny
-    }
-}
-
-fn inspect_copy(path: &Path) -> Result<Connection> {
+// Only read SQLite's two version counters. Application schema compatibility
+// is decided by the Lib, never inferred from the number or names of tables.
+fn read_schema(path: &Path) -> Result<Schema> {
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
-    db.authorizer(Some(authorize));
-    Ok(db)
-}
-
-fn read_schema(path: &Path) -> Result<Schema> {
-    let db = inspect_copy(path)?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
     let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version < 0 {
         return Err(invalid("negative schema version"));
     }
-    let mut query = db.prepare("SELECT name FROM main.sqlite_schema")?;
-    let mut rows = query.query([])?;
-    let mut has_objects = false;
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(0)?;
-        if !name.starts_with("sqlite_") {
-            has_objects = true;
-            break;
-        }
-    }
     let cookie = db.pragma_query_value(None, "schema_version", |row| row.get(0))?;
-    Ok(Schema {
-        version,
-        cookie,
-        has_objects,
-    })
+    Ok(Schema { version, cookie })
 }
 
 impl Pool {

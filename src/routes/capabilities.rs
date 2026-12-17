@@ -50,12 +50,7 @@ fn declared_groups(sandbox: &crate::sandbox::Sandbox) -> BTreeMap<(&str, &str), 
                 continue;
             };
             let mut endpoints = BTreeMap::new();
-            if group["app"] == true
-                && sandbox
-                    .active(id)
-                    .and_then(|slot| slot.app.as_ref())
-                    .is_some_and(|(version, _)| version == &spec.info.version)
-            {
+            if group["app"] == true && sandbox.active(id).is_some_and(|slot| slot.app.is_some()) {
                 endpoints.insert(
                     format!("/app/{}", crate::package::app_name(id)),
                     BTreeSet::from(["GET".to_owned()]),

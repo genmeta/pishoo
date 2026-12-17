@@ -2202,6 +2202,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "jade-waz"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "dhttp-identity",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "semver",
+ "serde_json",
+ "sha2 0.10.9",
+ "toml 0.9.12+spec-1.1.0",
+ "url",
+ "x509-parser",
+ "zip",
+]
+
+[[package]]
 name = "jiff"
 version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2824,6 +2841,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "jade-waz",
  "mime_guess",
  "oas3",
  "percent-encoding",
@@ -2843,7 +2861,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "toml 0.9.12+spec-1.1.0",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -2854,7 +2871,6 @@ dependencies = [
  "wasmtime-wasi-http",
  "x509-cert 0.2.5",
  "x509-parser",
- "zip",
 ]
 
 [[package]]

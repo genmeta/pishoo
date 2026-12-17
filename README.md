@@ -259,9 +259,17 @@ Rust components can use the [Pishoo SDK](wit/README.md) for verified identity an
 
 Online installation/update/removal publishes runtime changes immediately. `pishoo reload` is for identity/configuration reconciliation and is not an extra package activation step.
 
-A `.waz` (Wasm Archive Zip) is a standard ZIP archive. WAZ v2 stores the signed `manifest.toml`, optional `wasm/<name>.wasm`, frontend `web/` and documentation `docs/`. Installation writes each backend to `lib/<name>.wasm.<version>` and each frontend to `app/<name>.<version>/`. Standard names such as `std/comm/message` map directly into these directories. The host opens the active frontend directory directly from the package registry. Standard App paths omit the leading `std/`. On a v5 identity, installing a signed release keeps every previously installed version and its dependencies, including earlier patches. There is no release-count limit or automatic pruning. Users can uninstall specific versions or the entire package. Each package's versions share its private business volume. Historical WAZ v1 signatures and legacy runtime filenames remain readable.
+A `.waz` (Wasm Archive Zip) is a standard ZIP archive. WAZ v2 stores the signed `manifest.toml`, optional `wasm/<name>.wasm`, frontend `web/` and documentation `docs/`. Installation writes each backend to `lib/<name>.wasm.<version>` and each frontend to `app/<name>.<version>/`. Standard names such as `std/comm/message` map directly into these directories. The host opens the active frontend directory directly from the package registry. Standard App paths omit the leading `std/`. Installing a signed release keeps every previously installed version and its dependencies, including earlier patches. There is no release-count limit or automatic pruning. Users can uninstall specific versions or the entire package. Each package's versions share its private business volume. Historical WAZ v1 signatures and legacy runtime filenames remain readable.
 
-Requests use `/app/<name>/` for the active frontend and the existing business API paths for Lib execution. Standard APIs are dispatched through the selected Lib's embedded OpenAPI paths after removing `/std`. Local WASI HTTP requests are constrained by the caller’s declared dependencies. The published single-release protocol uses `Pishoo-Package-Version` for exact selection. A `multi-version` build accepts `Accept-Version` and reports the executing release in `Version`. Its optional [compatibility adapter](src/routes/lib_version/compat_wire.rs) accepts the published pin and echoes the same release. With `--no-default-features --features multi-version`, old pins are rejected before execution. Native management v1 and the `Pishoo-Version` host identifier are independent of Lib selection. On a successful package list, `Pishoo-Capabilities` advertises `accept-version` for Lib negotiation and `package-releases` for version-aware management of this identity. Compiled resources are indexed by complete package identity and version.
+Requests use `/app/<name>/` for the active frontend and the existing business API paths for Lib execution. Standard APIs are dispatched through the selected Lib's embedded OpenAPI paths after removing `/std`. Local WASI HTTP requests are constrained by the caller’s declared dependencies. Compiled resources are indexed by complete package identity and version.
+
+All builds accept `Accept-Versions` and report the executing Lib release in `Version`. The default [compat-wire adapter](src/routes/lib_version/compat_wire.rs) also accepts the legacy exact pin `Pishoo-Package-Version` and echoes the same release. With `--no-default-features`, the host rejects legacy pins before execution.
+
+Native management v1 negotiates independently of Lib selection. A successful package list advertises both `accept-versions` and `package-releases` in `Pishoo-Capabilities`.
+
+Local responses identify the running host with `Server: pishoo/<version>` using the build version. Proxied responses retain the upstream server identity. With `compat-wire`, package management responses also include the same version in `Pishoo-Version` for older clients.
+
+Before Wasm runs, the router returns `409 dependency_version_conflict` when `Accept-Versions` falls outside the caller’s declared dependency. A compatible request with no installed match returns `406 package_version_unavailable`. In either case, `Supported-Versions` lists eligible releases for that operation in descending SemVer order, subject to the caller's declared dependency. The host omits an empty list and both execution headers. A Lib that executes and returns 406 or 409 still gets its execution version and cannot advertise alternatives for another hop.
 
 Lib compilation uses Wasmtime's persistent machine-code cache. Installation validation, runtime loading, and later service starts reuse compiled code when the WASM content, compiler version, and engine settings match. Each load reads and prepares installed runtime resources, including necessary compilation/linking; source signature and package-policy checks occur at installation/update. Wasmtime uses its platform cache directory and optional standard `wasmtime/config.toml` configuration; no cache setup is required. Cache initialization failures log a warning and fall back to ordinary compilation. A newly built WASM still needs its first compilation. Development builds optimize Cranelift and its register allocator to reduce this first-compilation cost while retaining Pishoo debug information and the normal WASM execution optimization level. Building these dependencies initially takes longer; release builds already optimize them.
 
@@ -313,20 +321,19 @@ pishoo configure --profile /absolute/path/to/identity --listen all
 pishoo configure --profile /absolute/path/to/identity
 ```
 
-`--init` creates the current v3 schema with listening off, or preserves an existing
-configuration. `--listen internal|external|all|off` initializes when needed and
-updates listening; `off` preserves mounts and other data. With no option the
-command only reads. Success prints a JSON object containing `listen`; errors use
-stderr and a nonzero exit status. gmutils finds Pishoo on PATH, or via `PISHOO_BIN`.
+New identities use schema v5. Reading settings, including the `--init` call
+made by older gmutils clients, leaves an existing v4 database unchanged.
+The host upgrades enabled v4 identities before serving them. Writing
+`--listen` or installing a development package also upgrades the identity. Discovery skips disabled v4
+identities. Migration preserves installed releases and dependencies in a
+single transaction. Older v4 hosts cannot open an upgraded database.
 
-Pishoo owns database initialization. `.volume/sys/` contains `setting`, `pkg`,
-`access`, and `contact`; package registration uses `pkg/database`. New identities
-never create `sys/app` or `sys/lib`. Legacy `db/config.db` files are ignored and
-left untouched. If configuration v1/v2 occupies the current setting path, Pishoo
-archives the complete setting directory (including SQLite sidecars) under a unique
-`.volume/sys/.setting-vN-*/setting/` directory, then creates fresh v3 defaults.
-Old settings are not migrated; default listening is off until explicitly enabled.
-Valid v3 settings, package registrations, credentials and business data are retained.
+Pishoo stores settings, package registrations, access rules and contacts in
+`.volume/sys/database`. It archives imported legacy databases under
+`.volume/sys/.legacy-backup-identity-v1/`. The `--listen` option updates listening
+and preserves mounts and other data. Success prints a JSON object containing
+`listen`. Errors use stderr and a nonzero exit status. gmutils finds Pishoo on
+PATH or via `PISHOO_BIN`.
 
 Startup uses the same per-identity reconciliation as later scans. Failed identities
 are logged and retried without stopping healthy identities. Identities with old or

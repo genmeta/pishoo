@@ -1,6 +1,46 @@
 use super::{Lib, Sandbox, package_unavailable};
-use crate::{Error, Result, routes::lib_version::Requested};
+use crate::sandbox::{PackageRuntime, ReleaseSlot};
+use crate::{Result, routes::lib_version::Requested};
+use semver::Version;
 use std::sync::Arc;
+
+// Keep failed releases in the selection set so an explicit match still
+// returns 503. Only advertise healthy releases on a negotiation miss.
+fn candidates<'a>(
+    package: &'a PackageRuntime,
+    bound: Option<&str>,
+) -> impl Iterator<Item = (Version, &'a ReleaseSlot)> {
+    package.releases.iter().filter_map(move |(text, slot)| {
+        if slot.lib.is_none() && !slot.errors.contains_key("lib") {
+            return None;
+        }
+        let version = crate::package::release(text)?;
+        bound
+            .is_none_or(|req| crate::package::satisfies(text, req))
+            .then_some((version, slot))
+    })
+}
+
+pub(super) fn supported(
+    sandbox: &Sandbox,
+    id: &str,
+    bound: Option<&str>,
+    serves: impl Fn(&Lib) -> bool,
+) -> Vec<Version> {
+    let Some(package) = sandbox.by_id.get(id) else {
+        return Vec::new();
+    };
+    if sandbox.tasks.is_closed() {
+        return Vec::new();
+    }
+    candidates(package, bound)
+        .filter_map(|(version, slot)| {
+            let lib = slot.lib.as_ref()?;
+            (!slot.errors.contains_key("lib") && !lib.database.is_paused() && serves(lib))
+                .then_some(version)
+        })
+        .collect()
+}
 
 pub(super) fn select<'a>(
     sandbox: &'a Sandbox,
@@ -8,37 +48,23 @@ pub(super) fn select<'a>(
     id: &str,
     bound: Option<&str>,
     own: Option<&'a Arc<Lib>>,
-) -> Result<&'a Arc<Lib>> {
-    let unavailable = || Error::PackagePolicy {
-        code: "package_version_unavailable",
-        status: http::StatusCode::NOT_ACCEPTABLE,
-    };
-    if let Some(req) = bound {
-        requested.check_bound(req)?;
-    }
+) -> Result<Option<&'a Arc<Lib>>> {
     if let Some(own) = own {
-        return Ok(own);
+        return Ok(Some(own));
     }
-    let package = sandbox.by_id.get(id).ok_or_else(unavailable)?;
+    let Some(package) = sandbox.by_id.get(id) else {
+        return Ok(None);
+    };
     let slot = if requested.unconstrained() && bound.is_none() {
         package.releases.get(&package.default)
     } else {
-        package
-            .releases
-            .iter()
-            .filter(|(_, slot)| slot.lib.is_some() || slot.errors.contains_key("lib"))
-            .filter_map(|(text, slot)| {
-                let version = crate::package::release(text)?;
-                (requested.matches(&version)
-                    && bound.is_none_or(|req| crate::package::satisfies(text, req)))
-                .then_some((version, slot))
-            })
+        candidates(package, bound)
+            .filter(|(version, _)| requested.matches(version))
             .max_by(|a, b| a.0.cmp(&b.0))
             .map(|(_, slot)| slot)
-    }
-    .ok_or_else(unavailable)?;
-    if slot.errors.contains_key("lib") {
+    };
+    if slot.is_some_and(|slot| slot.errors.contains_key("lib")) {
         return Err(package_unavailable());
     }
-    slot.lib.as_ref().ok_or_else(unavailable)
+    Ok(slot.and_then(|slot| slot.lib.as_ref()))
 }

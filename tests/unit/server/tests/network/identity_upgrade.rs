@@ -13,36 +13,13 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::package::tests::released;
 
-#[path = "stage3/message_transition.rs"]
+#[path = "identity_upgrade/message_transition.rs"]
 pub(super) mod message_transition;
-#[path = "stage3/receipts.rs"]
+#[path = "identity_upgrade/receipts.rs"]
 mod receipts;
 use receipts::{Deliveries, Loss};
 
-const GROUP_MESSAGES: &str = "/std/comm/message/alice~%23stage3";
-
-fn load_wave2(server: &Server, name: &str, project: &str) {
-    let host = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let artifact = host.join(format!("target/wave2/wasm32-wasip2/debug/{name}.wasm"));
-    let mut wasm = std::fs::read(&artifact).unwrap_or_else(|error| {
-        panic!(
-            "{}: {error}; run tests/build-stage3-components.sh",
-            artifact.display()
-        )
-    });
-    let openapi = std::fs::read(host.join(format!("../{project}/openapi.json"))).unwrap();
-    if !wasmparser::Parser::new(0).parse_all(&wasm).any(|section| {
-        matches!(section, Ok(wasmparser::Payload::CustomSection(section)) if section.name() == "pishoo:openapi")
-    }) {
-        append_openapi(&mut wasm, &openapi);
-    }
-    let package = match name {
-        "group" | "message" => format!("std/comm/{name}"),
-        "journal" => name.to_owned(),
-        _ => format!("std/{name}"),
-    };
-    load_guest(server, &package, &wasm);
-}
+const GROUP_MESSAGES: &str = "/std/comm/message/alice~%23team";
 
 fn load_guest(server: &Server, package: &str, wasm: &[u8]) {
     let mut sandbox = server.sandbox.write().unwrap();
@@ -137,16 +114,10 @@ async fn allow(server: &Server, peer: &Server, method: Method, path: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "run alone with the Wave 2 artifacts; owns isolated QUIC listeners and process-wide TLS roots"]
-async fn stage3_real_components_across_two_identities() {
-    exercise_components(None).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "run alone with PISHOO_RELEASE_FIXTURES; temporary identities, loopback QUIC and test TLS"]
 async fn archived_packages_upgrade_over_loopback_between_two_identities() {
     let archives = std::path::PathBuf::from(std::env::var_os("PISHOO_RELEASE_FIXTURES").unwrap());
-    exercise_components(Some(&archives)).await;
+    exercise_components(&archives).await;
 }
 
 async fn approve_contacts(alice: &Server, bob: &Server) -> (String, String) {
@@ -209,7 +180,7 @@ async fn approve_contacts(alice: &Server, bob: &Server) -> (String, String) {
     (alice_sid, bob_sid)
 }
 
-async fn exercise_components(archives: Option<&Path>) {
+async fn exercise_components(dir: &Path) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("warn,pishoo=debug")
         .try_init();
@@ -245,31 +216,13 @@ async fn exercise_components(archives: Option<&Path>) {
     );
     for server in [&alice, &bob] {
         load_guest(server, "host-probe", &probe);
-        if let Some(dir) = archives {
-            released::install_archives(
-                &server.profile,
-                &mut server.sandbox.write().unwrap(),
-                &dir.join("old"),
-                released::ORIGINAL,
-            )
-            .unwrap();
-        } else {
-            load_wave2(server, "group", "group/wasm");
-            load_wave2(server, "message", "message");
-            load_wave2(server, "profile", "profile");
-        }
-    }
-    if let Some(dir) = archives {
         released::install_archives(
-            &alice.profile,
-            &mut alice.sandbox.write().unwrap(),
+            &server.profile,
+            &mut server.sandbox.write().unwrap(),
             &dir.join("old"),
-            &released::OTHER[..2],
+            released::ORIGINAL,
         )
         .unwrap();
-    } else {
-        load_wave2(&alice, "calendar", "calendar/lib");
-        load_wave2(&alice, "journal", "journal");
     }
     let payload = b"host-owned response bytes";
     let large = Bytes::from(vec![42; 21 * 1024 * 1024]);
@@ -279,7 +232,7 @@ async fn exercise_components(archives: Option<&Path>) {
     let deliveries = Deliveries::default();
     let remote_file = axum::Router::new()
         .route(
-            "/stage3-remote-file",
+            "/remote-file",
             any(move |request: axum::extract::Request| async move {
                 assert!(!request.headers().contains_key("pishoo-expect-subject"));
                 assert!(!request.headers().contains_key("pishoo-stream-response"));
@@ -296,7 +249,7 @@ async fn exercise_components(archives: Option<&Path>) {
             }),
         )
         .route(
-            "/stage3-large-file",
+            "/large-file",
             any(move |request: axum::extract::Request| {
                 assert!(!request.headers().contains_key("pishoo-expect-subject"));
                 assert!(!request.headers().contains_key("pishoo-stream-response"));
@@ -399,14 +352,14 @@ async fn exercise_components(archives: Option<&Path>) {
             &alice,
             Method::PATCH,
             profile,
-            json!({"nickname":"Stage 3"}),
+            json!({"nickname":"Alice"}),
             StatusCode::OK
         )
         .await["nickname"],
-        "Stage 3"
+        "Alice"
     );
     let avatar = "/std/profile/avatar";
-    let photo = include_bytes!("../../../../fixtures/journal-photo.jpg");
+    let photo = include_bytes!("../../../../fixtures/avatar.jpg");
     assert_eq!(
         send(
             own,
@@ -472,7 +425,7 @@ async fn exercise_components(archives: Option<&Path>) {
         StatusCode::NO_CONTENT
     );
 
-    let group_path = "/std/comm/group/alice~%23stage3";
+    let group_path = "/std/comm/group/alice~%23team";
     let message = GROUP_MESSAGES;
     allow(
         &bob,
@@ -562,7 +515,7 @@ async fn exercise_components(archives: Option<&Path>) {
                 && item["speaker_sid"] == bob_sid)
     );
 
-    if let Some(dir) = archives {
+    {
         // The owner keeps its old release while the member upgrades. Read
         // history again after a fresh load of the owner's new registration.
         let (status, headers, _) = send(
@@ -624,7 +577,7 @@ async fn exercise_components(archives: Option<&Path>) {
             .unwrap()
             .clone();
         upgrade(&alice).await.unwrap();
-        assert!(old_message.stream_retired.is_cancelled());
+        assert!(!old_message.stream_retired.is_cancelled());
         drop(old_message);
         alice
             .sandbox
@@ -633,7 +586,7 @@ async fn exercise_components(archives: Option<&Path>) {
             .load_libs(&alice.profile)
             .unwrap();
         load_guest(&alice, "host-probe", &probe);
-        let (status, _, _) = send(
+        let (status, old_headers, _) = send(
             own,
             &alice,
             Method::GET,
@@ -642,7 +595,8 @@ async fn exercise_components(archives: Option<&Path>) {
             b"",
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(old_headers[crate::test_support::EXECUTED_VERSION], "0.3.8");
         let (status, headers, bytes) = send(
             own,
             &alice,
@@ -761,8 +715,8 @@ async fn exercise_components(archives: Option<&Path>) {
         }), StatusCode::CREATED).await;
         assert_eq!(received["from"], bob.name());
         assert!(received["index"].as_i64().is_some());
-        let broadcast = json_request(peer, &alice, Method::POST, "/std/comm/group/stage3/broadcast", json!({
-            "from":bob.name(),"to":"alice~#stage3","speaker":bob.name(),"member_period":member["period"],
+        let broadcast = json_request(peer, &alice, Method::POST, "/std/comm/group/team/broadcast", json!({
+            "from":bob.name(),"to":"alice~#team","speaker":bob.name(),"member_period":member["period"],
             "media_type":"text/plain","client_message_id":"released-group","content":"old group"
         }), StatusCode::CREATED).await;
         assert!(broadcast["index"].as_i64().is_some());
@@ -950,7 +904,7 @@ async fn exercise_components(archives: Option<&Path>) {
         assert_eq!(&bytes[..], payload);
     }
 
-    let remote = format!("https://{}/stage3-remote-file", bob.name());
+    let remote = format!("https://{}/remote-file", bob.name());
     for (subject, digest, body, expected) in [
         (
             bob_sid.clone(),
@@ -1012,7 +966,7 @@ async fn exercise_components(archives: Option<&Path>) {
     }
 
     let query = form_urlencoded::Serializer::new(String::new())
-        .append_pair("url", &format!("https://{}/stage3-large-file", bob.name()))
+        .append_pair("url", &format!("https://{}/large-file", bob.name()))
         .append_pair("subject", &bob_sid)
         .append_pair("digest", &large_digest)
         .append_pair("size", &large_size.to_string())
@@ -1032,79 +986,11 @@ async fn exercise_components(archives: Option<&Path>) {
     assert_eq!(transfer["size"], large_size);
     assert_eq!(transfer["ready"], true);
 
-    json_request(
-        own,
-        &alice,
-        Method::GET,
-        "/std/calendar/event/list?from=1796601600000&to=1796688000000",
-        Value::Null,
-        StatusCode::OK,
-    )
-    .await;
-    json_request(
-        own,
-        &alice,
-        Method::GET,
-        "/journal/entry/list",
-        Value::Null,
-        StatusCode::OK,
-    )
-    .await;
-
-    let entry_id = "a".repeat(32);
-    let entry = json!({"id":entry_id,"title":"Photo entry","body":"Stage 3"});
-    let (status, headers, bytes) = send(
-        own,
-        &alice,
-        Method::POST,
-        "/journal/entry",
-        &[
-            ("content-type", "application/json"),
-            ("x-journal-write", "1"),
-        ],
-        entry.to_string().as_bytes(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{bytes:?}");
-    let version = headers[header::ETAG].to_str().unwrap();
-    let photo_path = format!("/journal/entry/{entry_id}/photo");
-    let (status, headers, bytes) = send(
-        own,
-        &alice,
-        Method::PUT,
-        &photo_path,
-        &[
-            ("content-type", "image/jpeg"),
-            ("x-journal-write", "1"),
-            ("if-match", version),
-        ],
-        photo,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{bytes:?}");
-    let version = headers[header::ETAG].to_str().unwrap();
-    let (status, _, bytes) = send(own, &alice, Method::GET, &photo_path, &[], b"").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(&bytes[..], photo);
-    let (status, deleted, body) = send(
-        own,
-        &alice,
-        Method::DELETE,
-        &photo_path,
-        &[("x-journal-write", "1"), ("if-match", version)],
-        b"",
-    )
-    .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    assert!(!deleted.contains_key(header::CONTENT_TYPE));
-    assert_ne!(deleted[header::ETAG], version);
-    assert!(body.is_empty());
-
     {
         let mut sandbox = bob.sandbox.write().unwrap();
         let key = "dev.genmeta.tech.dhttp.net/std/comm/message";
-        let lib = sandbox.remove_lib(key).unwrap();
-        lib.stream_retired.cancel();
+        // All retained versions share the volume being replaced by the fixture.
+        sandbox.update_packages(|next| next.remove(key));
     }
     let volume = bob.profile.join(".volume/std/comm/message");
     std::fs::rename(&volume, volume.with_extension("new")).unwrap();
@@ -1125,15 +1011,11 @@ async fn exercise_components(archives: Option<&Path>) {
         params![alice_sid, bob_sid, json!({"version":1,"name":"released.txt","type":"text/plain",
             "size":content.len(),"day":"2026-12-07","blake3":blake3::hash(content).to_hex().to_string()}).to_string()]).unwrap();
     drop(db);
-    if archives.is_some() {
-        bob.sandbox
-            .write()
-            .unwrap()
-            .load_libs(&bob.profile)
-            .unwrap();
-    } else {
-        load_wave2(&bob, "message", "message");
-    }
+    bob.sandbox
+        .write()
+        .unwrap()
+        .load_libs(&bob.profile)
+        .unwrap();
     let history = json_request(
         peer,
         &bob,
@@ -1157,7 +1039,7 @@ async fn exercise_components(archives: Option<&Path>) {
     let schema: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(schema, 9, "real Wave 2 Message component is required");
+    assert_eq!(schema, 9, "expected the released Message schema");
     dhttp::shutdown().await.unwrap();
 }
 

@@ -21,14 +21,31 @@ fn copy_dir(src: &Path, dst: &Path) {
 }
 
 #[test]
-fn v5_upgrade_is_explicit_and_rolls_back_invalid_input() {
+fn v4_queries_preserve_the_database_and_activation_rolls_back_invalid_input() {
     let root = tempfile::tempdir().unwrap();
     let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-    crate::setup::initialize_config(&profile).unwrap();
-    let db = crate::setup::open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    let db = crate::test_support::v4_database(&profile);
+    let schema = || {
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(
+        crate::configure(&profile, None, true).unwrap()["listen"],
+        "off"
+    );
+    assert_eq!(
+        crate::configure(&profile, None, false).unwrap()["listen"],
+        "off"
+    );
+    assert!(
+        crate::setup::load_enabled_config(&profile)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(schema(), 4);
     db.execute_batch("CREATE VIEW extra AS SELECT * FROM package;")
         .unwrap();
-    assert!(crate::configure(&profile, None, true).is_err());
+    assert!(crate::setup::initialize_config(&profile).is_err());
     db.execute_batch(
         "DROP VIEW extra;
          INSERT INTO package(name,version,has_lib,has_app,installed_at,updated_at)
@@ -36,14 +53,23 @@ fn v5_upgrade_is_explicit_and_rolls_back_invalid_input() {
          INSERT INTO package_dependency VALUES ('client','lib','1.2.4',NULL);",
     )
     .unwrap();
-    assert!(crate::configure(&profile, None, true).is_err());
-    assert!(!crate::setup::multi_version(&db).unwrap());
+    assert!(crate::setup::initialize_config(&profile).is_err());
+    assert_eq!(schema(), 4);
     db.execute_batch("UPDATE package_dependency SET version='^1.2.0'")
         .unwrap();
-    crate::setup::initialize_config(&profile).unwrap();
-    assert!(!crate::setup::multi_version(&db).unwrap());
-    crate::configure(&profile, None, true).unwrap();
-    assert!(crate::setup::multi_version(&db).unwrap());
+    db.execute("INSERT INTO setting VALUES ('listen','all')", [])
+        .unwrap();
+    assert_eq!(
+        crate::configure(&profile, None, true).unwrap()["listen"],
+        "all"
+    );
+    assert_eq!(schema(), 4);
+    assert!(
+        crate::setup::load_enabled_config(&profile)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(schema(), 5);
     assert_eq!(
         db.query_row(
             "SELECT package_version,version FROM package_dependency",
@@ -164,7 +190,7 @@ fn removing_default_uses_highest_survivor_and_removing_last_clears_registration(
         "1.0.10"
     );
     assert_eq!(
-        std::io::read_to_string(app_file(&sandbox.app(id).unwrap().1, "index.html").unwrap())
+        std::io::read_to_string(app_file(sandbox.app(id).unwrap().1, "index.html").unwrap())
             .unwrap(),
         "1.0.10"
     );
@@ -283,7 +309,7 @@ async fn exercise(sandbox: &Sandbox) {
             .uri(format!("https://alice.dhttp.net{path}"))
             .method(if code == 405 { "POST" } else { "GET" });
         if !accept.is_empty() {
-            builder = builder.header("Accept-Version", accept);
+            builder = builder.header("Accept-Versions", accept);
         }
         if !pin.is_empty() {
             builder = builder.header("Pishoo-Package-Version", pin);
@@ -296,6 +322,13 @@ async fn exercise(sandbox: &Sandbox) {
         let (parts, body) = response.into_parts();
         let bytes = body.collect().await.unwrap().to_bytes();
         assert_eq!(parts.status.as_u16(), code, "{accept} {pin} {bytes:?}");
+        assert_eq!(
+            parts
+                .headers
+                .get("supported-versions")
+                .map(|v| v.to_str().unwrap()),
+            (code == 406).then_some("0.9.0, 0.8.0, 0.7.0")
+        );
         for key in ["version", "pishoo-package-version"] {
             assert_eq!(
                 parts
@@ -319,7 +352,7 @@ async fn exercise(sandbox: &Sandbox) {
                 .collect::<Vec<_>>()
                 .join(",")
                 .to_lowercase();
-            for field in ["origin", "accept-version", "pishoo-package-version"] {
+            for field in ["origin", "accept-versions", "pishoo-package-version"] {
                 assert_eq!(
                     vary.contains(field),
                     field != "pishoo-package-version" || cfg!(feature = "compat-wire")
@@ -329,7 +362,7 @@ async fn exercise(sandbox: &Sandbox) {
             assert_eq!(value["wasm"], expected);
             assert_eq!(value["path"], path.strip_prefix("/std").unwrap());
         }
-        println!("probe Accept-Version={accept:?} pin={pin:?} status={code} Wasm={expected}");
+        println!("probe Accept-Versions={accept:?} pin={pin:?} status={code} Wasm={expected}");
     }
 }
 
@@ -346,9 +379,23 @@ async fn v5_real_signed_routes_and_cold_restart() {
     fs::create_dir_all(profile.join(".volume/sys")).unwrap();
     let database = profile.join(".volume/sys/database");
     fs::copy(snapshot.join(".volume/sys/database"), &database).unwrap();
+    let previous =
+        Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let old_versions = previous
+        .prepare("SELECT name, version FROM package ORDER BY name")
+        .unwrap()
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    drop(previous);
+    crate::setup::initialize_config(&profile).unwrap();
     let old = installed_packages(&profile, None).unwrap();
-    crate::configure(&profile, None, true).unwrap();
-    assert_eq!(old, installed_packages(&profile, None).unwrap());
+    assert_eq!(old.as_array().unwrap().len(), old_versions.len());
+    for (row, (name, version)) in old.as_array().unwrap().iter().zip(old_versions) {
+        assert_eq!(row["name"], name);
+        assert_eq!(row["version"], version);
+    }
     let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     sandbox.load_libs(&profile).unwrap();
     for version in ["0.7.0", "0.8.0", "0.9.0"] {
@@ -460,20 +507,15 @@ async fn v5_real_signed_routes_and_cold_restart() {
     assert!(sandbox.lib_at(ID, "0.7.0").is_some());
     let mut query = Request::builder()
         .uri("https://alice.dhttp.net/std/version-probe")
-        .header("accept-version", "0.8")
+        .header("accept-versions", "0.8")
         .body(axum::body::Body::empty())
         .unwrap();
     query
         .extensions_mut()
         .insert(endpoint.local_authority().unwrap().unwrap());
-    assert_eq!(
-        api_router(&sandbox, endpoint)
-            .oneshot(query)
-            .await
-            .unwrap()
-            .status(),
-        406
-    );
+    let response = api_router(&sandbox, endpoint).oneshot(query).await.unwrap();
+    assert_eq!(response.status(), 406);
+    assert_eq!(response.headers()["supported-versions"], "0.9.0, 0.7.0");
     assert_eq!(
         delete(json!([{"id":ID,"version":"0.9.0"}]))
             .await
@@ -523,17 +565,11 @@ fn automatic_dependency_keeps_the_persisted_default_and_its_own_edges() {
     .unwrap();
     let old = sandbox.lib(id).unwrap().clone();
     let baseline = plan::Baseline::read(&profile).unwrap();
-    let prepare = |name, deps: &[(&str, &str)], requested| {
-        let (id, bytes, proof) = packages::with_proof(updates::release(name, "1.0.0", false, deps));
+    let prepare = |name, deps: &[(&str, &str)], requested: bool| {
+        let (_, bytes, proof) = packages::with_proof(updates::release(name, "1.0.0", false, deps));
         let package =
             store::verify_release(&bytes, &proof, "alice.dhttp.net", name, "1.0.0").unwrap();
-        store::Release {
-            id,
-            package,
-            proof,
-            requested,
-            previous: None,
-        }
+        store::Release::new(package, &proof, requested.then_some(0))
     };
     let mut batch = [
         prepare("client", &[("provider", "1.0.0")], true),

@@ -592,6 +592,11 @@ async fn config_routes_enforce_protocol_requirements() {
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(response.headers()["supported-versions"], "v1");
     assert_eq!(
+        response.headers()["server"],
+        concat!("pishoo/", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(!response.headers().contains_key("pishoo-version"));
+    assert_eq!(
         serde_json::from_slice::<Value>(
             &axum::body::to_bytes(response.into_body(), 1024)
                 .await
@@ -863,11 +868,7 @@ fn local_configuration_initializes_and_preserves_data_on_repeat() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        if cfg!(feature = "multi-version") {
-            5
-        } else {
-            4
-        }
+        5
     );
     drop(db);
     let mut names = std::fs::read_dir(profile.join(".volume/sys"))

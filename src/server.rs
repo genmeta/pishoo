@@ -117,6 +117,7 @@ fn server_router(
             },
         ))
         .layer(authorize_requests.clone())
+        .layer(axum::middleware::from_fn(crate::routes::identify_server))
         .layer(axum::Extension(sandbox.clone()))
         .layer(axum::Extension(profile.clone()))
         .layer(axum::Extension(delegation_version.clone()))
@@ -146,6 +147,7 @@ fn server_router(
             crate::routes::signatures::ingress,
         ))
         .layer(axum::middleware::from_fn(crate::routes::delegation::cors))
+        .layer(axum::middleware::from_fn(crate::routes::identify_server))
         .layer(axum::Extension(profile.clone()))
         .layer(axum::Extension(delegation_version))
         .layer(axum::Extension(endpoint.clone()))

@@ -12,7 +12,13 @@ use sha2::{Digest, Sha256};
 
 #[cfg(test)]
 use super::package_metadata;
-use super::{Sandbox, format::VerifiedPackage, plan::Baseline};
+use super::{
+    Sandbox,
+    format::VerifiedPackage,
+    model::{DependencyEdge, InstalledRelease, Registration, ReleaseVersion},
+    plan::Baseline,
+    version::Requirement,
+};
 use crate::{Error, Result, identity::IdentityProfile};
 
 // Sandbox pins are a debug-build facility. Fail closed if a release build
@@ -35,16 +41,23 @@ pub(crate) const STORE_OWNER: &str = match option_env!("PISHOO_REGISTRY_OWNER_HA
     None => "ffc3e50e1dfb7baca1cc07a7cbfcf8cb34a9bf5a9c25024fcf9a9786bb230746",
 };
 
+// A second path to a shared dependency still needs the resolved author after
+// the first download has consumed its proof.
+struct Resolution {
+    author: String,
+    proof: Option<Value>,
+}
+
 // Resolve only through the authenticated, pinned store, then verify the canonical release normally.
 async fn resolve_author(
     endpoint: &dhttp::Endpoint,
     name: &str,
     version: &str,
-    resolved: &mut std::collections::HashMap<(String, String), Value>,
+    resolved: &mut std::collections::HashMap<(String, String), Resolution>,
 ) -> Result<String> {
     let key = (name.to_owned(), version.to_owned());
-    if let Some(metadata) = resolved.get(&key) {
-        return Ok(metadata["author"].as_str().unwrap().to_owned());
+    if let Some(resolution) = resolved.get(&key) {
+        return Ok(resolution.author.clone());
     }
     super::valid_id(name)?;
     if !super::release_version(version) {
@@ -74,18 +87,73 @@ async fn resolve_author(
         ));
     }
     let author = author.to_owned();
-    resolved.insert(key, metadata);
+    resolved.insert(
+        key,
+        Resolution {
+            author: author.clone(),
+            proof: Some(metadata),
+        },
+    );
     Ok(author)
 }
 
-// The store supplies proof of a release, never local intent or proof of
-// another generation. Drop compressed transport bytes after verification.
+// Keep only the verified registration for a legacy publisher binding.
 pub(super) struct Release {
-    pub(super) id: String,
     pub(super) package: VerifiedPackage,
-    pub(super) proof: Value,
-    pub(super) previous: Option<Value>,
-    pub(super) requested: bool,
+    pub(super) revocation_list: Option<String>,
+    previous: Option<Registration>,
+    // Explicit roots keep their request order, even when reached first as dependencies.
+    pub(super) request_index: Option<usize>,
+}
+
+impl Release {
+    pub(super) fn new(
+        package: VerifiedPackage,
+        proof: &Value,
+        request_index: Option<usize>,
+    ) -> Self {
+        Self {
+            package,
+            revocation_list: proof
+                .get("revocation_list")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            previous: None,
+            request_index,
+        }
+    }
+
+    pub(super) fn registration(&self) -> &Registration {
+        &self.package.manifest.release
+    }
+
+    pub(super) fn bind_previous(
+        &mut self,
+        installed: &[InstalledRelease],
+        verified: VerifiedPackage,
+    ) -> Result<()> {
+        let conflict = || super::conflict("publisher_ownership_conflict");
+        let [row] = installed else {
+            return Err(conflict());
+        };
+        let old = &row.release;
+        let proof = verified.manifest.release;
+        if proof.id != old.id
+            || proof.version != old.version
+            || old.package_sha256.is_some() && old.package_sha256 != proof.package_sha256
+            || proof.author_owner_hash != self.registration().author_owner_hash
+        {
+            return Err(conflict());
+        }
+        let mut bound = old.clone();
+        bound.author_owner_hash = proof.author_owner_hash;
+        self.previous = Some(bound);
+        Ok(())
+    }
+
+    pub(super) fn previous(&self) -> Option<&Registration> {
+        self.previous.as_ref()
+    }
 }
 
 async fn download_release(
@@ -93,8 +161,8 @@ async fn download_release(
     publisher: &str,
     name: &str,
     version: &str,
-    resolved: Option<&Value>,
-) -> Result<Release> {
+    resolved: Option<Value>,
+) -> Result<(VerifiedPackage, Value)> {
     let id = format!("{publisher}/{name}");
     super::valid_id(&id)?;
     if !super::release_version(version) {
@@ -104,7 +172,7 @@ async fn download_release(
     }
     let path = format!("/store/v1/packages/{id}/versions/{version}");
     let metadata = match resolved {
-        Some(metadata) => metadata.clone(),
+        Some(metadata) => metadata,
         None => serde_json::from_slice(&store_get(endpoint, &path, 8 * 1024 * 1024).await?)
             .map_err(|_| Error::InvalidComponent("invalid store metadata".into()))?,
     };
@@ -122,8 +190,12 @@ async fn download_release(
     }
     // Legacy metadata remains auditable, but its bytes are no longer eligible
     // for new installation. Classify this before Registry rejects the download.
-    let at = publication_time(&metadata)?;
-    super::check_host(metadata.get("pishoo_version"))?;
+    let at = super::signing::verify_receipt(&metadata)?;
+    if let Some(floor) = metadata.get("pishoo_version") {
+        super::check_host(Some(floor.as_str().ok_or_else(|| {
+            Error::InvalidComponent("invalid Pishoo version requirement".into())
+        })?))?;
+    }
     let size = metadata["size"]
         .as_u64()
         .filter(|size| *size > 0 && *size <= 64 * 1024 * 1024)
@@ -132,13 +204,7 @@ async fn download_release(
     // signed source bytes so the authenticated store digest can still be checked.
     let bytes = store_get(endpoint, &download, size as usize).await?;
     let package = verify_release_at(&bytes, &metadata, publisher, name, version, at)?;
-    Ok(Release {
-        id,
-        package,
-        proof: metadata,
-        previous: None,
-        requested: false,
-    })
+    Ok((package, metadata))
 }
 
 #[cfg(test)]
@@ -166,35 +232,38 @@ fn reuse_installed(
     let root = super::identity_lock(profile, rustix::fs::FlockOperation::LockShared)?;
     let mut db = crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut package = match super::registry::package_document(&tx, name) {
+    let mut package = match super::registry::active_release(&tx, name) {
         Ok(package) => package,
         Err(Error::RouteNotFound) => return Ok(None),
         Err(error) => return Err(error),
     };
-    if package["version"] != *version
-        || !package["author"]
-            .as_str()
+    let entry = &package.release;
+    if entry.version.as_str() != version
+        || !entry
+            .author
+            .as_deref()
             .is_some_and(|author| publisher.is_empty() || author == publisher)
-        || !package["package_sha256"].is_string()
-        || !super::ReleaseGraph::installed(&super::registry::catalog(&tx)?.releases).ready(
-            [&package],
+        || entry.package_sha256.is_none()
+        || !super::ReleaseGraph::installed(super::registry::catalog(&tx)?.registrations()).ready(
+            [entry],
             &root,
             sandbox,
         )?
     {
         return Ok(None);
     }
-    if let Some(lib) = sandbox.lib_at(package["id"].as_str().unwrap(), version) {
-        super::describe_api(&mut package, &lib.openapi, false)?;
-    }
-    if package["is_root"] != true {
+    if !package.is_root {
         if tx.execute("UPDATE package SET is_root=1 WHERE name=?1", [name])? != 1 {
             return Err(Error::InvalidConfig("package promotion failed".into()));
         }
-        package["is_root"] = true.into();
+        package.is_root = true;
+    }
+    let mut document = package.document();
+    if let Some(lib) = sandbox.lib_at(&entry.id, version) {
+        super::describe_api(&mut document, &lib.openapi, false)?;
     }
     tx.commit()?;
-    Ok(Some(package))
+    Ok(Some(document))
 }
 
 fn other_publisher(name: &str) -> Error {
@@ -215,15 +284,17 @@ pub(super) async fn install_store_packages(
             "installation requires 1 to 100 roots".into(),
         ));
     }
-    let mut unique = std::collections::BTreeSet::new();
+    let mut targets = std::collections::BTreeMap::new();
     for (_, name, version) in requests {
         super::valid_id(name)?;
-        if !unique.insert(name) {
+        if targets.contains_key(name.as_str()) {
             return Err(Error::BadRequest("duplicate installation root".into()));
         }
-        if !super::release_version(version) {
+        let version = ReleaseVersion::new(version.clone());
+        if version.parsed().is_none() {
             return Err(Error::BadRequest("invalid package version".into()));
         }
+        targets.insert(name.as_str(), version);
     }
     // Match the published offline fast path for both forms of a single
     // target. Never promote one root before a larger batch can commit.
@@ -239,42 +310,42 @@ pub(super) async fn install_store_packages(
             return Ok(Value::Array(vec![package]));
         }
     }
-    let (mut baseline, mut available) = tokio::task::spawn_blocking({
+    let mut baseline = tokio::task::spawn_blocking({
+        let profile = profile.clone();
+        move || Baseline::read(&profile)
+    })
+    .await??;
+    // Check files only for dependencies selected by this request. No file
+    // handles or runtime instances survive a store request.
+    let reusable = async |entry: &Registration| {
         let profile = profile.clone();
         let sandbox = sandbox.clone();
-        move || {
+        let entry = entry.clone();
+        tokio::task::spawn_blocking(move || {
             let guard = sandbox.read().unwrap();
             if guard.tasks.is_closed() {
                 return Err(Error::Denied);
             }
             let root = super::identity_lock(&profile, rustix::fs::FlockOperation::LockShared)?;
-            let baseline = Baseline::read(&profile)?;
-            // Retain no directory handles or instances across network I/O.
-            // An unrelated broken registration must not fail this request.
-            let mut available = std::collections::HashMap::new();
-            for entry in &baseline.installed.releases {
-                let id = entry["id"].as_str().unwrap().to_owned();
-                let version = entry["version"].as_str().unwrap().to_owned();
-                available.insert((id, version), guard.release_ready(&root, entry));
-            }
-            Ok::<_, Error>((baseline, available))
-        }
-    })
-    .await??;
+            guard.release_ready(&root, &entry)
+        })
+        .await?
+    };
     let installed = &baseline.installed;
-    let graph = super::ReleaseGraph::installed(&installed.releases);
+    let graph = super::ReleaseGraph::installed(installed.registrations());
     for (author, name, _) in requests {
         if !author.is_empty()
             && installed
                 .active(name)
-                .is_some_and(|p| p["author"] != *author)
+                .is_some_and(|p| p.author.as_ref() != Some(author))
         {
             return Err(other_publisher(name));
         }
     }
     let mut resolved = std::collections::HashMap::new();
-    let mut roots = Vec::new();
-    for (author, name, version) in requests {
+    let mut roots = std::collections::HashMap::new();
+    let mut pending = Vec::with_capacity(requests.len());
+    for (index, (author, name, version)) in requests.iter().enumerate() {
         let author = if author.is_empty() {
             resolve_author(endpoint, name, version, &mut resolved).await?
         } else {
@@ -282,38 +353,40 @@ pub(super) async fn install_store_packages(
         };
         let id = format!("{author}/{name}");
         super::valid_id(&id)?;
-        roots.push((id, author, name.clone(), version.clone()));
+        roots.insert((id, version.clone()), index);
+        pending.push((author, name.clone(), version.clone()));
     }
-    let mut selected_versions = roots
+    pending.reverse();
+    let mut selected_versions = requests
         .iter()
-        .map(|(_, _, name, version)| (name.clone(), version.clone()))
+        .map(|(_, name, version)| (name.clone(), version.clone()))
         .collect::<std::collections::HashMap<_, _>>();
-    let mut pending = roots
-        .iter()
-        .rev()
-        .map(|(_, author, name, version)| (author.clone(), name.clone(), version.clone()))
-        .collect::<Vec<_>>();
     let mut resources: Vec<Release> = Vec::new();
     let mut visited = std::collections::BTreeSet::new();
     while let Some((publisher, name, version)) = pending.pop() {
         let id = format!("{publisher}/{name}");
-        if !visited.insert((id.clone(), version.clone())) {
+        let key = (id.clone(), version.clone());
+        let request_index = roots.get(&key).copied();
+        if !visited.insert(key) {
             continue;
         }
-        let requested = roots
-            .iter()
-            .any(|(root, _, _, wanted)| root == &id && wanted == &version);
-        let dependencies = if !requested
-            && let Some(entry) = installed.get(&name, &version).filter(|p| p["id"] == id)
-            && available
-                .remove(&(id.clone(), version.clone()))
-                .transpose()?
-                .unwrap_or(false)
+        let dependencies = if request_index.is_none()
+            && let Some(entry) = installed.get(&name, &version).filter(|p| p.id == id)
+            && reusable(entry).await?
         {
             // An available release can still depend on a failed one.
             baseline.reused.insert((name.clone(), version.clone()));
-            &entry["dependencies"]
+            &entry.dependencies
         } else {
+            // A retained dependency doesn't consume a download slot. A broken
+            // one does, and must agree with any other download for that name.
+            if selected_versions
+                .entry(name.clone())
+                .or_insert_with(|| version.clone())
+                != &version
+            {
+                return Err(super::conflict("dependency_version_conflict"));
+            }
             if resources.len() >= 100 {
                 return Err(Error::BadRequest(
                     "installation exceeds 100 packages".into(),
@@ -321,64 +394,53 @@ pub(super) async fn install_store_packages(
             }
             if resources
                 .iter()
-                .any(|other| other.id != id && other.package.manifest["name"] == name)
+                .any(|other| other.registration().id != id && other.registration().name == name)
             {
                 return Err(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "conflicting package authors",
                 )));
             }
-            if installed.active(&name).is_some_and(|p| p["id"] != id) {
+            if installed.active(&name).is_some_and(|p| p.id != id) {
                 return Err(other_publisher(&name));
             }
-            let mut release = download_release(
+            let (package, proof) = download_release(
                 endpoint,
                 &publisher,
                 &name,
                 &version,
                 resolved
-                    .get(&(name.clone(), version.clone()))
-                    .filter(|m| m["author"] == publisher),
+                    .get_mut(&(name.clone(), version.clone()))
+                    .filter(|r| r.author == publisher)
+                    .and_then(|r| r.proof.take()),
             )
             .await?;
-            release.requested = requested;
-            if let Some(current) = installed.active(&name).filter(|p| p["id"] == id)
-                && current["author_owner_hash"].is_null()
+            let mut release = Release::new(package, &proof, request_index);
+            if let Some(current) = installed.active(&name).filter(|p| p.id == id)
+                && current.author_owner_hash.is_none()
             {
-                let old_version = current["version"]
-                    .as_str()
-                    .ok_or_else(|| super::conflict("publisher_ownership_conflict"))?;
-                let previous = download_release(endpoint, &publisher, &name, old_version, None)
-                    .await
-                    .map_err(|e| match e {
-                        Error::SigningStatusUnavailable => e,
-                        _ => super::conflict("publisher_ownership_conflict"),
-                    })?;
-                release.previous = Some(previous.proof);
+                let old_version = current.version.as_str();
+                let (previous, _) =
+                    download_release(endpoint, &publisher, &name, old_version, None)
+                        .await
+                        .map_err(|e| match e {
+                            Error::SigningStatusUnavailable => e,
+                            _ => super::conflict("publisher_ownership_conflict"),
+                        })?;
+                release.bind_previous(installed.versions(&name), previous)?;
             }
             resources.push(release);
-            &resources.last().unwrap().package.manifest["dependencies"]
+            &resources.last().unwrap().registration().dependencies
         };
-        for dep in dependencies.as_array().unwrap() {
-            let name = dep["name"].as_str().unwrap();
-            let raw = dep["version"].as_str().unwrap();
-            let selected = roots.iter().find(|(_, _, candidate, _)| candidate == name);
-            let req = super::version::Requirement::dependency(raw)
+        for dep in dependencies {
+            let name = dep.name.as_str();
+            let req = dep
+                .requirement()
                 .ok_or_else(|| super::conflict("dependency_version_conflict"))?;
-            let current = if baseline.multi {
-                graph.matching(name, &req)
-            } else {
-                installed.active(name)
-            };
-            let installed = current.and_then(|p| p["version"].as_str());
-            let target = selected.map(|(_, _, _, v)| v.as_str());
-            let version = match (baseline.multi, installed) {
-                (true, Some(local)) => target
-                    .filter(|v| req.matches(v) && super::release(v) > super::release(local))
-                    .unwrap_or(local),
-                _ => resolve_requirement(raw, target, installed)?,
-            };
-            if !(baseline.multi && installed == Some(version))
+            let current = graph.matching(name, req);
+            let installed = current.map(|p| &p.version);
+            let version = resolve_requirement(dep, targets.get(name), installed)?;
+            if !installed.is_some_and(|v| v.as_str() == version)
                 && selected_versions
                     .entry(name.to_owned())
                     .or_insert_with(|| version.to_owned())
@@ -387,9 +449,12 @@ pub(super) async fn install_store_packages(
             {
                 return Err(super::conflict("dependency_version_conflict"));
             }
-            let known = dep["author"]
-                .as_str()
-                .or_else(|| current.filter(|p| p["version"] == version)?["author"].as_str());
+            let known = dep.author.as_deref().or_else(|| {
+                current
+                    .filter(|p| p.version.as_str() == version)?
+                    .author
+                    .as_deref()
+            });
             let author = match known {
                 Some(author) => author.to_owned(),
                 None => resolve_author(endpoint, name, version, &mut resolved).await?,
@@ -404,23 +469,20 @@ pub(super) async fn install_store_packages(
     tokio::task::spawn_blocking(move || {
         let compiled = super::install::compile_releases(&runtime, &profile, &mut resources)?;
         // Build the complete response before switching durable/runtime state.
-        let result = roots
-            .iter()
-            .map(|(id, _, _, version)| {
-                let release = resources
-                    .iter()
-                    .find(|r| r.id == *id && r.package.manifest["version"] == *version)
-                    .ok_or_else(|| Error::InvalidConfig("missing requested release".into()))?;
-                super::release_response(
-                    release.package.manifest.clone(),
-                    compiled.components.get(id).map(|lib| &lib.openapi),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut sandbox = sandbox.write().unwrap();
-        if sandbox.tasks.is_closed() {
-            return Err(Error::Denied);
+        let mut result = std::collections::BTreeMap::new();
+        for release in &resources {
+            if let Some(index) = release.request_index {
+                let api = compiled
+                    .components
+                    .get(&release.registration().id)
+                    .map(|lib| &lib.openapi);
+                result.insert(
+                    index,
+                    super::release_response(release.package.manifest.document(), api)?,
+                );
+            }
         }
+        let mut sandbox = sandbox.write().unwrap();
         super::install::install_precompiled(
             &profile,
             &resources,
@@ -428,7 +490,7 @@ pub(super) async fn install_store_packages(
             &mut sandbox,
             &baseline,
         )?;
-        Ok(Value::Array(result))
+        Ok(Value::Array(result.into_values().collect()))
     })
     .await?
 }
@@ -436,22 +498,29 @@ pub(super) async fn install_store_packages(
 // A range is never a Registry path. Only the caller's explicit targets and
 // installed releases are candidates. Exact edges retain historical resolution.
 fn resolve_requirement<'a>(
-    raw: &'a str,
-    target: Option<&'a str>,
-    installed: Option<&'a str>,
+    edge: &'a DependencyEdge,
+    target: Option<&'a ReleaseVersion>,
+    installed: Option<&'a ReleaseVersion>,
 ) -> Result<&'a str> {
     let conflict = || super::conflict("dependency_version_conflict");
-    let requirement = super::version::Requirement::dependency(raw).ok_or_else(conflict)?;
-    let version = match (target, &requirement) {
+    let requirement = edge.requirement().ok_or_else(conflict)?;
+    let matches = |v: &ReleaseVersion| v.parsed().is_some_and(|parsed| requirement.accepts(parsed));
+    // The graph supplies only matching installed releases.
+    if let Some(local) = installed {
+        return Ok(target
+            .filter(|v| matches(v) && v.parsed() > local.parsed())
+            .unwrap_or(local)
+            .as_str());
+    }
+    let version = match (target, requirement) {
         (Some(target), _) => target,
-        (None, super::version::Requirement::Exact(_)) => {
-            return Ok(raw.strip_prefix('=').unwrap_or(raw));
+        (None, Requirement::Exact(_)) => {
+            return Ok(edge.version().strip_prefix('=').unwrap_or(edge.version()));
         }
-        (None, _) => installed.ok_or_else(|| super::conflict("dependency_unavailable"))?,
+        (None, _) => return Err(super::conflict("dependency_unavailable")),
     };
-    requirement
-        .matches(version)
-        .then_some(version)
+    matches(version)
+        .then_some(version.as_str())
         .ok_or_else(conflict)
 }
 
@@ -530,25 +599,6 @@ async fn store_get(endpoint: &dhttp::Endpoint, path: &str, limit: usize) -> Resu
     .map_err(|_| Error::SigningStatusUnavailable)?
 }
 
-fn publication_time(metadata: &Value) -> Result<i64> {
-    let signature = &metadata["signature"];
-    let invalid = || {
-        super::signing::policy(
-            "package_policy_upgrade_required",
-            http::StatusCode::UNPROCESSABLE_ENTITY,
-        )
-    };
-    let at = signature["verified_at"]
-        .as_i64()
-        .filter(|at| *at > 0 && *at <= chrono::Utc::now().timestamp())
-        .ok_or_else(invalid)?;
-    if signature["purpose"] != "code_signing" {
-        return Err(invalid());
-    }
-    super::signing::verify_receipt(metadata, at)?;
-    Ok(at)
-}
-
 #[cfg(test)]
 pub(super) fn verify_release(
     bytes: &[u8],
@@ -563,7 +613,7 @@ pub(super) fn verify_release(
         publisher,
         name,
         version,
-        publication_time(metadata)?,
+        super::signing::verify_receipt(metadata)?,
     )
 }
 
@@ -582,48 +632,47 @@ fn verify_release_at(
         return Err(invalid("store package digest or size mismatch"));
     }
     let signature = &metadata["signature"];
-    let package = super::format::read_package_at(bytes, at)?;
-    super::check_host(package.manifest.get("pishoo_version"))?;
+    let mut package = super::format::read_package_at(bytes, at)?;
+    super::check_host(package.manifest.release.display.pishoo_version.as_deref())?;
     let facts = &package.facts;
-    for key in ["leaf_fingerprint_sha256", "issuer_id", "ski"] {
-        if signature[key] != facts[key] {
-            return Err(invalid(
-                "publication signature differs from package certificate",
-            ));
-        }
-    }
-    if signature["serial_number"]
-        .as_str()
-        .map(|s| s.trim_start_matches('0').to_ascii_lowercase())
-        != facts["serial_number"]
-            .as_str()
-            .map(|s| s.trim_start_matches('0').to_ascii_lowercase())
+    if signature["leaf_fingerprint_sha256"] != facts.leaf_fingerprint_sha256
+        || signature["issuer_id"] != facts.issuer_id
+        || signature["ski"] != facts.ski
     {
+        return Err(invalid(
+            "publication signature differs from package certificate",
+        ));
+    }
+    if signature["serial_number"].as_str().is_none_or(|s| {
+        !s.trim_start_matches('0')
+            .eq_ignore_ascii_case(facts.serial_number.trim_start_matches('0'))
+    }) {
         return Err(invalid(
             "publication serial differs from package certificate",
         ));
     }
-    let document = &package.manifest;
+    let document = &package.manifest.release;
     let envelope = super::format::waz_signature(&package.files)
         .map_err(|_| invalid("invalid signature envelope"))?;
     if metadata["id"] != format!("{publisher}/{name}")
         || metadata["name"] != name
         || metadata["version"] != version
-        || document["author"] != publisher
-        || metadata.get("pishoo_version") != document.get("pishoo_version")
+        || document.author.as_deref() != Some(publisher)
+        || metadata.get("pishoo_version").is_some() != document.display.pishoo_version.is_some()
+        || metadata["pishoo_version"].as_str() != document.display.pishoo_version.as_deref()
         || metadata["author"] != publisher
-        || document["name"] != name
-        || document["version"] != version
-        || metadata["dependencies"] != document["dependencies"]
-        || ["title", "description", "changelog"]
-            .iter()
-            .any(|key| metadata[*key] != document[*key])
+        || document.name != name
+        || document.version.as_str() != version
+        || metadata["dependencies"] != serde_json::json!(document.dependencies)
+        || metadata["title"].as_str() != document.display.title.as_deref()
+        || metadata["description"].as_str() != document.display.description.as_deref()
+        || metadata["changelog"] != package.manifest.changelog
         || metadata
             .get("entry")
-            .is_some_and(|entry| Some(entry) != document.get("entry"))
+            .is_some_and(|entry| !document.has_app || entry != "/")
         || metadata
             .get("license")
-            .is_some_and(|license| Some(license) != document.get("license"))
+            .is_some_and(|license| license.as_str() != document.display.license.as_deref())
     {
         return Err(invalid(
             "store metadata differs from signed package manifest",
@@ -634,11 +683,12 @@ fn verify_release_at(
             "signer certificates differ from the authenticated store proof",
         ));
     }
-    if metadata["author_owner_hash"] != facts["author_owner_hash"] {
+    if metadata["author_owner_hash"] != facts.author_owner_hash {
         return Err(invalid(
             "publisher owner_hash differs from the authenticated store proof",
         ));
     }
+    package.manifest.release.package_sha256 = Some(digest);
     Ok(package)
 }
 

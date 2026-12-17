@@ -36,10 +36,13 @@ pub fn configure(
     mode: Option<&str>,
     initialize: bool,
 ) -> Result<serde_json::Value> {
+    if mode.is_none()
+        && let Some(listen) = setup::legacy_listen(profile)?
+    {
+        return Ok(serde_json::json!({"listen": listen}));
+    }
     if initialize {
-        setup::initialize(profile, true)?;
-        let mut db = setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        setup::read_server_config(&mut db)?;
+        setup::initialize_config(profile)?;
     }
     setup::config_database(
         profile,

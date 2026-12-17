@@ -1,17 +1,28 @@
 use super::*;
-use serde_json::json;
 
-fn constraints(raw: &str) -> Option<Requirement> {
-    Requirement::dependency(raw)
-        .or_else(|| semver::VersionReq::parse(raw).ok().map(Requirement::Range))
+fn package(name: &str, version: &str, dependencies: &[(&str, &str)]) -> Registration {
+    let mut row = Registration::new(
+        name.into(),
+        Some("alice.dhttp.net".into()),
+        version.into(),
+        true,
+        false,
+    );
+    row.author_owner_hash = Some("a".repeat(64));
+    row.dependencies = dependencies
+        .iter()
+        .map(|(name, version)| DependencyEdge::new((*name).into(), None, (*version).into()))
+        .collect();
+    row
 }
 
-fn package(name: &str, version: &str, dependencies: &[(&str, &str)]) -> Value {
-    let dependencies = dependencies
-        .iter()
-        .map(|(name, version)| json!({"name":name,"version":version}))
-        .collect::<Vec<_>>();
-    json!({"name":name,"version":version,"author":"alice.dhttp.net","author_owner_hash":"a".repeat(64),"dependencies":dependencies})
+fn installed(release: Registration) -> InstalledRelease {
+    InstalledRelease {
+        release,
+        is_root: false,
+        installed_at: 1,
+        upgraded_at: 1,
+    }
 }
 
 #[test]
@@ -25,15 +36,15 @@ fn retained_callers_keep_distinct_edges_when_an_upgrade_stops_halfway() {
         package("c", "0.5.0", &[]),
         package("c", "0.6.0", &[]),
     ];
-    check_set(&set, constraints).unwrap();
-    let next = package("a", "0.9.0", &[("b", ">=0.5.0, <0.9.0")]);
-    assert!(check_set(set.iter().chain([&next]), constraints).is_err());
+    check_set(&set).unwrap();
+    let next = package("a", "0.9.0", &[("b", "^0.5.0")]);
+    assert!(check_set(set.iter().chain([&next])).is_err());
     set.push(package("b", "0.5.0", &[("c", "0.6.0")]));
     set.push(next);
     set.reverse();
-    check_set(&set, constraints).unwrap();
-    set.retain(|p| p["name"] != "c" || p["version"] != "0.4.0");
-    assert!(check_set(&set, constraints).is_err());
+    check_set(&set).unwrap();
+    set.retain(|p| p.name != "c" || p.version.as_str() != "0.4.0");
+    assert!(check_set(&set).is_err());
 }
 
 #[test]
@@ -43,28 +54,35 @@ fn published_graph_preserves_exact_edges_and_checks_all_unchanged_callers() {
         .map(|i| package(&format!("client{i}"), "1.0.0", &[("service", "0.4.10")]))
         .collect::<Vec<_>>();
     installed.push(provider.clone());
-    validate(&installed, [], false).unwrap();
+    validate(&installed, []).unwrap();
     for expression in ["0.4", "^0.4.9", "=0.4.10", "*"] {
         let client = package("client", "1.0.0", &[("service", expression)]);
-        check_set([&provider, &client], constraints).unwrap();
+        let range = Requirement::Range(semver::VersionReq::parse(expression).unwrap());
+        assert!(
+            ReleaseGraph::installed([&provider])
+                .matching("service", &range)
+                .is_some()
+        );
         assert_eq!(
-            validate(&installed, [&client], false).is_ok(),
+            validate(&installed, [&client]).is_ok(),
             matches!(expression, "^0.4.9" | "=0.4.10")
         );
     }
-    installed[129]["dependencies"][0]["version"] = "0.4.9".into();
-    assert!(validate(&installed, [&provider], false).is_err());
-    assert!(validate(&[], [&provider, &provider], false).is_err());
+    installed[129].dependencies[0] = DependencyEdge::new("service".into(), None, "0.4.9".into());
+    assert!(validate(&installed, [&provider]).is_err());
+    assert!(validate([], [&provider, &provider]).is_err());
 }
 
 #[test]
 fn simultaneous_versions_require_one_verified_publisher_and_unique_release_keys() {
     let old = package("service", "0.3.9", &[]);
-    for key in ["author", "author_owner_hash"] {
-        let mut next = package("service", "0.3.10", &[]);
-        next[key] = "other".into();
+    let mut other_author = package("service", "0.3.10", &[]);
+    other_author.author = Some("other.dhttp.net".into());
+    let mut other_owner = package("service", "0.3.10", &[]);
+    other_owner.author_owner_hash = Some("other".into());
+    for next in [other_author, other_owner] {
         assert!(matches!(
-            check_set([&old, &next], constraints),
+            check_set([&old, &next]),
             Err(Error::PackagePolicy {
                 code: "publisher_ownership_conflict",
                 ..
@@ -72,7 +90,7 @@ fn simultaneous_versions_require_one_verified_publisher_and_unique_release_keys(
         ));
     }
     assert!(matches!(
-        check_set([&old, &old], constraints),
+        check_set([&old, &old]),
         Err(Error::PackagePolicy {
             code: "package_version_conflict",
             ..
@@ -82,28 +100,30 @@ fn simultaneous_versions_require_one_verified_publisher_and_unique_release_keys(
 
 #[test]
 fn recheck_distinguishes_rebound_publishers_and_dependencies_from_root_promotion() {
-    let catalog = |mut releases: Vec<Value>| {
-        releases.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let catalog = |mut releases: Vec<InstalledRelease>| {
+        releases.sort_by(|a, b| a.release.name.cmp(&b.release.name));
         Catalog {
             releases,
             defaults: BTreeMap::from([("provider".into(), "0.3.9".into())]),
         }
     };
-    let original = package("provider", "0.3.9", &[]);
+    let original = installed(package("provider", "0.3.9", &[]));
     let mut baseline = Baseline {
-        multi: false,
         installed: catalog(vec![original.clone()]),
         reused: BTreeSet::from([("provider".into(), "0.3.9".into())]),
     };
     let mut now = original.clone();
-    now["is_root"] = true.into();
+    now.is_root = true;
     baseline
         .recheck(
-            &catalog(vec![now.clone(), package("unrelated", "1.0.0", &[])]),
+            &catalog(vec![
+                now.clone(),
+                installed(package("unrelated", "1.0.0", &[])),
+            ]),
             ["new"].into_iter(),
         )
         .unwrap();
-    now["author_owner_hash"] = "b".repeat(64).into();
+    now.release.author_owner_hash = Some("b".repeat(64));
     assert!(matches!(
         baseline.recheck(&catalog(vec![now]), ["new"].into_iter()),
         Err(Error::PackagePolicy {
@@ -111,7 +131,7 @@ fn recheck_distinguishes_rebound_publishers_and_dependencies_from_root_promotion
             ..
         })
     ));
-    baseline.installed.releases[0]["package_sha256"] = "a".repeat(64).into();
+    baseline.installed.releases[0].release.package_sha256 = Some("a".repeat(64));
     assert!(matches!(
         baseline.recheck(&catalog(vec![original]), ["new"].into_iter()),
         Err(Error::PackagePolicy {
@@ -123,14 +143,13 @@ fn recheck_distinguishes_rebound_publishers_and_dependencies_from_root_promotion
 
 #[test]
 fn recheck_detects_a_default_change_even_without_any_row_change() {
-    let entries = vec![package("b", "0.3.10", &[]), package("b", "0.3.9", &[])];
+    let entries = [package("b", "0.3.10", &[]), package("b", "0.3.9", &[])];
     let snapshot = |v: &str| Catalog {
         defaults: BTreeMap::from([("b".into(), v.into())]),
-        releases: entries.clone(),
+        releases: entries.iter().cloned().map(installed).collect(),
     };
     let baseline = Baseline {
         installed: snapshot("0.3.9"),
-        multi: true,
         reused: BTreeSet::new(),
     };
     baseline
@@ -153,29 +172,44 @@ fn numeric_selection_is_independent_of_storage_order_and_publisher_bound() {
         package("b", "0.4.0", &[]),
     ];
     let graph = ReleaseGraph::installed(&rows);
-    let mut edge = json!({"name":"b","author":"alice.dhttp.net","version":"^0.3.8"});
-    assert_eq!(graph.provider(&edge).unwrap()["version"], "0.3.10");
-    edge["version"] = "0.3.9".into();
-    assert_eq!(graph.provider(&edge).unwrap()["version"], "0.3.9");
-    edge["author"] = "other.dhttp.net".into();
+    let edge = DependencyEdge::new("b".into(), rows[0].author.clone(), "^0.3.8".into());
+    assert_eq!(graph.provider(&edge).unwrap().version.as_str(), "0.3.10");
+    let mut edge = DependencyEdge::new("b".into(), rows[0].author.clone(), "0.3.9".into());
+    assert_eq!(graph.provider(&edge).unwrap().version.as_str(), "0.3.9");
+    edge.author = Some("other.dhttp.net".into());
     assert!(graph.provider(&edge).is_none());
 }
 
 #[test]
-fn the_same_upgrade_replaces_a_v4_pin_but_preserves_it_on_v5() {
+fn upgrading_a_provider_preserves_the_pinned_release() {
     let installed = [
         package("client", "1.0.0", &[("provider", "0.3.9")]),
         package("provider", "0.3.9", &[]),
     ];
     let mut target = package("provider", "0.3.10", &[]);
-    assert!(validate(&installed, [&target], false).is_err());
-    validate(&installed, [&target], true).unwrap();
-    target["author_owner_hash"] = "b".repeat(64).into();
+    validate(&installed, [&target]).unwrap();
+    target.author_owner_hash = Some("b".repeat(64));
     assert!(matches!(
-        validate(&installed, [&target], true),
+        validate(&installed, [&target]),
         Err(Error::PackagePolicy {
             code: "publisher_ownership_conflict",
             ..
         })
     ));
+}
+
+#[test]
+fn recheck_ignores_root_promotion_but_detects_registration_changes() {
+    let original = installed(package("notes", "1.0.0", &[]));
+    let mut next = original.clone();
+    next.is_root = true;
+    assert!(same_registration(&original, &next));
+    next.release.display.title = Some("New title".into());
+    assert!(!same_registration(&original, &next));
+    next = original.clone();
+    next.upgraded_at += 1;
+    assert!(!same_registration(&original, &next));
+    next = original.clone();
+    next.release.display.pishoo_version = Some("0.9.0".into());
+    assert!(!same_registration(&original, &next));
 }

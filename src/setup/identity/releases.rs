@@ -1,23 +1,37 @@
 //! v4 -> v5. The caller holds the identity lock and a single write transaction.
-use super::{Connection, Error, Result, schema_version};
+use super::{Connection, Error, Result};
+use rusqlite::Transaction;
 
 fn invalid() -> Error {
     Error::InvalidConfig("unrecognized or inconsistent package schema".into())
 }
 
 fn objects(db: &Connection) -> Result<Vec<(String, String, String)>> {
-    let mut query=db.prepare("SELECT type,name,tbl_name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name")?;
+    let mut query = db.prepare(
+        "SELECT type,name,tbl_name FROM sqlite_schema
+         WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name",
+    )?;
     Ok(query
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub(super) fn upgrade(db: &Connection) -> Result<()> {
+pub(super) fn upgrade(db: &Transaction<'_>) -> Result<()> {
     let expected = Connection::open_in_memory()?;
     access_control::init_schema(&expected)?;
     expected.execute_batch(include_str!("../sql/identity.sql"))?;
-    if db.is_autocommit() || schema_version(db)?!=4 || objects(db)?!=objects(&expected)?
-        || db.query_row("SELECT NOT (SELECT foreign_keys FROM pragma_foreign_keys) OR EXISTS(SELECT 1 FROM pragma_foreign_key_check) OR EXISTS(SELECT 1 FROM sqlite_temp_schema) OR EXISTS(SELECT 1 FROM sqlite_schema, pragma_foreign_key_list(sqlite_schema.name) fk WHERE sqlite_schema.type='table' AND sqlite_schema.name!='package_dependency' AND fk.\"table\" IN ('package','package_dependency'))", [], |r|r.get::<_,bool>(0))? {
+    expected.execute_batch(include_str!("../sql/migrations/v4_package.sql"))?;
+    // The caller owns a fresh connection with foreign keys enabled. Reject
+    // unknown objects and references that could cascade when dropping v4.
+    if objects(db)? != objects(&expected)?
+        || db
+            .prepare(
+                r#"SELECT 1 FROM sqlite_schema s, pragma_foreign_key_list(s.name) fk
+               WHERE s.type='table' AND s.name!='package_dependency'
+               AND fk."table" IN ('package','package_dependency')"#,
+            )?
+            .exists([])?
+    {
         return Err(invalid());
     }
     for table in ["package", "package_dependency"] {
@@ -35,7 +49,14 @@ pub(super) fn upgrade(db: &Connection) -> Result<()> {
             return Err(invalid());
         }
     }
+    db.execute_batch(
+        "ALTER TABLE package RENAME TO old_package;
+         ALTER TABLE package_dependency RENAME TO old_dependency;",
+    )?;
+    db.execute_batch(include_str!("../sql/package.sql"))?;
     db.execute_batch(include_str!("../sql/migrations/v5_package_releases.sql"))?;
+    // Primary keys make both projections unique. Equal counts and no
+    // missing source row establish equality in both directions.
     for (old, projection) in [
         (
             "old_package",
@@ -49,18 +70,17 @@ pub(super) fn upgrade(db: &Connection) -> Result<()> {
         let query = format!(
             "WITH copied AS ({projection}) SELECT
             (SELECT count(*) FROM {old})=(SELECT count(*) FROM copied)
-            AND NOT EXISTS(SELECT * FROM {old} EXCEPT SELECT * FROM copied)
-            AND NOT EXISTS(SELECT * FROM copied EXCEPT SELECT * FROM {old})"
+            AND NOT EXISTS(SELECT * FROM {old} EXCEPT SELECT * FROM copied)"
         );
         if !db.query_row(&query, [], |r| r.get::<_, bool>(0))? {
             return Err(invalid());
         }
     }
     db.execute_batch("DROP TABLE old_dependency; DROP TABLE old_package;")?;
-    db.pragma_update(None, "user_version", 5)?;
     crate::package::checked_documents(db)?;
-    if db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check) OR (SELECT count(*) FROM package)!=(SELECT count(*) FROM package_release)",[],|r|r.get::<_,bool>(0))?
-        || db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0))?!="ok" {
+    if db.prepare("PRAGMA foreign_key_check")?.exists([])?
+        || db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
+    {
         return Err(invalid());
     }
     Ok(())

@@ -2023,12 +2023,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "imagesize"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e54e57b4c48b40f7aec75635392b12b3421fa26fe8b4332e63138ed278459c"
-
-[[package]]
 name = "indexmap"
 version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2112,6 +2106,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52f5385394064fa2c886205dba02598013ce83d3e92d33dbdc0c52fe0e7bf4fc"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "jade-waz"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "dhttp-identity",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "semver",
+ "serde_json",
+ "sha2 0.10.9",
+ "toml 0.9.12+spec-1.1.0",
+ "url",
+ "x509-parser",
+ "zip",
 ]
 
 [[package]]
@@ -2731,7 +2742,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
- "imagesize",
+ "jade-waz",
  "mime_guess",
  "oas3",
  "percent-encoding",

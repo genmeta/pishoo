@@ -104,10 +104,13 @@ async fn released_profile_gets_select_the_standard_provider_only_with_compat_wir
             assert_eq!(selection.path, path);
         }
         #[cfg(not(feature = "compat-wire"))]
-        assert!(matches!(selected, Err(Error::RouteNotFound)));
+        assert!(matches!(
+            selected,
+            Err(LibraryRejection::Other(Error::RouteNotFound))
+        ));
         assert!(matches!(
             select_library(&sandbox, &request(Method::PATCH, &target)),
-            Err(Error::RouteNotFound)
+            Err(LibraryRejection::Other(Error::RouteNotFound))
         ));
     }
 }
@@ -221,7 +224,7 @@ async fn only_standard_publisher_uses_std_and_other_paths_remain_inside_the_pack
         r#"{"/std/xxxx":{"post":{}},"/message":{"post":{}}}"#,
     );
     sandbox.insert_lib("std.dhttp.net/message".into(), standard);
-    sandbox.insert_lib("alice.dhttp.net/journal".into(), ordinary);
+    sandbox.insert_lib("alice.dhttp.net/notebook".into(), ordinary);
     let router = api_router(&sandbox, crate::test_support::identity::endpoint("alice"));
     assert_eq!(
         status(&router, Method::POST, "/std/comm/message").await,
@@ -232,9 +235,9 @@ async fn only_standard_publisher_uses_std_and_other_paths_remain_inside_the_pack
         StatusCode::METHOD_NOT_ALLOWED
     );
     for path in [
-        "/journal/missing",
-        "/journal/message",
-        "/journal/std/xxxx?value=a%2Fb",
+        "/notebook/missing",
+        "/notebook/message",
+        "/notebook/std/xxxx?value=a%2Fb",
     ] {
         assert_eq!(
             status(&router, Method::POST, path).await,
@@ -254,8 +257,8 @@ async fn only_standard_publisher_uses_std_and_other_paths_remain_inside_the_pack
         "/std/comm/voip",
         "/std/comm/group",
         "/std/xxxx",
-        "/std/journal/std/xxxx",
-        "/journalish/std/xxxx",
+        "/std/notebook/std/xxxx",
+        "/notebookish/std/xxxx",
         "/message/message",
         "/std/comm/message-other",
         "/std/comm/message-other/deep",
@@ -333,12 +336,8 @@ async fn exact_then_narrower_paths_determine_allow_even_when_a_broader_path_acce
         let response = router.clone().oneshot(request(method, path)).await.unwrap();
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
         assert_eq!(response.headers()[http::header::ALLOW], allow);
-        if cfg!(feature = "multi-version") {
-            assert!(!response.headers().contains_key("version"));
-            assert!(!response.headers().contains_key("pishoo-package-version"));
-        } else {
-            assert_eq!(response.headers()["pishoo-package-version"], "1.0.0");
-        }
+        assert!(!response.headers().contains_key("version"));
+        assert!(!response.headers().contains_key("pishoo-package-version"));
     }
     assert!(sandbox.tasks.is_empty());
 }
