@@ -134,8 +134,8 @@ for each identity; it preserves the normal ACL and dependency rules.
 Package installation and upgrades require the registry's `author` / `.waz` protocol.
 Deploy the compatible registry and publish the application releases before upgrading
 through Workspace. The requested package and dependencies that need updating are
-validated and committed together. WAZ v2 dependency versions can use a bare
-triple or `=` for an exact pin, or `^` for a compatible range. A range can use
+validated and committed together. WAZ v2 dependencies and host requirements use Cargo version requirements.
+A bare `1.2.3` permits compatible releases. Use `=1.2.3` to pin a release. A range can use
 an installed release or a concrete target in the same batch. If neither
 satisfies the requirement, installation stops. Requests, downloads and
 responses use concrete versions. Matching loaded dependencies are reused. Conflicts with other installed applications
@@ -271,7 +271,7 @@ A `.waz` (Wasm Archive Zip) is a standard ZIP archive. WAZ v2 stores the signed 
 
 Requests use `/app/<name>/` for the active frontend and the existing business API paths for Lib execution. Standard APIs are dispatched through the selected Lib's embedded OpenAPI paths after removing `/std`. Local WASI HTTP requests are constrained by the caller’s declared dependencies. Compiled resources are indexed by complete package identity and version.
 
-All builds accept `Accept-Versions` and report the executing Lib release in `Version`. The default [compat-wire adapter](src/routes/lib_version/compat_wire.rs) also accepts the legacy exact pin `Pishoo-Package-Version` and echoes the same release. With `--no-default-features`, the host rejects legacy pins before execution.
+Lib calls use one Cargo requirement in `Accept-Versions`. All comma-separated comparisons must match. The response reports the executing release in `Version`. The default [compat-wire adapter](src/routes/lib_version/compat_wire.rs) also accepts the legacy exact pin `Pishoo-Package-Version` and echoes the same release. With `--no-default-features`, the host rejects legacy pins before execution.
 
 Native management v1 negotiates independently of Lib selection. A successful package list advertises both `accept-versions` and `package-releases` in `Pishoo-Capabilities`.
 

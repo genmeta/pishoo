@@ -40,11 +40,18 @@ async fn range_bound_callers_must_still_honor_an_explicit_request_pin() {
         query.extensions_mut().insert(caller.clone());
         select_library(&sandbox, &query).map(|selection| selection.lib)
     };
-    for pin in [None, Some("0.3.9")] {
+    for pin in [
+        None,
+        Some("0.3.9"),
+        Some("0.3.8"),
+        Some("^0.3.8"),
+        Some("~0.3.8"),
+        Some(">=0.3.8, <0.4.0"),
+    ] {
         assert!(Arc::ptr_eq(&active, &select(pin).unwrap()));
     }
     assert!(matches!(
-        select(Some("0.3.8")),
+        select(Some("=0.3.8")),
         Err(LibraryRejection::Unavailable(_))
     ));
     assert!(matches!(
@@ -52,7 +59,7 @@ async fn range_bound_callers_must_still_honor_an_explicit_request_pin() {
         Err(LibraryRejection::DependencyConflict(versions)) if versions.len() == 1 && versions[0].to_string() == "0.3.9"
     ));
     assert!(matches!(
-        select(Some("^0.3.8")),
+        select(Some("0.3 || 0.4")),
         Err(LibraryRejection::Other(Error::PackagePolicy {
             code: "invalid_package_version",
             ..
@@ -259,7 +266,7 @@ async fn negotiation_miss_reports_only_routable_versions_for_this_operation() {
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"],
         "package_version_unavailable"
     );
-    for (input, status) in [("0.*", 400), ("0.5.1", 405), ("0.5.3", 503)] {
+    for (input, status) in [("0.*.*.*", 400), ("=0.5.1", 405), ("=0.5.3", 503)] {
         let response = router.clone().oneshot(query(input)).await.unwrap();
         assert_eq!(response.status(), status);
         assert!(!response.headers().contains_key("supported-versions"));
@@ -367,7 +374,11 @@ async fn version_choice_uses_the_callers_edge_and_numeric_patch_order() {
     for (headers, source, expected) in [
         (vec!["0.4"], None, 1),
         (vec!["0.4.9,0.4.10"], None, 1),
-        (vec!["0.4,0.5"], Some(&caller), 1),
+        (vec![">=0.4.9, <0.5"], Some(&caller), 1),
+        (vec!["=0.4.9"], None, 0),
+        (vec!["0.4.9"], None, 1),
+        (vec!["~0.4.9"], None, 1),
+        (vec!["*"], None, 2),
         (vec![], Some(&caller), 1),
         (vec!["0.4"], Some(&retained[0]), 0),
         (vec![], None, 2),
@@ -381,7 +392,7 @@ async fn version_choice_uses_the_callers_edge_and_numeric_patch_order() {
         vec!["0.4", "0.5"],
         vec!["0.4,"],
         vec!["0.04"],
-        vec!["^0.4.9"],
+        vec!["0.4 || 0.5"],
         vec![""],
     ] {
         assert!(matches!(
@@ -392,7 +403,11 @@ async fn version_choice_uses_the_callers_edge_and_numeric_patch_order() {
             }))
         ));
     }
-    for headers in [["0.5"], ["0.4.8"]] {
+    assert!(matches!(
+        select(&["0.4, 0.5"], None),
+        Err(LibraryRejection::Unavailable(_))
+    ));
+    for headers in [["0.5"], ["=0.4.8"], ["0.4, 0.5"], ["<0.4.9"]] {
         assert!(matches!(
             select(&headers, Some(&caller)),
             Err(LibraryRejection::DependencyConflict(_))
@@ -450,7 +465,7 @@ fn explicit_legacy_pin_never_falls_through_to_the_default() {
     }
     if cfg!(feature = "compat-wire") {
         assert_eq!(select(&["0.3.9"], None).unwrap(), "0.3.9");
-        assert_eq!(select(&["0.3.9"], Some("0.3,0.4")).unwrap(), "0.3.9");
+        assert_eq!(select(&["0.3.9"], Some(">=0.3, <0.4")).unwrap(), "0.3.9");
         assert!(matches!(
             select(&["0.3.8"], Some("0.3")),
             Err(LibraryRejection::Unavailable(_))
@@ -495,7 +510,8 @@ fn declared_failed_lib_distinguishes_a_missing_version_from_a_failed_selection()
             .into_response()
             .status()
     };
-    assert_eq!(code(&sandbox, Some("0.3.8")), 406);
+    assert_eq!(code(&sandbox, Some("=0.3.8")), 406);
+    assert_eq!(code(&sandbox, Some("0.3.8")), 503);
     assert_eq!(code(&sandbox, None), 503);
     assert_eq!(code(&sandbox, Some("0.3.9")), 503);
     sandbox.put(id, "0.3.9", "0.3.9", failed(Vec::new()));

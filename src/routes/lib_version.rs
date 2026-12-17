@@ -2,7 +2,8 @@
 use super::{ACCEPT_VERSIONS, SUPPORTED_VERSIONS};
 use crate::{Error, Result};
 use http::{HeaderMap, HeaderValue, StatusCode, header::VARY};
-use semver::Version;
+use jade_waz::version::Requirement;
+use semver::{Version, VersionReq};
 
 mod compat_wire;
 
@@ -112,50 +113,10 @@ pub(crate) fn response(
     response
 }
 
-// Short forms are only meaningful in the request header. WAZ requirements
-// are still parsed by package::version.
-#[derive(Debug)]
-enum Choice {
-    Series(u64, u64),
-    Exact(Version),
-}
-
-impl Choice {
-    fn parse(text: &str) -> Option<Self> {
-        let text = text.trim_matches([' ', '\t']);
-        if text.matches('.').count() == 1 {
-            let v = crate::package::release(&format!("{text}.0"))?;
-            Some(Self::Series(v.major, v.minor))
-        } else {
-            crate::package::release(text).map(Self::Exact)
-        }
-    }
-
-    fn matches(&self, actual: &Version) -> bool {
-        match self {
-            Self::Series(major, minor) => (actual.major, actual.minor) == (*major, *minor),
-            Self::Exact(exact) => actual == exact,
-        }
-    }
-
-    fn overlaps(&self, requirement: &str) -> bool {
-        match self {
-            Self::Exact(v) => crate::package::satisfies(&v.to_string(), requirement),
-            Self::Series(major, minor) => {
-                let Some(base) = requirement.strip_prefix('^') else {
-                    return Version::parse(requirement.trim_start_matches('='))
-                        .is_ok_and(|v| self.matches(&v));
-                };
-                Version::parse(base).is_ok_and(|v| self.matches(&v))
-                    || crate::package::satisfies(&format!("{major}.{minor}.0"), requirement)
-            }
-        }
-    }
-}
-
-/// Empty only if no selection header was supplied.
+/// Absence selects the default for an unbound client. An explicit wildcard
+/// participates in selection and therefore picks the highest matching release.
 #[derive(Default)]
-pub(crate) struct Requested(Vec<Choice>);
+pub(crate) struct Requested(Option<VersionReq>);
 
 impl Requested {
     pub(crate) fn parse(headers: &HeaderMap) -> Result<Self> {
@@ -165,11 +126,8 @@ impl Requested {
                 continue;
             };
             if key == ACCEPT_VERSIONS {
-                result.0 = raw
-                    .split(',')
-                    .map(Choice::parse)
-                    .collect::<Option<_>>()
-                    .ok_or_else(invalid)?;
+                let raw = raw.trim_matches([' ', '\t']);
+                result.0 = Some(VersionReq::parse(raw).map_err(|_| invalid())?);
             } else {
                 compat_wire::narrow(raw, &mut result)?;
             }
@@ -178,14 +136,14 @@ impl Requested {
     }
 
     pub(crate) fn unconstrained(&self) -> bool {
-        self.0.is_empty()
+        self.0.is_none()
     }
 
     pub(crate) fn matches(&self, version: &Version) -> bool {
-        self.unconstrained() || self.0.iter().any(|choice| choice.matches(version))
+        self.0.as_ref().is_none_or(|req| req.matches(version))
     }
 
-    pub(crate) fn overlaps(&self, bound: &str) -> bool {
-        self.unconstrained() || self.0.iter().any(|choice| choice.overlaps(bound))
+    pub(crate) fn overlaps(&self, bound: &Requirement) -> bool {
+        self.0.as_ref().is_none_or(|req| bound.overlaps(req))
     }
 }

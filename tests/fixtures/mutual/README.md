@@ -4,17 +4,17 @@
 
 | 组件 | 基础版 | 可单独安装的补丁 | 对另一边的要求 |
 | --- | --- | --- | --- |
-| [Demo Message](message/jade.toml) | 0.3.8 | 0.3.9、0.3.10、0.3.11、0.3.12、0.3.13、0.3.14 | `std/demo/group ^0.1.5` |
-| [Demo Group](group/jade.toml) | 0.1.5 | 0.1.6、0.1.7、0.1.8、0.1.9 | `std/demo/message ^0.3.8` |
+| [Demo Message](message/jade.toml) | 0.3.8 | 0.3.9、0.3.10、0.3.11、0.3.12、0.3.13、0.3.14、0.3.15 | `std/demo/group ^0.1.5` |
+| [Demo Group](group/jade.toml) | 0.1.5 | 0.1.6、0.1.7、0.1.8、0.1.9、0.1.10 | `std/demo/message ^0.3.8` |
 
 先用原子批次发布和安装两个基础版。后续补丁分别发布。升级一个组件时只提交它自己的具体版本。清单中的依赖范围允许对方继续使用原版本。测试清单使用 `>=0.9.3, <0.11.0` 以包含本地开发宿主，正式发行的最低宿主尚未选定。
 
 ## 在页面测试
 
-1. 选 Message → Group。第一跳指定 0.3.14，第二跳指定 0.1.5。两个版本都在本地时，结果显示两个实际运行的版本。
-2. 在 Workspace 里只给 Demo Message 安装 0.3.9。改用 Group → Message，第一跳指定 0.1.5，第二跳按依赖范围选择，应看到 0.1.5 调用 0.3.9。
+1. 选 Message → Group。第一跳用默认版，第二跳选择 `0.1.5`。这条要求允许 0.1 系列中从 0.1.5 起的补丁。改用 `=0.1.5` 只匹配该版本。
+2. 选 Group → Message。第二跳可自定义 `>=0.3.10, <0.3.14`，逗号两边必须同时满足。检查请求明细中的原文和响应中的具体版本。
 3. 可指定任意已安装的组合。第一跳不指定时使用默认版，第二跳不指定时按已签名依赖选最高匹配版。缺少指定补丁返回 406，第二跳超出声明范围返回 409。两者都可查看符合依赖范围的已安装版本。
-4. 选用 Message 0.3.14 或 Group 0.1.9 作为调用方，在「调用详情」中分别展开两跳的请求与响应。浏览器将第一跳选择放入 Accept-Versions，独立的 peer 查询值由调用方写入第二跳的 Accept-Versions。宿主校验该值与调用方清单的交集。第二跳的 `/info` 只回传本组件编译时名称和版本，避免循环调用。
+4. 选用 Message 0.3.15 或 Group 0.1.10 作为调用方，在「调用详情」中分别展开两跳的请求与响应。浏览器将第一跳选择放入 Accept-Versions，独立的 peer 查询值由调用方写入第二跳的 Accept-Versions。宿主校验该值与调用方清单的交集。第二跳的 `/info` 只回传本组件编译时名称和版本，避免循环调用。
 
 每一跳单独展示请求路径、选版头、状态码和响应头。第二跳的请求由调用方在发起本地调用时记录到 `peer_request`，只有收到响应才记录 `peer_status`。第一跳被拒时，第二跳显示「未发起」。Message 0.3.14 的页面还可显示旧包发出的请求，标为「请求 · 宿主记录」。
 
@@ -32,4 +32,4 @@
 
 在两个工程各自目录用本地 Jade 构建。发布新补丁前同步更新对应 jade.toml 和 wasm/Cargo.toml 的版本号。正式签名包及既有版本不可覆盖。本地测试仅使用固定到回环地址的专用 Jade。
 
-[签名验收](../../unit/server/tests/mutual.rs) 使用两个基础版、Message 0.3.14 和 Group 0.1.9 的 WAZ 和同名 JSON 回执。将 PISHOO_DEMO_DIR 指向它们所在目录，在绑定回执商店名称与主体的调试构建中运行 `cargo test --locked --offline --lib server::tests::mutual::signed_pair_upgrades_in_either_order -- --ignored --exact`。测试在临时身份分别先升级其中一边，核对另一边的登记和实例，最后重新加载并指定历史版本。
+[签名验收](../../unit/server/tests/mutual.rs) 使用两个基础版、Message 0.3.15 和 Group 0.1.10 的 WAZ 和同名 JSON 回执。将 PISHOO_DEMO_DIR 指向它们所在目录，在绑定回执商店名称与主体的调试构建中运行 `cargo test --locked --offline --lib server::tests::mutual::signed_pair_upgrades_in_either_order -- --ignored --exact`。测试在临时身份分别先升级其中一边，核对另一边的登记和实例，最后重新加载并指定历史版本。

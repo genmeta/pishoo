@@ -5,8 +5,8 @@ use serde_json::Value;
 
 const MESSAGE: (&str, &str, &str) = ("message-0.3.8", "std/demo/message", "0.3.8");
 const GROUP: (&str, &str, &str) = ("group-0.1.5", "std/demo/group", "0.1.5");
-const MESSAGE_PATCH: (&str, &str, &str) = ("message-0.3.14", "std/demo/message", "0.3.14");
-const GROUP_PATCH: (&str, &str, &str) = ("group-0.1.9", "std/demo/group", "0.1.9");
+const MESSAGE_PATCH: (&str, &str, &str) = ("message-0.3.15", "std/demo/message", "0.3.15");
+const GROUP_PATCH: (&str, &str, &str) = ("group-0.1.10", "std/demo/group", "0.1.10");
 
 const HOST: &str = concat!("pishoo/", env!("CARGO_PKG_VERSION"));
 
@@ -61,7 +61,7 @@ async fn check(server: &Server, message: &str, group: &str) {
         (MESSAGE.1, message, GROUP.1, group),
         (GROUP.1, group, MESSAGE.1, message),
     ] {
-        let (_, data) = call(server, &format!("/{from}"), Some(own), 200).await;
+        let (_, data) = call(server, &format!("/{from}"), Some(&format!("={own}")), 200).await;
         assert_eq!(data["self"]["name"], from);
         assert_eq!(data["self"]["version"], own);
         assert_eq!(data["peer"]["name"], to);
@@ -128,14 +128,14 @@ async fn signed_pair_upgrades_in_either_order() {
         ));
         if first_message {
             check(&server, MESSAGE_PATCH.2, GROUP.2).await;
-            let (_, missing) = call(&server, "/std/demo/message?peer=0.1.9", None, 406).await;
+            let (_, missing) = call(&server, "/std/demo/message?peer=0.1.10", None, 406).await;
             assert_eq!(
                 missing["peer_error"]["headers"]["Supported-Versions"],
                 GROUP.2
             );
         } else {
             check(&server, MESSAGE.2, GROUP_PATCH.2).await;
-            let (_, missing) = call(&server, "/std/demo/group?peer=0.3.14", None, 406).await;
+            let (_, missing) = call(&server, "/std/demo/group?peer=0.3.15", None, 406).await;
             assert_eq!(
                 missing["peer_error"]["headers"]["Supported-Versions"],
                 MESSAGE.2
@@ -151,13 +151,19 @@ async fn signed_pair_upgrades_in_either_order() {
             .unwrap();
         check(&server, MESSAGE_PATCH.2, GROUP_PATCH.2).await;
         for (path, current, old) in [
-            ("/std/demo/message?peer=0.1.5", MESSAGE_PATCH, GROUP),
-            ("/std/demo/group?peer=0.3.8", GROUP_PATCH, MESSAGE),
+            ("/std/demo/message?peer=%3D0.1.5", MESSAGE_PATCH, GROUP),
+            ("/std/demo/group?peer=%3D0.3.8", GROUP_PATCH, MESSAGE),
         ] {
             let (_, historical) = call(&server, path, Some(current.2), 200).await;
             assert_eq!(historical["self"]["version"], current.2);
             assert_eq!(historical["peer"]["version"], old.2);
-            let (_, original) = call(&server, &format!("/{}", old.1), Some(old.2), 200).await;
+            let (_, original) = call(
+                &server,
+                &format!("/{}", old.1),
+                Some(&format!("={}", old.2)),
+                200,
+            )
+            .await;
             assert_eq!(original["self"]["version"], old.2);
             assert_eq!(original["peer"]["version"], current.2);
         }
@@ -220,11 +226,38 @@ async fn preview_two_way_calls_before_signing() {
         .load_libs(&server.profile)
         .unwrap();
     check(&server, MESSAGE_PATCH.2, GROUP_PATCH.2).await;
-    let (headers, rejected) = call(&server, "/std/demo/message", Some(MESSAGE.2), 406).await;
+    for (encoded, raw) in [
+        ("0.1.5", "0.1.5"),
+        ("%5E0.1.5", "^0.1.5"),
+        ("~0.1.5", "~0.1.5"),
+        ("%3E%3D0.1.5%2C%20%3C0.2.0", ">=0.1.5, <0.2.0"),
+        ("0.1.*", "0.1.*"),
+    ] {
+        let (_, data) = call(
+            &server,
+            &format!("/std/demo/message?peer={encoded}"),
+            Some("0.3.8"),
+            200,
+        )
+        .await;
+        assert_eq!(data["peer_request"]["headers"]["Accept-Versions"], raw);
+        assert_eq!(data["peer"]["version"], GROUP_PATCH.2);
+    }
+    let (_, invalid) = call(
+        &server,
+        "/std/demo/message?peer=0.1%20%7C%7C%200.2",
+        None,
+        400,
+    )
+    .await;
+    assert_eq!(invalid["peer_error"]["error"], "invalid_package_version");
+    let (_, unsafe_query) = call(&server, "/std/demo/message?peer=0.1%0D%0A", None, 400).await;
+    assert!(unsafe_query.get("peer_request").is_none());
+    let (headers, rejected) = call(&server, "/std/demo/message", Some("=0.3.8"), 406).await;
     assert!(rejected.get("peer_request").is_none());
     assert!(rejected.get("peer_status").is_none());
     assert_eq!(headers["supported-versions"], MESSAGE_PATCH.2);
-    let (headers, missing) = call(&server, "/std/demo/message?peer=0.1.6", None, 406).await;
+    let (headers, missing) = call(&server, "/std/demo/message?peer=%3D0.1.6", None, 406).await;
     assert_eq!(headers["version"], MESSAGE_PATCH.2);
     assert_eq!(missing["peer_status"], 406);
     assert_eq!(

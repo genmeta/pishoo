@@ -166,10 +166,7 @@ pub(super) fn check_set<'a>(candidates: impl IntoIterator<Item = &'a Registratio
         let version = row.version.parsed().ok_or_else(conflict)?;
         if let Some((_, previous)) = versions.first_key_value()
             && (previous.author != row.author
-                || row.author.is_none()
-                || row.author_owner_hash.as_deref().is_none_or(|hash| {
-                    hash.len() != 64 || !hash.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
-                })
+                || !row.has_bound_publisher()
                 || previous.author_owner_hash != row.author_owner_hash)
         {
             return Err(super::conflict("publisher_ownership_conflict"));

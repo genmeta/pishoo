@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>双向调用测试 · Pishoo</title>
-  <link rel="stylesheet" href="./app.css?v=0.3.13">
-  <script type="module" src="./app.js?v=0.3.14"></script>
+  <link rel="stylesheet" href="./app.css?v=0.3.15">
+  <script type="module" src="./app.js?v=0.3.15"></script>
 </head>
 <body>
 <header><div class="wrap bar">
@@ -13,7 +13,7 @@
   <code id="host"></code>
 </div></header>
 <main class="wrap">
-  <div class="heading"><h1>双向调用测试</h1><p>分别指定两跳接受的版本，查看每次请求和对应的响应。</p></div>
+  <div class="heading"><h1>双向调用测试</h1><p>两跳分别使用 Cargo 版本要求。0.1.5 允许兼容升级，=0.1.5 精确匹配，逗号表示同时满足。</p></div>
   <form id="form">
     <fieldset id="controls">
       <div class="direction" role="group" aria-label="调用方向">
@@ -23,10 +23,12 @@
       <div class="flow">
         <section><div class="step"><span>01</span><h2 id="caller"></h2></div>
           <label for="outer">Accept-Versions</label><select id="outer"></select>
+          <input id="outerCustom" aria-label="第一跳自定义版本要求" placeholder="例如 >=0.1.5, &lt;0.2.0" required maxlength="1024" hidden disabled>
           <small id="outerHint"></small></section>
         <svg class="arrow" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 16h23l-7-7m7 7-7 7"/></svg>
         <section><div class="step"><span>02</span><h2 id="peer"></h2></div>
           <label for="inner">Accept-Versions</label><select id="inner"></select>
+          <input id="innerCustom" aria-label="第二跳自定义版本要求" placeholder="例如 >=0.1.5, &lt;0.2.0" required maxlength="1024" hidden disabled>
           <small id="innerHint"></small></section>
       </div>
       <div class="actions"><div class="url"><b>GET</b><code id="path"></code></div>
