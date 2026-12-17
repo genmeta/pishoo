@@ -47,6 +47,12 @@ pub async fn run() -> Result<()> {
                     servers.reload(false).await;
                 }
                 _ = notify.notified() => {}
+                _ = servers.wait_for_ocsp_retry() => {
+                    if let Err(error) = servers.retry_ocsp(scope).await {
+                        tracing::warn!(%error, "Server discovery failed during OCSP retry");
+                    }
+                    continue;
+                }
                 _ = refresh.wait() => {
                     refresh.finish(network);
                     continue;

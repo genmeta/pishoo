@@ -189,13 +189,21 @@ sockets only on the named interfaces with usable addresses. Names are matched
 exactly with surrounding whitespace removed. An empty list selects no
 interfaces. Pishoo reads this setting at startup.
 
-Each listener renews its OCSP proof on a 72-hour schedule, with a 20-minute
-retry after failure. A check that falls due during sleep runs after wakeup.
-The host validates the cached and in-memory proofs and prefers the later
-expiry. It fetches a proof at startup when the cache is missing, invalid
-or within 72 hours of expiry. During renewal it fetches when the best
-valid proof has at most 144 hours remaining. The host writes changes to the
-cache atomically and updates the endpoint's credentials in place.
+Pishoo starts listening with any verified, unexpired OCSP proof. If the
+cache is missing, expired or invalid, the identity stays offline until a
+verified proof is available. Each identity renews in the background halfway
+between the leaf's `thisUpdate` and `nextUpdate`, or 72 hours after
+`thisUpdate`, whichever comes first. Restarting preserves this deadline.
+Overdue renewals run immediately on startup and catch up after sleep.
+
+Pishoo adopts a verified proof with a later expiry from disk or the responder.
+It writes fetched proofs atomically and updates the running endpoint.
+Failed requests and responses that do not extend expiry trigger retries
+after 10 seconds, 30 seconds, 1 minute, 2 minutes and then every 5 minutes.
+A new non-loopback network binding wakes pending retries early. Pishoo
+rechecks the profile and listening configuration before a startup retry.
+Disabling or removing an identity cancels its retries. TLS continues to
+reject expired proofs even while renewal is pending.
 
 Per-identity loading, configuration and listener failures are logged.
 The next reconciliation can retry the affected identity while healthy
