@@ -303,7 +303,6 @@ fn resolve_ranges_only_from_installed_or_explicit_versions() {
                 .as_ref()
                 .filter(|v| edge.requirement().unwrap().matches(v.as_str())),
         )
-        .map(str::to_owned)
     }
     assert_eq!(
         resolve("^0.1.5", Some("0.2.0"), Some("0.1.5")).unwrap(),
@@ -316,7 +315,11 @@ fn resolve_ranges_only_from_installed_or_explicit_versions() {
             ..
         })
     ));
-    assert_eq!(resolve("0.1.5", None, None).unwrap(), "0.1.5");
+    assert_eq!(resolve("= 0.1.5", None, None).unwrap(), "0.1.5");
+    for raw in ["0.1.5", "0.1.*", "~0.1.5", ">=0.1.5, <0.2.0", "*"] {
+        assert!(resolve(raw, None, None).is_err());
+        assert_eq!(resolve(raw, Some("0.1.6"), None).unwrap(), "0.1.6");
+    }
     assert_eq!(resolve("=0.1.5", None, Some("0.1.6")).unwrap(), "0.1.5");
     assert_eq!(resolve("^0.1.5", None, Some("0.1.7")).unwrap(), "0.1.7");
     assert_eq!(
@@ -332,7 +335,7 @@ fn resolve_ranges_only_from_installed_or_explicit_versions() {
     ));
     for (required, target, installed) in [
         ("^0.1.5", Some("0.2.0"), None),
-        ("0.1.5", Some("0.1.6"), None),
+        ("0.1.5", Some("0.2.0"), None),
         ("=0.1.5", Some("0.1.6"), None),
     ] {
         assert!(matches!(

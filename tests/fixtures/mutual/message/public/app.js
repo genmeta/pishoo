@@ -1,32 +1,39 @@
 import { agreesWithVersion, capturedRequest, versionField } from './compat-wire.js?v=0.3.14'
 
 const el = id => document.getElementById(id)
-const message = { name: 'Message', path: '/std/demo/message', series: '0.3', base: '0.3.8', patches: ['0.3.9', '0.3.10', '0.3.11', '0.3.12', '0.3.13'], current: '0.3.14', next: '0.4' }
-const group = { name: 'Group', path: '/std/demo/group', series: '0.1', base: '0.1.5', patches: ['0.1.6', '0.1.7', '0.1.8'], current: '0.1.9', next: '0.2' }
+const message = { name: 'Message', path: '/std/demo/message', series: '0.3', base: '0.3.8', patches: ['0.3.9', '0.3.10', '0.3.11', '0.3.12', '0.3.13', '0.3.14'], current: '0.3.15', next: '0.4' }
+const group = { name: 'Group', path: '/std/demo/group', series: '0.1', base: '0.1.5', patches: ['0.1.6', '0.1.7', '0.1.8', '0.1.9'], current: '0.1.10', next: '0.2' }
 let caller, peer
 el('host').textContent = location.hostname
 
 function choices(field, lib, outer) {
+  const between = '>=' + lib.base + ', <' + lib.next + '.0'
   const options = [
     [outer ? '不指定 · 默认版' : '不指定 · 按依赖范围', ''],
-    [lib.series + ' · 兼容系列', lib.series],
-    [lib.base + ' · 基础版', lib.base],
-    ...lib.patches.map(version => [version + ' · 补丁版', version]),
-    [lib.current + ' · 新版', lib.current],
+    [lib.base + ' · Cargo 默认兼容范围', lib.base],
+    ['^' + lib.base + ' · 兼容升级', '^' + lib.base],
+    ['~' + lib.base + ' · 补丁升级', '~' + lib.base],
+    [lib.series + '.* · 同一系列', lib.series + '.*'],
+    [between + ' · 同时满足', between],
+    ['* · 任意正式版', '*'],
+    ...[lib.base, ...lib.patches, lib.current].map(v => ['=' + v + ' · 精确版本', '=' + v]),
     [lib.next + (outer ? ' · 无匹配' : ' · 超出依赖范围'), lib.next],
+    ['自定义 Cargo 要求…', 'custom'],
   ]
-  if (outer) {
-    for (const version of [...lib.patches, lib.current]) {
-      const list = lib.base + ', ' + version
-      options.push([list, list])
-    }
-    options.push(['* · 非法格式', '*'])
-  }
   field.replaceChildren(...options.map(([label, version]) => new Option(label, version)))
+  el(field.id + 'Custom').value = ''
+}
+
+function choice(id) {
+  const custom = el(id + 'Custom')
+  custom.hidden = el(id).value !== 'custom'
+  custom.disabled = custom.hidden
+  return custom.hidden ? el(id).value : custom.value
 }
 
 function reset() {
-  const selected = el('inner').value
+  choice('outer')
+  const selected = choice('inner')
   el('path').textContent = caller.path + (selected ? '?peer=' + encodeURIComponent(selected) : '')
   el('status').textContent = '等待请求'
   el('status').className = ''
@@ -131,7 +138,7 @@ function warning(text) {
 async function send() {
   if (el('controls').disabled) return
   reset()
-  const outer = el('outer').value
+  const outer = choice('outer')
   const url = el('path').textContent
   const headers = { 'If-Reviewed': 'break' }
   if (outer) headers['Accept-Versions'] = outer
@@ -160,7 +167,8 @@ async function send() {
           : '请求的版本与已有约束冲突。',
         invalid_package_version: data?.peer_status && !data?.peer_request
           ? '旧版调用方使用了已停用的选版头。请用新版调用方指定第二跳版本。'
-          : '版本格式无效。请使用系列、精确版本或逗号分隔的版本列表。',
+          : 'Cargo 版本要求无效。逗号表示同时满足，不支持 ||。',
+        invalid_peer_version: '调用方不支持该格式。指定第二跳范围时，请使用新版调用方。',
       }[error?.error || error?.code]
       warning((data?.peer_request || data?.peer_status ? '第二跳' : '第一跳') + ' · ' + (reason || error?.message || '调用失败，请查看原始响应。'))
     } else if (!data?.self?.version || firstHeaders.get('Version') !== data.self.version ||
@@ -180,6 +188,7 @@ async function send() {
 
 el('forward').onclick = () => direction(message, group)
 el('reverse').onclick = () => direction(group, message)
+el('form').oninput = reset
 el('form').onchange = reset
 el('form').onsubmit = event => { event.preventDefault(); send() }
 direction(message, group)

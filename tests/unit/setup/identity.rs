@@ -555,6 +555,73 @@ fn migration_archives_retired_files_and_normalizes_the_active_legacy_filename() 
 }
 
 #[test]
+fn v4_keeps_a_released_inactive_pin_isolated_across_restarts() {
+    let (_root, profile) = profile();
+    let db = crate::test_support::v4_database(&profile);
+    db.execute_batch(
+        "INSERT INTO setting VALUES ('listen','internal');
+         INSERT INTO package(name,author,version,has_lib,has_app,author_subject,installed_at,updated_at)
+         VALUES ('introduction','std.dhttp.net','0.1.4',0,1,printf('%064x',1),10,11),
+                ('std/profile','std.dhttp.net','0.3.2',0,1,printf('%064x',1),12,13);
+         INSERT INTO package_dependency VALUES ('introduction','std/profile','0.3.1','std.dhttp.net');",
+    ).unwrap();
+    for (pin, author) in [
+        ("0.3.1", "other.dhttp.net"),
+        ("bad", "std.dhttp.net"),
+        ("^0.4.0", "std.dhttp.net"),
+    ] {
+        db.execute(
+            "UPDATE package_dependency SET version=?1,expected_author=?2",
+            [pin, author],
+        )
+        .unwrap();
+        assert!(matches!(
+            initialize_config(&profile),
+            Err(Error::PackagePolicy {
+                code: "dependency_version_conflict",
+                ..
+            })
+        ));
+        assert_eq!(schema_version(&db).unwrap(), 4);
+    }
+    db.execute("UPDATE package_dependency SET version='0.3.1'", [])
+        .unwrap();
+    for name in ["introduction.0.1.4", "profile.0.3.2"] {
+        let app = profile.join(format!("app/{name}"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("index.html"), name).unwrap();
+    }
+    let runtime = std::sync::Arc::new(crate::WasmRuntime::new().unwrap());
+    for _ in 0..2 {
+        let config = crate::setup::load_enabled_config(&profile)
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.listen, "internal");
+        assert_eq!(schema_version(&db).unwrap(), 5);
+        assert!(
+            db.prepare(
+                "SELECT 1 FROM package_dependency WHERE package_name='introduction'
+             AND package_version='0.1.4' AND dependency_name='std/profile'
+             AND version='=0.3.1' AND expected_author='std.dhttp.net'"
+            )
+            .unwrap()
+            .exists([])
+            .unwrap()
+        );
+        let mut sandbox = crate::sandbox::Sandbox::new(runtime.clone());
+        sandbox.load_libs(&profile).unwrap();
+        assert_eq!(sandbox.app("std.dhttp.net/std/profile").unwrap().0, "0.3.2");
+        assert!(sandbox.app("std.dhttp.net/introduction").is_none());
+        assert!(
+            sandbox
+                .load_errors("std.dhttp.net/introduction", "0.1.4")
+                .unwrap()["app"]
+                .contains("0.3.1; active version is 0.3.2")
+        );
+    }
+}
+
+#[test]
 fn legacy_inactive_dependency_is_preserved_and_reported_without_rebinding() {
     use serde_json::{Value, json};
 
@@ -658,8 +725,8 @@ fn legacy_inactive_dependency_is_preserved_and_reported_without_rebinding() {
         let items = catalog.as_array().unwrap();
         let find = |name| items.iter().find(|item| item["name"] == name).unwrap();
         assert_eq!(find("std/profile")["version"], "0.3.2");
-        assert_eq!(find("introduction")["dependencies"][0]["version"], "0.3.1");
-        assert_eq!(find("workspace")["dependencies"][1]["version"], "0.3.2");
+        assert_eq!(find("introduction")["dependencies"][0]["version"], "=0.3.1");
+        assert_eq!(find("workspace")["dependencies"][1]["version"], "=0.3.2");
         let archive = profile.join(".volume/sys/.legacy-backup-identity-v1/pkg/database");
         assert!(archive.is_file());
         let mut sandbox =

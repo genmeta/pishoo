@@ -1,5 +1,5 @@
 //! The published exact pin can only narrow the caller's Accept-Versions choices.
-use super::{Choice, Requested, invalid};
+use super::{Requested, VersionReq, invalid};
 
 pub(super) const PIN: &str = "pishoo-package-version";
 
@@ -8,6 +8,6 @@ pub(super) fn narrow(raw: &str, requested: &mut Requested) -> crate::Result<()> 
     if !requested.matches(&pin) {
         return Err(crate::package::conflict("dependency_version_conflict"));
     }
-    requested.0 = vec![Choice::Exact(pin)];
+    requested.0 = Some(VersionReq::parse(&format!("={pin}")).map_err(|_| invalid())?);
     Ok(())
 }

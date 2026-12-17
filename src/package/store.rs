@@ -457,9 +457,9 @@ pub(super) async fn install_store_packages(
             });
             let author = match known {
                 Some(author) => author.to_owned(),
-                None => resolve_author(endpoint, name, version, &mut resolved).await?,
+                None => resolve_author(endpoint, name, &version, &mut resolved).await?,
             };
-            pending.push((author, name.to_owned(), version.to_owned()));
+            pending.push((author, name.to_owned(), version));
         }
     }
     baseline.validate(&resources)?;
@@ -497,11 +497,11 @@ pub(super) async fn install_store_packages(
 
 // A range is never a Registry path. Only the caller's explicit targets and
 // installed releases are candidates. Exact edges retain historical resolution.
-fn resolve_requirement<'a>(
-    edge: &'a DependencyEdge,
-    target: Option<&'a ReleaseVersion>,
-    installed: Option<&'a ReleaseVersion>,
-) -> Result<&'a str> {
+fn resolve_requirement(
+    edge: &DependencyEdge,
+    target: Option<&ReleaseVersion>,
+    installed: Option<&ReleaseVersion>,
+) -> Result<String> {
     let conflict = || super::conflict("dependency_version_conflict");
     let requirement = edge.requirement().ok_or_else(conflict)?;
     let matches = |v: &ReleaseVersion| v.parsed().is_some_and(|parsed| requirement.accepts(parsed));
@@ -510,17 +510,16 @@ fn resolve_requirement<'a>(
         return Ok(target
             .filter(|v| matches(v) && v.parsed() > local.parsed())
             .unwrap_or(local)
-            .as_str());
+            .as_str()
+            .to_owned());
     }
     let version = match (target, requirement) {
         (Some(target), _) => target,
-        (None, Requirement::Exact(_)) => {
-            return Ok(edge.version().strip_prefix('=').unwrap_or(edge.version()));
-        }
+        (None, Requirement::Exact(pin)) => return Ok(pin.to_string()),
         (None, _) => return Err(super::conflict("dependency_unavailable")),
     };
     matches(version)
-        .then_some(version.as_str())
+        .then(|| version.as_str().to_owned())
         .ok_or_else(conflict)
 }
 

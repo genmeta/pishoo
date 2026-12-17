@@ -25,8 +25,8 @@ async fn capture_old_demo_hops() {
         serde_json::from_slice::<Value>(headers["demo-peer-request"].as_bytes()).unwrap()
     };
     let ((first, a), (second, b)) = tokio::join!(
-        call(&server, "/std/demo/message", Some("0.3.8"), 200),
-        call(&server, "/std/demo/message?peer=0.1.5", Some("0.3.12"), 200)
+        call(&server, "/std/demo/message", Some("=0.3.8"), 200),
+        call(&server, "/std/demo/message?peer=0.1.5", Some("=0.3.12"), 200)
     );
     assert_eq!(
         capture(first),
@@ -34,15 +34,15 @@ async fn capture_old_demo_hops() {
     );
     assert_eq!(capture(second)["headers"]["Accept-Versions"], "0.1.5");
     assert_eq!(a["peer"]["version"], "0.1.8");
-    assert_eq!(b["peer"]["version"], "0.1.5");
-    let (headers, _) = call(&server, "/std/demo/group?peer=0.3.8", Some("0.1.5"), 400).await;
+    assert_eq!(b["peer"]["version"], "0.1.8");
+    let (headers, _) = call(&server, "/std/demo/group?peer=0.3.8", Some("=0.1.5"), 400).await;
     assert_eq!(capture(headers)["headers"]["Accept-Version"], "0.3.8");
-    let (headers, _) = call(&server, "/std/demo/group?peer=0.4", Some("0.1.8"), 409).await;
+    let (headers, _) = call(&server, "/std/demo/group?peer=0.4", Some("=0.1.8"), 409).await;
     assert_eq!(capture(headers)["url"], "/std/demo/message/info");
     let (headers, _) = call(&server, "/std/demo/message", Some("0.4"), 406).await;
     assert!(!headers.contains_key("demo-peer-request"));
     install(&[("message-0.3.13", MESSAGE.1, "0.3.13")]);
-    let (headers, data) = call(&server, "/std/demo/message", Some("0.3.13"), 200).await;
+    let (headers, data) = call(&server, "/std/demo/message", Some("=0.3.13"), 200).await;
     assert!(!headers.contains_key("demo-peer-request"));
     assert_eq!(data["peer_request"]["url"], "/std/demo/group/info");
 }

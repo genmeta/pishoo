@@ -162,9 +162,19 @@ pub(crate) fn select_library(
     let requested = Requested::parse(request.headers())?;
     let dependency = source.and_then(|lib| lib.dependencies.get(package_name(id)));
     let self_call = source.filter(|lib| lib.id == id);
-    let bound_version = self_call
-        .map(|lib| lib.openapi.info.version.as_str())
-        .or_else(|| dependency.map(|(_, version)| version.as_str()));
+    let bound = if let Some(lib) = self_call {
+        let version = crate::package::release(&lib.openapi.info.version)
+            .ok_or_else(|| conflict("dependency_version_conflict"))?;
+        Some(jade_waz::version::Requirement::Exact(version))
+    } else if let Some((_, requirement)) = dependency {
+        Some(
+            jade_waz::version::Requirement::dependency(requirement)
+                .ok_or_else(|| conflict("dependency_version_conflict"))?,
+        )
+    } else {
+        None
+    };
+    let bound_version = bound.as_ref();
     if dependency.is_some_and(|(provider, _)| provider != id) && self_call.is_none() {
         return Err(Rejection::Unavailable(Vec::new()));
     }

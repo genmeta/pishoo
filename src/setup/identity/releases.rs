@@ -1,5 +1,6 @@
 //! v4 -> v5. The caller holds the identity lock and a single write transaction.
 use super::{Connection, Error, Result};
+use crate::package;
 use rusqlite::Transaction;
 
 fn invalid() -> Error {
@@ -14,6 +15,44 @@ fn objects(db: &Connection) -> Result<Vec<(String, String, String)>> {
     Ok(query
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+// 0.9.4 imported only the active release, even when a caller pinned a
+// historical one. Preserve that exact pin. The loader isolates the caller
+// until its provider is installed. New installs still check the full graph.
+fn migrate_pins_and_check_catalog(db: &Connection) -> Result<()> {
+    let catalog = package::catalog(db)?;
+    let conflict = || package::conflict("dependency_version_conflict");
+    for caller in catalog.registrations() {
+        if !package::release_version(caller.version.as_str()) {
+            return Err(conflict());
+        }
+        for (name, (id, requirement)) in caller.runtime_dependencies() {
+            let provider = catalog
+                .active(&name)
+                .ok_or_else(|| package::conflict("dependency_unavailable"))?;
+            if provider.id != id {
+                return Err(conflict());
+            }
+            if package::release_version(&requirement) {
+                if provider.version.as_str() != requirement && !provider.has_bound_publisher() {
+                    return Err(conflict());
+                }
+                // v4 persisted resolved release identities. Carry the same binding
+                // into the requirement column without changing a signed archive.
+                let updated = db.execute(
+                    "UPDATE package_dependency SET version='='||version WHERE package_name=?1 AND package_version=?2 AND dependency_name=?3 AND version=?4",
+                    [&caller.name, caller.version.as_str(), &name, &requirement],
+                )?;
+                if updated != 1 {
+                    return Err(invalid());
+                }
+            } else if !package::satisfies(provider.version.as_str(), &requirement) {
+                return Err(conflict());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn upgrade(db: &Transaction<'_>) -> Result<()> {
@@ -77,7 +116,7 @@ pub(super) fn upgrade(db: &Transaction<'_>) -> Result<()> {
         }
     }
     db.execute_batch("DROP TABLE old_dependency; DROP TABLE old_package;")?;
-    crate::package::checked_documents(db)?;
+    migrate_pins_and_check_catalog(db)?;
     if db.prepare("PRAGMA foreign_key_check")?.exists([])?
         || db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
     {

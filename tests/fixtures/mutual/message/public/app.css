@@ -10,7 +10,7 @@ header{background:#fff;border-bottom:1px solid var(--line)}
 .brand span{margin-left:7px;padding-left:14px;border-left:1px solid var(--line);font-size:14px;color:var(--muted);font-weight:500}
 svg{width:30px;height:30px;fill:none;stroke-linecap:round;stroke-linejoin:round;stroke-width:2;stroke:currentColor}
 .brand svg{background:var(--green);stroke:white;padding:3px;border-radius:9px}
-code,pre,select{font-family:"SFMono-Regular",Menlo,Consolas,monospace;font-size:14px}
+code,pre,select,input{font-family:"SFMono-Regular",Menlo,Consolas,monospace;font-size:14px}
 #host{font-size:13px;color:var(--muted)}
 .heading{display:block;margin:26px 0 18px}
 h1{font-size:30px;letter-spacing:-.8px;font-weight:690}
@@ -29,7 +29,9 @@ button{border:0;font:inherit;background:none}
 h2{font-size:18px;font-weight:650}
 .arrow{color:#91a6a1}
 label{display:block;margin:10px 0 5px;font-size:13px}
-select{width:100%;border:1px solid #bfceca;background:white;border-radius:8px;height:43px;padding:0 10px;color:var(--ink)}
+select,input{min-width:0;width:100%;border:1px solid #bfceca;background:white;border-radius:8px;height:43px;padding:0 10px;color:var(--ink)}
+input{margin-top:8px}
+.flow section{min-width:0}
 :focus-visible{outline:3px solid #84cebd;outline-offset:2px}
 small{font-size:12px;display:block;margin-top:6px}
 .actions{border-top:1px solid var(--line);padding-top:18px}
