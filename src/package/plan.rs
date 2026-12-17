@@ -104,6 +104,69 @@ pub(super) fn validate<'a>(
 pub(crate) struct ReleaseGraph<'a>(BTreeMap<&'a str, BTreeMap<&'a Version, &'a Registration>>);
 
 impl<'a> ReleaseGraph<'a> {
+    /// Each declaration constrains all retained Libs on this volume, including
+    /// non-default releases. A frontend-only release never opens the database.
+    pub(super) fn check_database(&self, name: &str) -> Result<()> {
+        let Some(versions) = self.0.get(name) else {
+            return Ok(());
+        };
+        let mut libs = versions.iter().filter(|(_, row)| row.has_lib);
+        let Some((oldest, _)) = libs.next() else {
+            return Ok(());
+        };
+        let newest = libs.next_back().map_or(*oldest, |(v, _)| *v);
+        for row in versions.values().filter(|row| row.has_lib) {
+            let Some(raw) = row.display.db_lib_versions.as_deref() else {
+                continue;
+            };
+            let requirement = Requirement::dependency(raw).ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "invalid database version requirement for {}",
+                    row.id
+                ))
+            })?;
+            // Cargo requirements intersect into a single interval of stable releases.
+            if let Some(version) = [*oldest, newest]
+                .into_iter()
+                .find(|v| !requirement.accepts(v))
+            {
+                return Err(self.database_conflict(row, raw, version));
+            }
+        }
+        Ok(())
+    }
+
+    fn database_conflict(&self, row: &Registration, raw: &str, version: &Version) -> Error {
+        let mut message = format!(
+            "{} {} requires shared database Lib versions {raw}, incompatible with {version}",
+            row.id,
+            row.version.as_str()
+        );
+        // Report only callers that would lose their last matching provider.
+        let versions = &self.0[row.name.as_str()];
+        for caller in self.0.values().flat_map(|group| group.values()) {
+            for edge in caller
+                .dependencies
+                .iter()
+                .filter(|edge| edge.name == row.name)
+            {
+                if let Some(req) = edge.requirement()
+                    && (edge.author.is_none() || edge.author == row.author)
+                    && req.accepts(version)
+                    && !versions.keys().any(|&v| v != version && req.accepts(v))
+                {
+                    message.push_str(&format!(
+                        ", required by {} {} ({})",
+                        caller.id,
+                        caller.version.as_str(),
+                        edge.version()
+                    ));
+                }
+            }
+        }
+        Error::DatabaseLibConflict(message)
+    }
+
     pub(crate) fn installed(rows: impl IntoIterator<Item = &'a Registration>) -> Self {
         let mut graph = Self::default();
         for row in rows {
@@ -174,6 +237,9 @@ pub(super) fn check_set<'a>(candidates: impl IntoIterator<Item = &'a Registratio
         if versions.insert(version, row).is_some() {
             return Err(super::conflict("package_version_conflict"));
         }
+    }
+    for name in graph.0.keys() {
+        graph.check_database(name)?;
     }
     for caller in graph.0.values().flat_map(|versions| versions.values()) {
         for edge in &caller.dependencies {

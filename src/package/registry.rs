@@ -117,6 +117,7 @@ impl Catalog {
         entry: &Registration,
     ) -> Result<()> {
         super::check_host(entry.display.pishoo_version.as_deref())?;
+        graph.check_database(&entry.name)?;
         if entry.version.parsed().is_none() {
             return Err(Error::InvalidConfig(format!(
                 "invalid registered version {} for {}",

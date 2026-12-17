@@ -29,7 +29,7 @@ pub(crate) use format::PackageFiles;
 pub(crate) use format::read_package;
 #[cfg(test)]
 pub(crate) use format::{package_metadata, package_openapi};
-pub(crate) use manifest::{ComponentSource, api_path_matches, api_paths_overlap, embedded_openapi};
+pub(crate) use manifest::{ComponentSource, api_path_matches, api_paths_overlap, component_metadata};
 pub use manifest::{validate_lib, validate_openapi};
 pub(crate) use model::Registration;
 pub(crate) use plan::ReleaseGraph;

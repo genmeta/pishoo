@@ -76,6 +76,9 @@ pub(crate) struct DisplayMetadata {
     pub(super) repository: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pishoo_version: Option<String>,
+    /// Signed restriction on other releases sharing this Lib's volume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) db_lib_versions: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

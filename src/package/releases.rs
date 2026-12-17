@@ -26,6 +26,7 @@ impl Registration {
             ("license", &self.display.license),
             ("repository", &self.display.repository),
             ("pishoo_version", &self.display.pishoo_version),
+            ("db_lib_versions", &self.display.db_lib_versions),
         ] {
             if let Some(text) = field {
                 value[key] = text.as_str().into();

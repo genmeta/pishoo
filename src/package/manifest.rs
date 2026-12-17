@@ -5,7 +5,7 @@ use wasmparser::{Parser, Payload};
 use crate::{Error, Result};
 
 pub fn validate_lib(bytes: &[u8]) -> Result<oas3::OpenApiV3Spec> {
-    validate_openapi(embedded_openapi(bytes, ComponentSource::Standalone)?)
+    component_metadata(bytes, ComponentSource::Standalone).map(|(api, _)| api)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -18,7 +18,28 @@ pub(crate) enum ComponentSource {
     Installed,
 }
 
-pub(crate) fn embedded_openapi(bytes: &[u8], source: ComponentSource) -> Result<&[u8]> {
+pub(crate) fn component_metadata(
+    bytes: &[u8],
+    source: ComponentSource,
+) -> Result<(oas3::OpenApiV3Spec, Option<String>)> {
+    let (document, versions) = sections(bytes, source)?;
+    let api = validate_openapi(document)?;
+    let versions = database_versions(versions, &api.info.version)?;
+    Ok((api, versions))
+}
+
+pub(super) fn database_versions(raw: Option<&str>, version: &str) -> Result<Option<String>> {
+    if let Some(raw) = raw
+        && !super::version::satisfies(version, raw)
+    {
+        return Err(Error::InvalidComponent(format!(
+            "invalid pishoo:db-lib-versions requirement for Lib {version}"
+        )));
+    }
+    Ok(raw.map(str::to_owned))
+}
+
+pub(super) fn sections(bytes: &[u8], source: ComponentSource) -> Result<(&[u8], Option<&str>)> {
     let invalid = |s: &str| Error::InvalidComponent(s.into());
     if bytes.len() > 64 * 1024 * 1024 {
         return Err(invalid("component exceeds 64 MiB"));
@@ -30,6 +51,7 @@ pub(crate) fn embedded_openapi(bytes: &[u8], source: ComponentSource) -> Result<
         }));
     }
     let mut document = None;
+    let mut versions = None;
     let mut depth = 0;
     let mut section_end = 8;
     let mut signature = None;
@@ -50,6 +72,17 @@ pub(crate) fn embedded_openapi(bytes: &[u8], source: ComponentSource) -> Result<
         match payload {
             Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => depth += 1,
             Payload::End(_) if depth > 0 => depth -= 1,
+            // Rust's link_section lives in the component's core module.
+            // Accept one declaration across the whole signed component.
+            Payload::CustomSection(section) if section.name() == "pishoo:db-lib-versions" => {
+                if versions.is_some() || section.data().len() > 256 {
+                    return Err(invalid("duplicate or oversized pishoo:db-lib-versions"));
+                }
+                versions = Some(
+                    std::str::from_utf8(section.data())
+                        .map_err(|_| invalid("invalid pishoo:db-lib-versions encoding"))?,
+                );
+            }
             Payload::CustomSection(section) if section.name() == "pishoo:openapi" => {
                 if source == ComponentSource::Standalone && depth != 0 {
                     continue;
@@ -95,7 +128,7 @@ pub(crate) fn embedded_openapi(bytes: &[u8], source: ComponentSource) -> Result<
     if let Some((signed_end, envelope)) = signature {
         verify_component_signature(bytes, signed_end, envelope, document)?;
     }
-    Ok(document)
+    Ok((document, versions))
 }
 
 /// Validate an independent OpenAPI document without requiring a WASM section.

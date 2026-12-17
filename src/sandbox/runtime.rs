@@ -238,9 +238,15 @@ impl CompiledLib {
 }
 
 impl WasmRuntime {
-    pub(crate) fn compile_lib(&self, id: &str, bytes: &[u8]) -> Result<CompiledLib> {
+    pub(super) fn compile_lib(
+        &self,
+        id: &str,
+        bytes: &[u8],
+    ) -> Result<(CompiledLib, Option<String>)> {
         valid_id(id).map_err(|_| Error::InvalidComponent("invalid Lib id".into()))?;
-        self.compile_validated_lib(id, bytes, runtime_openapi(bytes)?)
+        let (api, versions) =
+            crate::package::component_metadata(bytes, crate::package::ComponentSource::Installed)?;
+        Ok((self.compile_validated_lib(id, bytes, api)?, versions))
     }
 
     pub(crate) fn compile_validated_lib(
@@ -262,8 +268,8 @@ impl WasmRuntime {
 }
 
 pub(super) fn runtime_openapi(bytes: &[u8]) -> Result<oas3::OpenApiV3Spec> {
-    use crate::package::{ComponentSource, embedded_openapi, validate_openapi};
-    validate_openapi(embedded_openapi(bytes, ComponentSource::Installed)?)
+    use crate::package::{ComponentSource, component_metadata};
+    component_metadata(bytes, ComponentSource::Installed).map(|(api, _)| api)
 }
 
 impl Lib {
@@ -274,7 +280,7 @@ impl Lib {
         bytes: &[u8],
         data_dir: &Path,
     ) -> Result<Self> {
-        let compiled = runtime.compile_lib(&id, bytes)?;
+        let (compiled, _) = runtime.compile_lib(&id, bytes)?;
         Self::load_precompiled(runtime, id, compiled, data_dir)
     }
 
@@ -416,6 +422,7 @@ impl Lib {
         Ok(Self {
             id,
             author_owner_hash: None,
+            db_lib_versions: None,
             dependencies: std::collections::HashMap::new(),
             stream_retired: tokio_util::sync::CancellationToken::new(),
             openapi,

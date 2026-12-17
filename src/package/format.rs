@@ -64,7 +64,7 @@ pub(super) fn read_package_at(bytes: &[u8], at: i64) -> Result<VerifiedPackage> 
 }
 
 fn validate_contents(files: &PackageFiles) -> Result<(Manifest, Option<oas3::OpenApiV3Spec>)> {
-    let manifest = read_manifest(files)?;
+    let mut manifest = read_manifest(files)?;
     let metadata = &manifest.release;
     let name = metadata.name.as_str();
     if name == "std" {
@@ -87,7 +87,8 @@ fn validate_contents(files: &PackageFiles) -> Result<(Manifest, Option<oas3::Ope
                 "ordinary Lib name conflicts with the device system namespace",
             ));
         }
-        let raw = package_openapi(files)?;
+        let backend = waz_backend(files).ok_or_else(|| invalid("package has no backend"))?;
+        let (raw, versions) = super::manifest::sections(backend, super::ComponentSource::Archive)?;
         let api = super::validate_openapi(raw)?;
         if standard
             && api
@@ -117,14 +118,17 @@ fn validate_contents(files: &PackageFiles) -> Result<(Manifest, Option<oas3::Ope
                 "app capability requires this package's public resources",
             ));
         }
+        manifest.release.display.db_lib_versions =
+            super::manifest::database_versions(versions, &api.info.version)?;
         return Ok((manifest, Some(api)));
     }
     Ok((manifest, None))
 }
 
+#[cfg(test)]
 pub(crate) fn package_openapi(files: &PackageFiles) -> Result<&[u8]> {
     let backend = waz_backend(files).ok_or_else(|| invalid("package has no backend"))?;
-    super::embedded_openapi(backend, super::ComponentSource::Archive)
+    super::manifest::sections(backend, super::ComponentSource::Archive).map(|(api, _)| api)
 }
 
 fn verify_signature(files: &PackageFiles, publisher: &str) -> Result<()> {
@@ -201,6 +205,7 @@ fn read_manifest(files: &PackageFiles) -> Result<Manifest> {
     );
     release.dependencies = edges;
     release.display = DisplayMetadata {
+        db_lib_versions: None,
         title: Some(text(package, "title")?.into()),
         description: Some(text(package, "description")?.into()),
         license: Some(text(package, "license")?.into()),
