@@ -63,12 +63,9 @@ fn published_graph_preserves_exact_edges_and_checks_all_unchanged_callers() {
                 .matching("service", &range)
                 .is_some()
         );
-        assert_eq!(
-            validate(&installed, [&client]).is_ok(),
-            matches!(expression, "^0.4.9" | "=0.4.10")
-        );
+        assert!(validate(&installed, [&client]).is_ok());
     }
-    installed[129].dependencies[0] = DependencyEdge::new("service".into(), None, "0.4.9".into());
+    installed[129].dependencies[0] = DependencyEdge::new("service".into(), None, "=0.4.9".into());
     assert!(validate(&installed, [&provider]).is_err());
     assert!(validate([], [&provider, &provider]).is_err());
 }
@@ -174,7 +171,7 @@ fn numeric_selection_is_independent_of_storage_order_and_publisher_bound() {
     let graph = ReleaseGraph::installed(&rows);
     let edge = DependencyEdge::new("b".into(), rows[0].author.clone(), "^0.3.8".into());
     assert_eq!(graph.provider(&edge).unwrap().version.as_str(), "0.3.10");
-    let mut edge = DependencyEdge::new("b".into(), rows[0].author.clone(), "0.3.9".into());
+    let mut edge = DependencyEdge::new("b".into(), rows[0].author.clone(), "=0.3.9".into());
     assert_eq!(graph.provider(&edge).unwrap().version.as_str(), "0.3.9");
     edge.author = Some("other.dhttp.net".into());
     assert!(graph.provider(&edge).is_none());
@@ -183,7 +180,7 @@ fn numeric_selection_is_independent_of_storage_order_and_publisher_bound() {
 #[test]
 fn upgrading_a_provider_preserves_the_pinned_release() {
     let installed = [
-        package("client", "1.0.0", &[("provider", "0.3.9")]),
+        package("client", "1.0.0", &[("provider", "=0.3.9")]),
         package("provider", "0.3.9", &[]),
     ];
     let mut target = package("provider", "0.3.10", &[]);

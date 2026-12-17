@@ -1,6 +1,7 @@
 use super::{Lib, Sandbox, package_unavailable};
 use crate::sandbox::{PackageRuntime, ReleaseSlot};
 use crate::{Result, routes::lib_version::Requested};
+use jade_waz::version::Requirement;
 use semver::Version;
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use std::sync::Arc;
 // returns 503. Only advertise healthy releases on a negotiation miss.
 fn candidates<'a>(
     package: &'a PackageRuntime,
-    bound: Option<&str>,
+    bound: Option<&Requirement>,
 ) -> impl Iterator<Item = (Version, &'a ReleaseSlot)> {
     package.releases.iter().filter_map(move |(text, slot)| {
         if slot.lib.is_none() && !slot.errors.contains_key("lib") {
@@ -16,7 +17,7 @@ fn candidates<'a>(
         }
         let version = crate::package::release(text)?;
         bound
-            .is_none_or(|req| crate::package::satisfies(text, req))
+            .is_none_or(|req| req.accepts(&version))
             .then_some((version, slot))
     })
 }
@@ -24,7 +25,7 @@ fn candidates<'a>(
 pub(super) fn supported(
     sandbox: &Sandbox,
     id: &str,
-    bound: Option<&str>,
+    bound: Option<&Requirement>,
     serves: impl Fn(&Lib) -> bool,
 ) -> Vec<Version> {
     let Some(package) = sandbox.by_id.get(id) else {
@@ -46,7 +47,7 @@ pub(super) fn select<'a>(
     sandbox: &'a Sandbox,
     requested: &Requested,
     id: &str,
-    bound: Option<&str>,
+    bound: Option<&Requirement>,
     own: Option<&'a Arc<Lib>>,
 ) -> Result<Option<&'a Arc<Lib>>> {
     if let Some(own) = own {

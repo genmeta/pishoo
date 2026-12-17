@@ -427,8 +427,8 @@ readme = "https://example.com/readme"
 fn jade_signed_requirements_survive_typed_registration() {
     let signer = crate::package::tests::publisher("alice.dhttp.net", 'a');
     let dependencies = json!([
-        {"name":"pinned","version":"1.2.3"},
-        {"name":"compatible","version":"^1.2.3"}
+        {"name":"pinned","version":"=1.2.3"},
+        {"name":"compatible","version":"1.2.3"}
     ]);
     let host = ">=0.9.0, <1.0.0";
     let doc = json!({
@@ -488,12 +488,12 @@ fn signed_floor_is_checked_even_if_a_catalog_omits_it_and_survives_reopening() {
         ])
     };
     for invalid in [
-        "0.10",
+        "0..10",
         "01.0.0",
-        "^0.9",
+        "0.9 || 0.10",
         ">=1.0.0, <1.0.0",
-        "0.9.0-rc.1",
-        "1.2.3+test",
+        "=0.9.0-rc.1",
+        "1.2.3+",
         "",
     ] {
         assert!(read_package(&signed(files("1.0.0", Some(invalid)))).is_err());

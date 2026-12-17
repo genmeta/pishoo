@@ -83,18 +83,24 @@ impl wasip2::exports::http::incoming_handler::Guest for Demo {
         } else if path == format!("/{route}/info") {
             (200, me)
         } else if path == format!("/{route}") {
-            // The lab may narrow the second hop independently. Only allow a
-            // bounded decimal selector, never an arbitrary URL or header.
-            let choice = uri
-                .split_once('?')
-                .map(|(_, q)| q.strip_prefix("peer=").unwrap_or(""));
-            if choice.is_some_and(|s| {
-                s.is_empty() || s.len() > 62 || !s.bytes().all(|c| c.is_ascii_digit() || c == b'.')
-            }) {
+            // Decode only the independent second-hop selector. The router
+            // parses the requirement. Never let the query set a header name or path.
+            let query = uri.split_once('?').map(|(_, value)| value);
+            let choice = query.and_then(|q| {
+                let mut pairs = form_urlencoded::parse(q.as_bytes());
+                let (name, value) = pairs.next()?;
+                (name == "peer"
+                    && pairs.next().is_none()
+                    && !value.is_empty()
+                    && value.len() <= 1024
+                    && value.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+                .then_some(value)
+            });
+            if query.is_some() && choice.is_none() {
                 (400, json!({"self":me,"error":"invalid_peer_version"}))
             } else {
                 let mut report = json!({"self":me});
-                let (status, key, body) = match peer_info(choice, &mut report) {
+                let (status, key, body) = match peer_info(choice.as_deref(), &mut report) {
                     Ok(peer) => (200, "peer", peer),
                     Err((status, error)) => (status, "peer_error", error),
                 };

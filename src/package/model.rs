@@ -116,6 +116,15 @@ impl Registration {
         }
     }
 
+    pub(crate) fn has_bound_publisher(&self) -> bool {
+        self.author
+            .as_deref()
+            .is_some_and(|author| !author.is_empty())
+            && self.author_owner_hash.as_deref().is_some_and(|hash| {
+                hash.len() == 64 && hash.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+            })
+    }
+
     pub(super) fn resources(&self) -> impl Iterator<Item = &'static str> {
         self.has_lib
             .then_some("lib")

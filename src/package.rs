@@ -33,7 +33,7 @@ pub(crate) use manifest::{ComponentSource, api_path_matches, api_paths_overlap, 
 pub use manifest::{validate_lib, validate_openapi};
 pub(crate) use model::Registration;
 pub(crate) use plan::ReleaseGraph;
-pub(crate) use registry::{checked_documents, release_snapshot};
+pub(crate) use registry::{catalog, release_snapshot};
 #[cfg(test)]
 pub(crate) use store::install_store_package;
 #[cfg(test)]

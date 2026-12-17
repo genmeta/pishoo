@@ -99,7 +99,7 @@ impl Catalog {
         &rows[start..end]
     }
 
-    pub(super) fn active(&self, name: &str) -> Option<&Registration> {
+    pub(crate) fn active(&self, name: &str) -> Option<&Registration> {
         self.get(name, self.defaults.get(name)?)
     }
 
@@ -207,7 +207,7 @@ pub(super) fn active_releases(db: &Connection) -> Result<Vec<InstalledRelease>> 
     Ok(read_catalog(db, None, false)?.releases)
 }
 
-pub(super) fn catalog(db: &Connection) -> Result<Catalog> {
+pub(crate) fn catalog(db: &Connection) -> Result<Catalog> {
     read_catalog(db, None, true)
 }
 

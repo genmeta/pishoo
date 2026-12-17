@@ -179,7 +179,7 @@ fn import_packages(source: &Connection, destination: &Connection) -> Result<()> 
         source, destination,
         "SELECT d.package_name,d.package_version,d.dependency_name,d.version,d.expected_author FROM package_dependency d
          JOIN package_active a ON a.name=d.package_name AND a.version=d.package_version",
-        "INSERT INTO package_dependency VALUES (?1,?2,?3,?4,?5)",
+        "INSERT INTO package_dependency VALUES (?1,?2,?3,'='||?4,?5)",
     )?;
     Ok(())
 }
