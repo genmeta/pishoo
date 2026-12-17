@@ -174,6 +174,7 @@ pub struct WasmRuntime {
 
 pub(crate) struct Lib {
     pub(crate) id: String,
+    pub(crate) db_lib_versions: Option<String>,
     pub(crate) author_owner_hash: Option<String>,
     pub(crate) dependencies: HashMap<String, (String, String)>,
     pub(crate) stream_retired: tokio_util::sync::CancellationToken,
@@ -212,6 +213,7 @@ impl Lib {
         !self.stream_retired.is_cancelled()
             && self.fingerprint == Some(fingerprint)
             && self.openapi.info.version == entry.version.as_str()
+            && self.db_lib_versions == entry.display.db_lib_versions
             && self.author_owner_hash.as_deref() == entry.author_owner_hash.as_deref()
             && &self.dependencies == dependencies
     }
@@ -503,7 +505,12 @@ impl Sandbox {
         let file = registered_wasm_file(&root, id, version)?;
         let fingerprint = FileFingerprint::from(file.metadata()?);
         let bytes = read_runtime_wasm(file)?;
-        let compiled = self.runtime.compile_lib(id, &bytes)?;
+        let (compiled, versions) = self.runtime.compile_lib(id, &bytes)?;
+        if versions != entry.display.db_lib_versions {
+            return Err(Error::InvalidConfig(format!(
+                "database declaration mismatch for {id} {version}"
+            )));
+        }
         compiled.check_version(id, version)?;
         let mut proposed = routes.clone();
         crate::package::install::register_routes(&mut proposed, id, &compiled.openapi)?;
@@ -516,6 +523,7 @@ impl Sandbox {
         let mut lib = loaded?;
         *routes = proposed;
         lib.author_owner_hash = subject.map(str::to_owned);
+        lib.db_lib_versions = versions;
         lib.dependencies = dependencies;
         lib.fingerprint = Some(fingerprint);
         Ok(Arc::new(lib))

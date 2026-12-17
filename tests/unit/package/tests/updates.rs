@@ -48,6 +48,92 @@ pub(super) fn release(
     )
 }
 
+fn database_release(version: &str, requirements: &[&str]) -> (String, Vec<u8>) {
+    let mut wasm =
+        include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm").to_vec();
+    let name = b"pishoo:db-lib-versions";
+    for raw in requirements {
+        let len = 1 + name.len() + raw.len();
+        assert!(len < 128);
+        wasm.extend([0, len as u8, name.len() as u8]);
+        wasm.extend(name);
+        wasm.extend(raw.as_bytes());
+    }
+    let doc = json!({
+        "openapi":"3.1.0","info":{"title":"Notes","version":version,"description":"Notes","license":{"name":"MIT"}},
+        "x-pishoo":{"publisher":"alice.dhttp.net","name":"notes","dependencies":[]},
+        "paths":{}
+    });
+    (
+        "alice.dhttp.net/notes".into(),
+        package_fixture(
+            &doc,
+            &wasm,
+            BTreeMap::new(),
+            &publisher("alice.dhttp.net", 'a'),
+        ),
+    )
+}
+
+#[test]
+fn shared_database_policy_rejects_before_activation_and_survives_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    crate::configure(&profile, None, true).unwrap();
+    let runtime = Arc::new(WasmRuntime::new().unwrap());
+    let mut sandbox = Sandbox::new(runtime.clone());
+    let old = database_release("0.3.1", &[]);
+    let id = old.0.clone();
+    install_packages(&profile, &[old], &mut sandbox).unwrap();
+    let path = lib_data_path(&profile, &id).join("database");
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "CREATE TABLE note(id INTEGER PRIMARY KEY); INSERT INTO note VALUES(7); PRAGMA user_version=9;"
+    ).unwrap();
+    let before = installed_packages(&profile, None).unwrap();
+    let conflict = database_release("0.3.2", &[">=0.3.2"]);
+    let err = install_packages(&profile, &[conflict], &mut sandbox).unwrap_err();
+    assert!(matches!(err, Error::DatabaseLibConflict(_)));
+    assert_eq!(
+        crate::error::respond(err).status(),
+        http::StatusCode::CONFLICT
+    );
+    assert_eq!(before, installed_packages(&profile, None).unwrap());
+    assert!(sandbox.lib_at(&id, "0.3.1").is_some());
+    assert!(!profile.join("lib/notes.wasm.0.3.2").exists());
+    let compatible = database_release("0.3.3", &[">=0.3.1"]);
+    install_packages(&profile, &[compatible], &mut sandbox).unwrap();
+    let mut restarted = Sandbox::new(runtime);
+    restarted.load_libs(&profile).unwrap();
+    for version in ["0.3.1", "0.3.3"] {
+        assert!(restarted.lib_at(&id, version).is_some());
+    }
+    let current = installed_packages(&profile, None).unwrap();
+    assert_eq!(current[0]["db_lib_versions"], ">=0.3.1");
+    let err =
+        install_packages(&profile, &[database_release("0.3.0", &[])], &mut restarted).unwrap_err();
+    assert!(matches!(err, Error::DatabaseLibConflict(_)));
+    assert_eq!(current, installed_packages(&profile, None).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("SELECT id FROM note", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        7
+    );
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        9
+    );
+}
+
+#[test]
+fn signed_database_declaration_must_be_unique_valid_and_include_the_release() {
+    for invalid in [&[""][..], &["bad"], &[">=0.3.3"], &["=0.3.2", "=0.3.2"]] {
+        let bytes = database_release("0.3.2", invalid).1;
+        assert!(read_package(&bytes).is_err(), "{invalid:?}");
+    }
+}
+
 fn releases(version: &str) -> Vec<(String, Vec<u8>)> {
     vec![
         release("profile", version, false, &[]),

@@ -44,6 +44,7 @@ pub(crate) fn respond_status(status: StatusCode, error: Error) -> axum::response
     let code = match &error {
         Error::PackagePolicy { code, .. } => Some(*code),
         Error::PackageInUse(_) => Some("package_in_use"),
+        Error::DatabaseLibConflict(_) => Some("database_lib_version_conflict"),
         Error::SigningStatusUnavailable => Some("signing_status_unavailable"),
         _ => None,
     };
@@ -66,6 +67,7 @@ pub enum Error {
         status: StatusCode,
     },
     PackageInUse(Vec<(String, String)>),
+    DatabaseLibConflict(String),
     SigningStatusUnavailable,
     IdentityMismatch,
     MissingHandshake,
@@ -89,7 +91,7 @@ impl Error {
     pub(crate) fn status(&self) -> StatusCode {
         match self {
             Self::PackagePolicy { status, .. } => *status,
-            Self::PackageInUse(_) => StatusCode::CONFLICT,
+            Self::PackageInUse(_) | Self::DatabaseLibConflict(_) => StatusCode::CONFLICT,
             Self::SigningStatusUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::IdentityMismatch => StatusCode::MISDIRECTED_REQUEST,
@@ -116,6 +118,7 @@ impl std::fmt::Display for Error {
             ),
             Self::SigningStatusUnavailable => f.write_str("signing_status_unavailable"),
             Self::BadRequest(s)
+            | Self::DatabaseLibConflict(s)
             | Self::InvalidConfig(s)
             | Self::InvalidComponent(s)
             | Self::InvalidIdentity(s) => f.write_str(s),

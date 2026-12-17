@@ -26,6 +26,38 @@ fn installed(release: Registration) -> InstalledRelease {
 }
 
 #[test]
+fn database_requirements_apply_to_retained_libs_in_both_directions() {
+    let mut middle = package("notes", "0.3.10", &[]);
+    middle.display.db_lib_versions = Some(">=0.3.9, <0.4".into());
+    let oldest = package("notes", "0.3.9", &[]);
+    let too_old = package("notes", "0.3.8", &[]);
+    let too_new = package("notes", "0.4.0", &[]);
+    let mut app = package("notes", "0.2.0", &[]);
+    app.has_app = true;
+    app.has_lib = false;
+    let unrelated = package("calendar", "0.1.0", &[]);
+    check_set([&middle, &app, &oldest, &unrelated]).unwrap();
+    let pinned = package("pinned", "1.0.0", &[("notes", "=0.3.8")]);
+    let flexible = package("flexible", "1.0.0", &[("notes", "^0.3.8")]);
+    let detail = validate([&too_old, &pinned, &flexible], [&middle])
+        .unwrap_err()
+        .to_string();
+    assert!(detail.contains("pinned 1.0.0 (=0.3.8)"));
+    assert!(!detail.contains("flexible"));
+    for other in [&too_old, &too_new] {
+        for result in [
+            validate([other, &oldest], [&middle]),
+            validate([&middle], [other]),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.status(), http::StatusCode::CONFLICT);
+            assert!(matches!(err, Error::DatabaseLibConflict(_)));
+            assert!(err.to_string().contains(other.version.as_str()));
+        }
+    }
+}
+
+#[test]
 fn retained_callers_keep_distinct_edges_when_an_upgrade_stops_halfway() {
     let mut set = vec![
         package("a", "0.7.0", &[("b", "0.3.0")]),
