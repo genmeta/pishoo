@@ -88,6 +88,31 @@ Jade also declares `docs.manual` automatically when `docs/manual.md` exists.
 Root README and CHANGELOG files remain project documentation. Their release
 entry points are the URLs in `[docs]`.
 
+## Shared database compatibility
+
+A Lib can restrict which releases of the same package may share its volume.
+Include one optional `pishoo:db-lib-versions` custom section in the backend
+component or its Rust core module. The payload is a UTF-8 Cargo version
+requirement of at most 256 bytes and must include the declaring release.
+The WAZ signature covers the component. This adds no manifest field.
+
+```rust
+#[cfg(target_arch = "wasm32")]
+#[used]
+#[unsafe(link_section = "pishoo:db-lib-versions")]
+static DB_LIB_VERSIONS: [u8; 7] = *b">=0.3.2";
+```
+
+This example excludes a retained 0.3.1 even if a different release is the
+default. Every retained Lib must satisfy every declared requirement.
+The local host reports the declaration in `db_lib_versions` and rejects a
+conflict with HTTP 409 and `database_lib_version_conflict`. A release without
+the section still has to satisfy its peers' restrictions. Older hosts may
+ignore the section. Set the verified host requirement before relying on it.
+
+The migration code separately checks the actual database layout. Raising
+the minimum Lib version does not discard import paths for older data.
+
 ## Manuals
 
 Manuals use English UTF-8 CommonMark Markdown and conventional man-style headings.

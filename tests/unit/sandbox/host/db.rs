@@ -1,5 +1,99 @@
 use super::*;
 
+#[test]
+fn shared_view_preserves_new_fields_but_cannot_emulate_upsert_or_row_counts() {
+    let db = Connection::open_in_memory().unwrap();
+    batch(
+        &db,
+        "CREATE TABLE item(id TEXT PRIMARY KEY, label TEXT NOT NULL);
+        INSERT INTO item VALUES('a','first'); PRAGMA user_version=1;",
+    )
+    .unwrap();
+    let migration = "ALTER TABLE item RENAME TO record;
+        ALTER TABLE record RENAME COLUMN label TO title;
+        ALTER TABLE record ADD COLUMN note TEXT;
+        CREATE VIEW item(id,label) AS SELECT id,title FROM record;
+        CREATE TRIGGER item_add INSTEAD OF INSERT ON item BEGIN
+            INSERT INTO record(id,title) VALUES(NEW.id,NEW.label);
+        END;
+        CREATE TRIGGER item_edit INSTEAD OF UPDATE ON item BEGIN
+            UPDATE record SET id=NEW.id,title=NEW.label WHERE id=OLD.id;
+        END;
+        CREATE TRIGGER item_remove INSTEAD OF DELETE ON item BEGIN
+            DELETE FROM record WHERE id=OLD.id;
+        END;
+        PRAGMA user_version=2;";
+    // Transaction control belongs to the host, DDL and DML go through guest_sql.
+    let tx = db.unchecked_transaction().unwrap();
+    batch(&tx, migration).unwrap();
+    tx.rollback().unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    let tx = db.unchecked_transaction().unwrap();
+    batch(&tx, migration).unwrap();
+    tx.commit().unwrap();
+    batch(
+        &db,
+        "UPDATE record SET note='keep' WHERE id='a';
+        INSERT INTO item VALUES('b','old insert');",
+    )
+    .unwrap();
+    let update = execute(
+        &db,
+        "UPDATE item SET label='new title' WHERE id='a'",
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(update.rows_affected, 0);
+    assert_eq!(
+        query(
+            &db,
+            "SELECT 1 FROM record WHERE title='new title' AND note='keep'",
+            vec![]
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    assert_eq!(
+        query(
+            &db,
+            "SELECT 1 FROM record WHERE id='b' AND note IS NULL",
+            vec![]
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    assert!(matches!(
+        execute(
+            &db,
+            "INSERT INTO item VALUES('a','lost')
+        ON CONFLICT(id) DO UPDATE SET label=excluded.label",
+            vec![]
+        ),
+        Err(DbError::InvalidSql(_))
+    ));
+    batch(
+        &db,
+        "DELETE FROM item WHERE id='b'; UPDATE record SET title='changed' WHERE id='a';",
+    )
+    .unwrap();
+    assert_eq!(
+        query(&db, "SELECT 1 FROM item WHERE label='changed'", vec![])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        query(&db, "SELECT id FROM record", vec![]).unwrap().len(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn sandbox_database_limits_sqlite_allocations_before_materializing_rows() {
     let dir = tempfile::tempdir().unwrap();

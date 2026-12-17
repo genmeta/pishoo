@@ -216,6 +216,7 @@ fn commit(
                 &lib_data_path(profile, id),
             )?;
             lib.author_owner_hash = metadata.author_owner_hash.clone();
+            lib.db_lib_versions = metadata.display.db_lib_versions.clone();
             lib.dependencies = installed.runtime_dependencies();
             slot.lib = Some(Arc::new(lib));
         }
@@ -343,7 +344,9 @@ pub fn dev_install_packages(profile: &IdentityProfile, options: &[DevInstall<'_>
         let mut resources = Vec::new();
         if let Some(wasm) = wasm {
             let bytes = read_runtime_wasm(File::open(wasm)?)?;
-            let openapi = super::validate_lib(&bytes)?;
+            let (openapi, versions) =
+                super::component_metadata(&bytes, super::ComponentSource::Standalone)?;
+            metadata.display.db_lib_versions = versions;
             let runtime = runtime.as_ref().unwrap();
             let compiled = runtime.compile_validated_lib(id, &bytes, openapi)?;
             compiled.check_version(id, version)?;

@@ -701,8 +701,10 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
     );
     {
         let db = rusqlite::Connection::open(data.join("database")).unwrap();
-        db.execute_batch(&std::fs::read_to_string(repo.join("src/sql/schema.sql")).unwrap())
-            .unwrap();
+        db.execute_batch(
+            &std::fs::read_to_string(repo.join("src/sql/migrations/v9_schema.sql")).unwrap(),
+        )
+        .unwrap();
         db.pragma_update(None, "user_version", 9).unwrap();
         let (media_type, content) = if large_image {
             let mut image = vec![0; 512 * 1024];
