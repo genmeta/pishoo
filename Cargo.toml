@@ -31,6 +31,7 @@ tempfile = "3"
 der = "0.7"
 sha1 = "0.10"
 x509-cert = "0.2"
+x509-ocsp = "0.2"
 x509-parser = "0.18"
 webpki = { package = "rustls-webpki", version = "=0.103.16", features = ["ring", "std"] }
 semver = "1"
@@ -71,7 +72,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 toml = "0.9"
 zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
-x509-ocsp = "0.2"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 hyper = { version = "1", features = ["server", "http1"] }
 tokio = { version = "1", features = ["test-util"] }

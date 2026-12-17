@@ -3,9 +3,12 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use axum::Router;
 use futures::{StreamExt, stream::FuturesUnordered};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::{
+    sync::{Mutex, Notify, mpsc},
+    time::Instant,
+};
 
-use super::Server;
+use super::{LoadError, Server, ocsp::OcspRetry};
 use crate::{
     Error, Result,
     identity::{HomeScope, IdentityHome, IdentityProfile, service_home_scope},
@@ -113,6 +116,7 @@ pub(super) struct Reconciler {
     runtime: Arc<WasmRuntime>,
     system_router: Router<Router>,
     notify: Arc<Notify>,
+    ocsp_retries: BTreeMap<PathBuf, OcspRetry>,
     pub(super) servers: BTreeMap<String, Server>,
 }
 
@@ -132,6 +136,7 @@ impl Reconciler {
             runtime,
             system_router,
             notify,
+            ocsp_retries: BTreeMap::new(),
             servers: BTreeMap::new(),
         }
     }
@@ -155,22 +160,92 @@ impl Reconciler {
             self.stop(&name).await;
             tracing::info!(identity = %name, "Server removed");
         }
-        for (name, profile) in profiles {
-            if let Err(error) = self.reconcile_profile(&name, profile).await {
-                tracing::warn!(identity = %name, %error, "Server configuration was not applied");
-            }
-        }
+        self.apply_profiles(profiles.into_values(), false).await;
         Ok(())
     }
 
-    async fn reconcile_profile(&mut self, name: &str, profile: IdentityProfile) -> Result<()> {
+    pub(super) async fn wait_for_ocsp_retry(&mut self) {
+        let Some(due) = self.ocsp_retries.values().map(|retry| retry.due).min() else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(due) => {}
+            _ = super::ocsp::network_recovered() => {
+                let now = Instant::now();
+                for retry in self.ocsp_retries.values_mut() {
+                    retry.due = now;
+                }
+            }
+        }
+    }
+
+    pub(super) async fn retry_ocsp(&mut self, scope: HomeScope) -> Result<()> {
+        // If discovery fails, keep the pending identities without spinning on an elapsed timer.
+        let now = Instant::now();
+        let discovery = async {
+            let user_homes = account_homes_for_scope(scope)?;
+            system::recover(&self.database).await?;
+            discover_profiles(&self.home, user_homes.as_deref())
+        }
+        .await;
+        let profiles = discovery.inspect_err(|_| {
+            for retry in self
+                .ocsp_retries
+                .values_mut()
+                .filter(|retry| retry.due <= now)
+            {
+                retry.due = Instant::now() + retry.delay();
+            }
+        })?;
+        self.apply_profiles(profiles, true).await;
+        Ok(())
+    }
+
+    async fn apply_profiles(
+        &mut self,
+        profiles: impl IntoIterator<Item = IdentityProfile>,
+        retry_only: bool,
+    ) {
+        // Only carry forward retries for profiles still discovered at the original path.
+        let mut pending = std::mem::take(&mut self.ocsp_retries);
+        for profile in profiles {
+            let path = profile.path().to_owned();
+            let previous = pending.remove(&path);
+            if retry_only {
+                let Some(retry) = previous else { continue };
+                if retry.due > Instant::now() {
+                    self.ocsp_retries.insert(path, retry);
+                    continue;
+                }
+            }
+            let name = profile.name().to_owned();
+            match self.reconcile_profile(&name, profile).await {
+                Err(LoadError::Ocsp(error)) => {
+                    let retry = OcspRetry::next(previous);
+                    let retry_seconds = retry.delay().as_secs();
+                    self.ocsp_retries.insert(path, retry);
+                    tracing::warn!(identity = %name, %error, retry_seconds, "OCSP unavailable at startup, will retry");
+                }
+                Err(LoadError::Other(error)) => {
+                    tracing::warn!(identity = %name, %error, "Server configuration was not applied");
+                }
+                Ok(()) => {}
+            }
+        }
+    }
+
+    async fn reconcile_profile(
+        &mut self,
+        name: &str,
+        profile: IdentityProfile,
+    ) -> std::result::Result<(), LoadError> {
         match (self.servers.get_mut(name), load_enabled_config(&profile)?) {
             (Some(server), Some(config)) if server.config != config => {
                 if let Err(error) = apply_config(server, config) {
                     if server.listener.is_none() {
                         self.stop(name).await;
                     }
-                    return Err(error);
+                    return Err(error.into());
                 }
                 tracing::info!(identity = name, "Server configuration applied");
             }
@@ -192,7 +267,7 @@ impl Reconciler {
                         if let Err(cleanup) = server.close().await {
                             tracing::warn!(identity = name, %cleanup, "Server cleanup failed");
                         }
-                        return Err(error);
+                        return Err(error.into());
                     }
                     self.servers.insert(name.to_owned(), server);
                     tracing::info!(identity = name, "Server enabled");
@@ -255,11 +330,11 @@ pub(super) async fn load_profile(
     runtime: Arc<WasmRuntime>,
     system_router: Router<Router>,
     notify: Arc<Notify>,
-) -> Result<Option<Server>> {
+) -> std::result::Result<Option<Server>, LoadError> {
     let name = profile.name().to_owned();
     match Server::load(profile, config, runtime, system_router, notify).await {
         Ok(server) => Ok(Some(server)),
-        Err(error @ Error::InvalidIdentity(_)) => {
+        Err(LoadError::Other(error @ Error::InvalidIdentity(_))) => {
             tracing::warn!(identity = %name, %error, "Skipping identity");
             Ok(None)
         }

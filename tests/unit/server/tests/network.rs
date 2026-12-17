@@ -20,6 +20,9 @@ async fn load_server(profile: IdentityProfile, runtime: Arc<WasmRuntime>) -> Res
         Arc::new(Notify::new()),
     )
     .await
+    .map_err(|error| match error {
+        LoadError::Other(error) | LoadError::Ocsp(error) => error,
+    })
 }
 
 #[path = "network/communication_workspace.rs"]
@@ -328,15 +331,7 @@ async fn owner_bytes(
     (status, json)
 }
 
-#[tokio::test]
-#[ignore = "run alone; requires OpenSSL/local TCP+UDP and owns global TLS/DNS/DHTTP_HOME"]
-async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    use der::Decode;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let root = tempfile::tempdir().unwrap();
+async fn ocsp_fixture(root: &tempfile::TempDir) -> tokio::net::TcpListener {
     credentials::generate(root.path(), &[("receiver", "receiver.dhttp.net")]);
     let responder = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}/ocsp", responder.local_addr().unwrap());
@@ -407,21 +402,16 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
     sign_ocsp("shorter.ocsp", "1");
     sign_ocsp("renewed.ocsp", "6");
     sign_ocsp("cached.ocsp", "8");
-    let shorter = std::fs::read(root.path().join("shorter.ocsp")).unwrap();
-    let renewed = std::fs::read(root.path().join("renewed.ocsp")).unwrap();
-    let cached = std::fs::read(root.path().join("cached.ocsp")).unwrap();
-    let before = std::fs::read(root.path().join("receiver/ssl/stapling.ocsp")).unwrap();
-    assert_ne!(renewed, before);
+    responder
+}
 
-    let responses = [
-        before.clone(), // Initial load must replace the one-day staple.
-        shorter.clone(),
-        before.clone(),
-        renewed.clone(),
-        renewed.clone(),
-        b"invalid OCSP".to_vec(),
-    ];
-    let responder_task = tokio::spawn(async move {
+fn serve_ocsp<const N: usize>(
+    responder: tokio::net::TcpListener,
+    responses: [Vec<u8>; N],
+) -> tokio::task::JoinHandle<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::spawn(async move {
         for body in responses {
             let (mut socket, _) = responder.accept().await.unwrap();
             let mut request = Vec::new();
@@ -450,7 +440,90 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
             socket.write_all(&body).await.unwrap();
             socket.shutdown().await.unwrap();
         }
-    });
+    })
+}
+
+#[tokio::test]
+#[ignore = "run alone; requires OpenSSL/local TCP+UDP and owns global TLS"]
+async fn startup_ocsp_failure_retries_until_verified_and_then_listens() {
+    use crate::identity::HomeScope;
+    let root = tempfile::tempdir().unwrap();
+    let responder = ocsp_fixture(&root).await;
+    let home = IdentityHome::new(root.path().into());
+    let receiver = profile(root.path(), "receiver");
+    crate::setup::open_config(&receiver, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .unwrap()
+        .execute("INSERT INTO setting VALUES('listen','loopback')", [])
+        .unwrap();
+    let valid = std::fs::read(receiver.ocsp_path()).unwrap();
+    let stale = b"invalid cached response";
+    std::fs::write(receiver.ocsp_path(), stale).unwrap();
+    let responder = serve_ocsp(responder, [b"invalid OCSP".to_vec(), valid.clone()]);
+    dhttp::init().await.unwrap();
+    qtls::RootCerts::set([qtls::CertificateDer::from(
+        std::fs::read(root.path().join("ca.der")).unwrap(),
+    )])
+    .unwrap();
+    let (commands, _control) = tokio::sync::mpsc::channel(1);
+    let mut host = reconcile::Reconciler::new(
+        home.clone(),
+        crate::system::open(&home).unwrap(),
+        Arc::new(WasmRuntime::new().unwrap()),
+        commands,
+        Arc::new(Notify::new()),
+    );
+    host.reconcile(None).await.unwrap();
+    assert!(host.servers.is_empty());
+    assert_eq!(std::fs::read(receiver.ocsp_path()).unwrap(), stale);
+    tokio::time::pause();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(9), host.wait_for_ocsp_retry())
+            .await
+            .is_err()
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::timeout(Duration::from_secs(1), host.wait_for_ocsp_retry())
+        .await
+        .unwrap();
+    tokio::time::resume();
+    host.retry_ocsp(HomeScope::User).await.unwrap();
+    let server = &host.servers[receiver.name()];
+    assert!(server.listener.is_some());
+    assert!(server.renewal.is_some());
+    assert_eq!(
+        server.endpoint.local_authority().unwrap().unwrap().ocsp(),
+        valid
+    );
+    assert_eq!(std::fs::read(receiver.ocsp_path()).unwrap(), valid);
+    assert!(futures::poll!(std::pin::pin!(host.wait_for_ocsp_retry())).is_pending());
+    responder.await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "run alone; requires OpenSSL/local TCP+UDP and owns global TLS/DNS/DHTTP_HOME"]
+async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() {
+    use std::{os::unix::fs::PermissionsExt as _, time::SystemTime};
+
+    use der::Decode;
+
+    let root = tempfile::tempdir().unwrap();
+    let responder = ocsp_fixture(&root).await;
+    let shorter = std::fs::read(root.path().join("shorter.ocsp")).unwrap();
+    let renewed = std::fs::read(root.path().join("renewed.ocsp")).unwrap();
+    let cached = std::fs::read(root.path().join("cached.ocsp")).unwrap();
+    let before = std::fs::read(root.path().join("receiver/ssl/stapling.ocsp")).unwrap();
+    assert_ne!(renewed, before);
+
+    let responses = [
+        before.clone(), // Only the first scheduled renewal should request this.
+        shorter.clone(),
+        before.clone(),
+        renewed.clone(),
+        renewed.clone(),
+        b"invalid OCSP".to_vec(),
+    ];
+    let responder_task = serve_ocsp(responder, responses);
     let _responder = scopeguard::guard(responder_task, |task| task.abort());
     // A system service can load a profile outside its own default home. Keep a
     // same-name profile there so reloading by name would silently use its old staple.
@@ -464,7 +537,7 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
         )
         .unwrap();
     }
-    std::fs::write(root.path().join("receiver/ssl/stapling.ocsp"), shorter).unwrap();
+    std::fs::write(root.path().join("receiver/ssl/stapling.ocsp"), &shorter).unwrap();
     let old_home = std::env::var_os("DHTTP_HOME");
     unsafe {
         std::env::set_var("DHTTP_HOME", process_home.path());
@@ -491,11 +564,13 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
     let mut server = load_server(profile, Arc::new(WasmRuntime::new().unwrap()))
         .await
         .unwrap();
+    // A valid one-day staple starts without fetching and renews 12 hours after issuance.
     assert_eq!(
         server.endpoint.local_authority().unwrap().unwrap().ocsp(),
-        before
+        shorter
     );
-    assert_eq!(std::fs::read(server.profile.ocsp_path()).unwrap(), before);
+    assert_eq!(std::fs::read(server.profile.ocsp_path()).unwrap(), shorter);
+    let check = |now| renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key, now);
     let authority = server.endpoint.local_authority().unwrap().unwrap();
     let proof = authority.ocsp();
     let response = x509_ocsp::OcspResponse::from_der(proof)
@@ -503,22 +578,26 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
         .response_bytes
         .unwrap();
     let basic = x509_ocsp::BasicOcspResponse::from_der(response.response.as_bytes()).unwrap();
-    let expiry = basic.tbs_response_data.responses[0]
-        .next_update
-        .unwrap()
-        .0
-        .to_unix_duration();
-    for (remaining, fresh) in [
-        (OCSP_PERIOD + Duration::from_secs(1), true),
-        (OCSP_PERIOD, false),
-        (Duration::from_secs(2 * 3600), false),
-    ] {
-        let now = qtls::UnixTime::since_unix_epoch(expiry - remaining);
-        assert_eq!(
-            ocsp::fresh_for_startup(proof, authority.certificates(), now),
-            fresh
-        );
-    }
+    let single = &basic.tbs_response_data.responses[0];
+    let issued = SystemTime::UNIX_EPOCH + single.this_update.0.to_unix_duration();
+    let due = issued + Duration::from_secs(12 * 3600);
+    assert_eq!(check(SystemTime::now()).await.unwrap(), due);
+    assert_eq!(check(due - Duration::from_secs(1)).await.unwrap(), due);
+    let expired = single.next_update.unwrap().0.to_unix_duration() + Duration::from_secs(1);
+    assert!(
+        qtls::validate_ocsp(
+            proof,
+            authority.certificates(),
+            qtls::UnixTime::since_unix_epoch(expired)
+        )
+        .is_err()
+    );
+    let next_due = check(due).await.unwrap();
+    assert_eq!(std::fs::read(server.profile.ocsp_path()).unwrap(), before);
+    assert_eq!(
+        check(next_due - Duration::from_secs(1)).await.unwrap(),
+        next_due
+    );
     // Keep the in-memory configuration and application resources through the update.
     let endpoint_clone = server.endpoint.clone();
     let app = server.router.clone();
@@ -550,16 +629,19 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
     std::fs::set_permissions(&staged_key, std::fs::Permissions::from_mode(0o400)).unwrap();
     std::fs::rename(staged_key, server.profile.key_path()).unwrap();
 
-    // Four days remaining is within the six-day renewal window: fetch even though it is
-    // longer than the 72-hour polling period. Shorter/equal responses must leave bytes intact.
+    // Shorter/equal responses must leave bytes intact and enter retry backoff.
     let modified = std::fs::metadata(server.profile.ocsp_path())
         .unwrap()
         .modified()
         .unwrap();
     for _ in 0..2 {
-        renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
-            .await
-            .unwrap();
+        assert!(
+            check(next_due)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("did not extend")
+        );
         assert_eq!(
             server.endpoint.local_authority().unwrap().unwrap().ocsp(),
             before
@@ -574,9 +656,8 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
         );
     }
 
-    renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
-        .await
-        .unwrap();
+    let renewed_due = check(next_due).await.unwrap();
+    assert!(renewed_due > next_due);
     assert_eq!(
         server.endpoint.local_authority().unwrap().unwrap().ocsp(),
         renewed
@@ -617,20 +698,14 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
         server.name()
     );
     // Equal lifetime after a successful renewal also preserves the selected response.
-    renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
-        .await
-        .unwrap();
+    assert!(check(renewed_due).await.is_err());
     assert_eq!(
         server.endpoint.local_authority().unwrap().unwrap().ocsp(),
         renewed
     );
     assert_eq!(std::fs::read(server.profile.ocsp_path()).unwrap(), renewed);
 
-    assert!(
-        renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
-            .await
-            .is_err()
-    );
+    assert!(check(renewed_due).await.is_err());
     assert_eq!(
         server.endpoint.local_authority().unwrap().unwrap().ocsp(),
         renewed
@@ -647,9 +722,7 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
     // A longer proof installed on disk since startup is loaded without a network fetch.
     // The responder has closed, so any attempted fetch would fail this renewal.
     std::fs::write(server.profile.ocsp_path(), &cached).unwrap();
-    renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
-        .await
-        .unwrap();
+    check(renewed_due).await.unwrap();
     assert_eq!(
         server.endpoint.local_authority().unwrap().unwrap().ocsp(),
         cached
@@ -658,9 +731,7 @@ async fn ocsp_refresh_replaces_live_credentials_without_reloading_application() 
 
     // A long-lived in-memory proof also skips fetching and repairs an invalid disk cache.
     std::fs::write(server.profile.ocsp_path(), b"invalid cache").unwrap();
-    renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
-        .await
-        .unwrap();
+    check(SystemTime::now()).await.unwrap();
     assert_eq!(
         server.endpoint.local_authority().unwrap().unwrap().ocsp(),
         cached
