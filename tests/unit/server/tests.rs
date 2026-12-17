@@ -321,9 +321,14 @@ async fn failed_ocsp_refresh_preserves_loaded_credentials_and_cache() {
     std::fs::write(server.profile.ocsp_path(), b"existing cache").unwrap();
     // This fixture has no responder URI; fetching must fail before changing any resource.
     assert!(
-        renew_ocsp(&server.profile, &server.endpoint, &server.ocsp_key)
-            .await
-            .is_err()
+        renew_ocsp(
+            &server.profile,
+            &server.endpoint,
+            &server.ocsp_key,
+            std::time::SystemTime::now()
+        )
+        .await
+        .is_err()
     );
     assert_eq!(
         server.endpoint.local_authority().unwrap().unwrap().ocsp(),
@@ -337,15 +342,96 @@ async fn failed_ocsp_refresh_preserves_loaded_credentials_and_cache() {
     server.close().await.unwrap();
 }
 
+fn ocsp_test_certificate(uri: &str) -> rcgen::Certificate {
+    use der::Encode;
+    use x509_cert::ext::pkix::{AccessDescription, AuthorityInfoAccessSyntax, name::GeneralName};
+
+    let aia = AuthorityInfoAccessSyntax(vec![AccessDescription {
+        access_method: "1.3.6.1.5.5.7.48.1".parse().unwrap(),
+        access_location: GeneralName::UniformResourceIdentifier(
+            der::asn1::Ia5String::new(uri).unwrap(),
+        ),
+    }]);
+    let mut params = rcgen::CertificateParams::new(vec!["owner.dhttp.net".into()]).unwrap();
+    params.serial_number = Some(42u64.into());
+    params
+        .custom_extensions
+        .push(rcgen::CustomExtension::from_oid_content(
+            &[1, 3, 6, 1, 5, 5, 7, 1, 1],
+            aia.to_der().unwrap(),
+        ));
+    params
+        .self_signed(&rcgen::KeyPair::generate().unwrap())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn startup_ocsp_retry_rescans_only_pending_profiles_and_cancels_disabled_or_removed() {
+    use crate::identity::HomeScope;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = IdentityHome::new(root.path().join("home"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let certificate =
+        ocsp_test_certificate(&format!("http://{}/ocsp", listener.local_addr().unwrap()));
+    let connection_failures = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            drop(socket);
+        }
+    });
+    let _failures = scopeguard::guard(connection_failures, |task| task.abort());
+    let configure = |name: &str| {
+        let profile = home.identity_profile(name).unwrap();
+        std::fs::create_dir_all(profile.ssl_dir()).unwrap();
+        std::fs::write(profile.cert_path(), certificate.pem().repeat(2)).unwrap();
+        crate::configure(&profile, Some("internal"), true).unwrap();
+        profile
+    };
+    let disabled = configure("owner");
+    let removed = configure("removed");
+    let (commands, _control) = tokio::sync::mpsc::channel(1);
+    let mut host = reconcile::Reconciler::new(
+        home.clone(),
+        crate::system::open(&home).unwrap(),
+        Arc::new(WasmRuntime::new().unwrap()),
+        commands,
+        Arc::new(Notify::new()),
+    );
+    host.reconcile(None).await.unwrap();
+    assert!(host.servers.is_empty());
+    tokio::time::pause();
+    tokio::time::timeout(Duration::from_secs(11), host.wait_for_ocsp_retry())
+        .await
+        .unwrap();
+    let moved = root.path().join("moved");
+    std::fs::rename(home.as_path(), &moved).unwrap();
+    assert!(host.retry_ocsp(HomeScope::User).await.is_err());
+    assert!(futures::poll!(std::pin::pin!(host.wait_for_ocsp_retry())).is_pending());
+    std::fs::rename(moved, home.as_path()).unwrap();
+    crate::configure(&disabled, Some("off"), false).unwrap();
+    std::fs::rename(removed.path(), root.path().join("removed")).unwrap();
+    // A new configured profile would fail fetching too, but a timer is not a full reload.
+    configure("unrelated");
+    tokio::time::advance(Duration::from_secs(11)).await;
+    host.retry_ocsp(HomeScope::User).await.unwrap();
+    assert!(host.servers.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(360), host.wait_for_ocsp_retry())
+            .await
+            .is_err()
+    );
+    host.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn ocsp_fetch_checks_the_request_and_rejects_untrusted_responder_results() {
     use std::{convert::Infallible, time::Duration};
 
     use bytes::Bytes;
-    use der::{Decode, Encode};
+    use der::Decode;
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
-    use x509_cert::ext::pkix::{AccessDescription, AuthorityInfoAccessSyntax, name::GeneralName};
 
     for (status, body, expected) in [
         (502, b"unavailable".to_vec(), "responder returned 502"),
@@ -355,22 +441,7 @@ async fn ocsp_fetch_checks_the_request_and_rejects_untrusted_responder_results()
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri = format!("http://{}/ocsp", listener.local_addr().unwrap());
-        let aia = AuthorityInfoAccessSyntax(vec![AccessDescription {
-            access_method: "1.3.6.1.5.5.7.48.1".parse().unwrap(),
-            access_location: GeneralName::UniformResourceIdentifier(
-                der::asn1::Ia5String::new(&uri).unwrap(),
-            ),
-        }]);
-        let mut params = rcgen::CertificateParams::new(vec!["owner.dhttp.net".into()]).unwrap();
-        params.serial_number = Some(42u64.into());
-        params
-            .custom_extensions
-            .push(rcgen::CustomExtension::from_oid_content(
-                &[1, 3, 6, 1, 5, 5, 7, 1, 1],
-                aia.to_der().unwrap(),
-            ));
-        let key = rcgen::KeyPair::generate().unwrap();
-        let certificate = params.self_signed(&key).unwrap();
+        let certificate = ocsp_test_certificate(&uri);
         let certificates = [certificate.der().clone(), certificate.der().clone()];
         let responder = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
@@ -459,6 +530,9 @@ async fn load_profile(
         Arc::new(Notify::new()),
     )
     .await
+    .map_err(|error| match error {
+        LoadError::Other(error) | LoadError::Ocsp(error) => error,
+    })
 }
 
 async fn server(root: &std::path::Path) -> Server {

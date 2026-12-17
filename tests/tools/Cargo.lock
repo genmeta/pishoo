@@ -2873,6 +2873,7 @@ dependencies = [
  "wasmtime-wasi",
  "wasmtime-wasi-http",
  "x509-cert 0.2.5",
+ "x509-ocsp 0.2.1",
  "x509-parser",
 ]
 

@@ -30,9 +30,6 @@ use self::{
     ocsp::{cache_ocsp, fetch_ocsp},
 };
 
-#[cfg(test)]
-use self::ocsp::OCSP_PERIOD;
-
 struct Server {
     profile: IdentityProfile,
     endpoint: dhttp::Endpoint,
@@ -244,25 +241,46 @@ async fn serve_request<W: std::io::Write>(
     response
 }
 
+#[derive(Debug)]
+enum LoadError {
+    Ocsp(Error),
+    Other(Error),
+}
+
+impl From<Error> for LoadError {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
 impl Server {
-    pub(super) async fn load(
+    async fn load(
         profile: IdentityProfile,
         config: ServerConfig,
         runtime: Arc<WasmRuntime>,
         system_router: Router<Router>,
         reconcile_notify: Arc<Notify>,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, LoadError> {
         initialize_directories(&profile)?;
         let certs = profile
             .load_certificates()
             .await
             .map_err(|e| Error::InvalidIdentity(e.to_string()))?;
         let staple = match profile.load_ocsp().await {
-            Ok(response) if ocsp::fresh_for_startup(&response, &certs, qtls::UnixTime::now()) => {
+            // A due renewal runs in the background once the listener is up.
+            Ok(response)
+                if qtls::validate_ocsp(&response, &certs, qtls::UnixTime::now()).is_ok() =>
+            {
                 response
             }
             _ => {
-                let response = fetch_ocsp(&certs).await?;
+                let response = fetch_ocsp(&certs).await.map_err(|error| {
+                    if ocsp::can_retry_startup(&certs) {
+                        LoadError::Ocsp(error)
+                    } else {
+                        LoadError::Other(error)
+                    }
+                })?;
                 cache_ocsp(&profile, &response)?;
                 response
             }
