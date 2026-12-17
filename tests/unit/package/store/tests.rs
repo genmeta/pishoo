@@ -192,7 +192,10 @@ fn dependency_closure_preserves_root_and_accepts_cycles() {
     };
     let manifest = |name, dependencies: &[&str]| {
         let (_, _, bytes, _) = package(name, dependencies);
-        package_metadata(&read_package(&bytes).unwrap()).unwrap()
+        super::super::format::read_package_at(&bytes, chrono::Utc::now().timestamp())
+            .unwrap()
+            .manifest
+            .release
     };
     let mut releases = [
         manifest("parent", &["first", "second"]),
@@ -201,18 +204,18 @@ fn dependency_closure_preserves_root_and_accepts_cycles() {
         manifest("shared", &[]),
     ];
     use super::super::plan::validate;
-    validate(&[], releases.iter(), false).unwrap();
+    validate([], releases.iter()).unwrap();
     releases.reverse();
-    validate(&[], releases.iter(), false).unwrap();
+    validate([], releases.iter()).unwrap();
     let cycle = [
         manifest("first", &["second"]),
         manifest("second", &["first"]),
     ];
-    validate(&[], cycle.iter(), false).unwrap();
-    assert!(validate(&[], cycle[..1].iter(), false).is_err());
+    validate([], cycle.iter()).unwrap();
+    assert!(validate([], cycle[..1].iter()).is_err());
     let mut replacement = cycle[0].clone();
-    replacement["version"] = "2.0.0".into();
-    assert!(validate(&cycle, std::slice::from_ref(&replacement).iter(), false).is_err());
+    replacement.version = ReleaseVersion::new("2.0.0".into());
+    validate(&cycle, [&replacement]).unwrap();
     let (kind, id, bytes, reused) = package("parent", &["first", "second"]);
     let container = read_package(&bytes).unwrap();
     let document: Value =
@@ -277,7 +280,7 @@ fn legacy_publication_is_a_policy_upgrade_error_before_fetching_ineligible_bytes
         serde_json::json!({"signature":{"purpose":"tls","verified_at":1}}),
     ] {
         assert!(matches!(
-            publication_time(&proof),
+            crate::package::signing::verify_receipt(&proof),
             Err(Error::PackagePolicy {
                 code: "package_policy_upgrade_required",
                 status: http::StatusCode::UNPROCESSABLE_ENTITY
@@ -288,38 +291,68 @@ fn legacy_publication_is_a_policy_upgrade_error_before_fetching_ineligible_bytes
 
 #[test]
 fn resolve_ranges_only_from_installed_or_explicit_versions() {
-    assert_eq!(resolve_requirement("0.1.5", None, None).unwrap(), "0.1.5");
+    fn resolve(raw: &str, target: Option<&str>, installed: Option<&str>) -> Result<String> {
+        let edge = DependencyEdge::new("provider".into(), None, raw.into());
+        let target = target.map(|v| ReleaseVersion::new(v.into()));
+        let installed = installed.map(|v| ReleaseVersion::new(v.into()));
+        resolve_requirement(
+            &edge,
+            target.as_ref(),
+            installed
+                .as_ref()
+                .filter(|v| edge.requirement().unwrap().matches(v.as_str())),
+        )
+        .map(str::to_owned)
+    }
     assert_eq!(
-        resolve_requirement("=0.1.5", None, Some("0.1.6")).unwrap(),
+        resolve("^0.1.5", Some("0.2.0"), Some("0.1.5")).unwrap(),
         "0.1.5"
     );
+    assert!(matches!(
+        resolve("^0.1.5", None, Some("0.1.4")),
+        Err(Error::PackagePolicy {
+            code: "dependency_unavailable",
+            ..
+        })
+    ));
+    assert_eq!(resolve("0.1.5", None, None).unwrap(), "0.1.5");
+    assert_eq!(resolve("=0.1.5", None, Some("0.1.6")).unwrap(), "0.1.5");
+    assert_eq!(resolve("^0.1.5", None, Some("0.1.7")).unwrap(), "0.1.7");
     assert_eq!(
-        resolve_requirement("^0.1.5", None, Some("0.1.7")).unwrap(),
-        "0.1.7"
-    );
-    assert_eq!(
-        resolve_requirement("^0.1.5", Some("0.1.9"), Some("0.1.7")).unwrap(),
+        resolve("^0.1.5", Some("0.1.9"), Some("0.1.7")).unwrap(),
         "0.1.9"
     );
     assert!(matches!(
-        resolve_requirement("^0.1.5", None, None),
+        resolve("^0.1.5", None, None),
         Err(crate::Error::PackagePolicy {
             code: "dependency_unavailable",
             ..
         })
     ));
     for (required, target, installed) in [
-        ("^0.1.5", Some("0.2.0"), Some("0.1.5")),
-        ("^0.1.5", None, Some("0.1.4")),
+        ("^0.1.5", Some("0.2.0"), None),
         ("0.1.5", Some("0.1.6"), None),
         ("=0.1.5", Some("0.1.6"), None),
     ] {
         assert!(matches!(
-            resolve_requirement(required, target, installed),
+            resolve(required, target, installed),
             Err(crate::Error::PackagePolicy {
                 code: "dependency_version_conflict",
                 ..
             })
         ));
+    }
+}
+
+#[test]
+fn multi_version_resolution_prefers_only_a_higher_compatible_target() {
+    let edge = DependencyEdge::new("provider".into(), None, "^0.3.8".into());
+    let local = ReleaseVersion::new("0.3.9".into());
+    for (target, expected) in [("0.3.8", "0.3.9"), ("0.3.10", "0.3.10"), ("0.4.0", "0.3.9")] {
+        let target = ReleaseVersion::new(target.into());
+        assert_eq!(
+            resolve_requirement(&edge, Some(&target), Some(&local)).unwrap(),
+            expected
+        );
     }
 }

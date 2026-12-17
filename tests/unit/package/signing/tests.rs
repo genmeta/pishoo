@@ -118,7 +118,7 @@ fn shared_vectors_require_code_signing_and_trusted_historical_time() {
 fn offline_receipts_bind_historical_time_identity_bytes_and_signer() {
     let (_, bytes, proof) = fixture("history", "1.0.0", 'a', &[]);
     let at = proof["signature"]["verified_at"].as_i64().unwrap();
-    verify_receipt(&proof, at).unwrap();
+    assert_eq!(verify_receipt(&proof).unwrap(), at);
     for key in [
         "author",
         "name",
@@ -129,17 +129,19 @@ fn offline_receipts_bind_historical_time_identity_bytes_and_signer() {
     ] {
         let mut bad = proof.clone();
         bad[key] = Value::Null;
-        assert!(verify_receipt(&bad, at).is_err(), "{key}");
+        assert!(verify_receipt(&bad).is_err(), "{key}");
     }
-    assert!(verify_receipt(&proof, at - 1).is_err());
+    let mut backdated = proof.clone();
+    backdated["signature"]["verified_at"] = (at - 1).into();
+    assert!(verify_receipt(&backdated).is_err());
     for key in ["payload", "signature", "certificates"] {
         let mut bad = proof.clone();
         bad["publication_receipt"][key] = Value::Null;
-        assert!(verify_receipt(&bad, at).is_err(), "{key}");
+        assert!(verify_receipt(&bad).is_err(), "{key}");
     }
     let files = crate::package::read_package(&bytes).unwrap();
     let (_root, _profile, db) = signing_database();
-    check_revocations(&files, &db, &Value::Null, at).unwrap();
+    check_revocations(&files, &db, None, at).unwrap();
 }
 
 fn signing_database() -> (
@@ -162,11 +164,11 @@ fn signed_crls_are_cached_and_cannot_be_rolled_back_or_omitted() {
     let (_root, profile, db) = signing_database();
     let now = chrono::Utc::now().timestamp();
     let clean = crate::package::tests::packages::revocation_list(&bytes, 1, false, false);
-    check_revocations(&files, &db, &Value::from(STANDARD.encode(&clean)), now).unwrap();
+    check_revocations(&files, &db, Some(&STANDARD.encode(&clean)), now).unwrap();
     let revoked = crate::package::tests::packages::revocation_list(&bytes, 2, true, false);
-    assert!(check_revocations(&files, &db, &Value::from(STANDARD.encode(&revoked)), now).is_err());
-    assert!(check_revocations(&files, &db, &Value::Null, now).is_err());
-    assert!(check_revocations(&files, &db, &Value::from(STANDARD.encode(&clean)), now).is_err());
+    assert!(check_revocations(&files, &db, Some(&STANDARD.encode(&revoked)), now).is_err());
+    assert!(check_revocations(&files, &db, None, now).is_err());
+    assert!(check_revocations(&files, &db, Some(&STANDARD.encode(&clean)), now).is_err());
     let (issuer, snapshot, updated): (String, Vec<u8>, i64) = db
         .query_row(
             "SELECT issuer_id,crl_der,updated_at FROM code_signing_crl",
@@ -185,12 +187,10 @@ fn signed_crls_are_cached_and_cannot_be_rolled_back_or_omitted() {
     assert!(!profile.join("trust").exists());
     let mut tampered = clean;
     *tampered.last_mut().unwrap() ^= 1;
-    assert!(check_revocations(&files, &db, &Value::from(STANDARD.encode(tampered)), now).is_err());
+    assert!(check_revocations(&files, &db, Some(&STANDARD.encode(tampered)), now).is_err());
     let (_fresh_root, _fresh_profile, fresh) = signing_database();
     let expired = crate::package::tests::packages::revocation_list(&bytes, 3, false, true);
-    assert!(
-        check_revocations(&files, &fresh, &Value::from(STANDARD.encode(expired)), now).is_err()
-    );
+    assert!(check_revocations(&files, &fresh, Some(&STANDARD.encode(expired)), now).is_err());
 }
 #[test]
 fn entire_graph_is_rejected_before_installation_and_evidence_is_persisted_atomically() {
@@ -263,9 +263,9 @@ fn owner_transfer_and_missing_old_evidence_cannot_seed_an_update_from_new_claims
     );
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute(
-        "UPDATE package SET author_subject=NULL,package_sha256=NULL,signer_fp=NULL",
-        [],
+    db.execute_batch(
+        "UPDATE package SET author_subject=NULL;
+        UPDATE package_release SET package_sha256=NULL,signer_fp=NULL;",
     )
     .unwrap();
     let legitimate = fixture("root", "2.0.0", 'a', &[]);
@@ -282,21 +282,26 @@ fn owner_transfer_and_missing_old_evidence_cannot_seed_an_update_from_new_claims
     // Even authentic historical data embedded in a new response is not
     // evidence from an independent lookup.
     assert!(crate::package::install::install_packages(&profile, &[forged], &mut sandbox).is_err());
-    let (id, bytes, proof) = legitimate;
+    let (_, bytes, proof) = legitimate;
     let package =
         crate::package::store::verify_release(&bytes, &proof, "alice.dhttp.net", "root", "2.0.0")
             .unwrap();
-    let mut releases = [crate::package::store::Release {
-        id,
+    let mut releases = [crate::package::store::Release::new(
         package,
-        proof,
-        previous: Some(old.2),
-        requested: true,
-    }];
+        &proof,
+        Some(0),
+    )];
+    let baseline = crate::package::plan::Baseline::read(&profile).unwrap();
+    let prior =
+        crate::package::store::verify_release(&old.1, &old.2, "alice.dhttp.net", "root", "1.0.0")
+            .unwrap();
+    releases[0]
+        .bind_previous(baseline.installed.versions("root"), prior)
+        .unwrap();
+    baseline.validate(&releases).unwrap();
     let compiled =
         crate::package::install::compile_releases(&sandbox.runtime, &profile, &mut releases)
             .unwrap();
-    let baseline = crate::package::plan::Baseline::read(&profile).unwrap();
     crate::package::install::install_precompiled(
         &profile,
         &releases,

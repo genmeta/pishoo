@@ -16,7 +16,7 @@ ROOT=Path(os.environ['UPGRADE_ENV']).resolve()
 CLIENT=ROOT/'build/cargo/debug/genmeta'
 ENV=dict(os.environ,DHTTP_HOME=str(ROOT/'client-home'))
 HOST='host.sandbox.dhttp.net'
-HEADERS=['content-type','pishoo-version','package-id','pishoo-viewer-name','cache-control','location']
+HEADERS=['content-type','server','pishoo-version','package-id','pishoo-viewer-name','cache-control','location']
 
 
 class Bridge(BaseHTTPRequestHandler):
@@ -46,7 +46,9 @@ class Bridge(BaseHTTPRequestHandler):
                 if result.returncode:
                     self.send_error(502,'Authenticated DHTTP request failed');return
                 metadata=result.stdout.decode().splitlines();status=int(metadata[0]);content=output.read_bytes() if output.exists() else b''
-                self.send_response(status)
+                # send_response would add the Python server as a second Server header.
+                self.send_response_only(status)
+                self.send_header('Date', self.date_time_string())
                 for key,value in zip(HEADERS,metadata[1:]):
                     if value and value!='0':self.send_header(key,value)
                 self.send_header('content-length',str(len(content)))

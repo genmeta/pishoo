@@ -43,8 +43,12 @@ impl RuntimePackages {
     pub(crate) fn lib(&self, id: &str) -> Option<&Arc<Lib>> {
         self.active(id)?.lib.as_ref()
     }
-    pub(crate) fn app(&self, id: &str) -> Option<&App> {
-        self.active(id)?.app.as_ref()
+    pub(crate) fn app(&self, id: &str) -> Option<(&str, &Arc<std::fs::File>)> {
+        let package = self.by_id.get(id)?;
+        Some((
+            &package.default,
+            package.releases.get(&package.default)?.app.as_ref()?,
+        ))
     }
     pub(crate) fn libs_count(&self) -> usize {
         self.default_libs().count()
@@ -80,16 +84,12 @@ impl RuntimePackages {
     pub(crate) fn insert_lib(&mut self, id: String, lib: Arc<Lib>) {
         self.fixture_slot(id, &lib.openapi.info.version).lib = Some(lib.clone());
     }
-    pub(crate) fn insert_app(&mut self, id: String, app: App) {
-        self.fixture_slot(id, &app.0).app = Some(app.clone());
+    pub(crate) fn insert_app(&mut self, id: String, (version, dir): (String, Arc<std::fs::File>)) {
+        self.fixture_slot(id, &version).app = Some(dir);
     }
-    pub(crate) fn remove_lib(&mut self, id: &str) -> Option<Arc<Lib>> {
-        let p = self.by_id.get_mut(id)?;
-        p.releases.get_mut(&p.default)?.lib.take()
-    }
-    pub(crate) fn remove_app(&mut self, id: &str) -> Option<App> {
-        let p = self.by_id.get_mut(id)?;
-        p.releases.get_mut(&p.default)?.app.take()
+    pub(crate) fn remove_app(&mut self, id: &str) {
+        let package = self.by_id.get_mut(id).unwrap();
+        package.releases.get_mut(&package.default).unwrap().app = None;
     }
     pub(crate) fn clear_lib(&mut self) {
         self.by_id.clear();

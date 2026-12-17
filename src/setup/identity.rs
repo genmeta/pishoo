@@ -11,16 +11,12 @@ use rustix::fs::{FlockOperation, Mode, OFlags};
 use crate::{Error, Result, identity::IdentityProfile};
 
 mod migration;
+mod releases;
 mod runtime;
 
 pub(crate) const IDENTITY_DATABASE: &str = ".volume/sys/database";
 pub(crate) const LEGACY_SETTING: &str = ".volume/sys/setting/database";
-const SCHEMA_VERSION: i64 = 4;
-pub(crate) fn multi_version(db: &Connection) -> Result<bool> {
-    Ok(cfg!(feature = "multi-version") && schema_version(db)? == 5)
-}
-#[cfg(feature = "multi-version")]
-mod releases;
+const SCHEMA_VERSION: i64 = 5;
 const V2_PERMISSION_CATALOG: &str = include_str!("sql/migrations/v2_permission_catalog.sql");
 const V3_CONTACT_APPLICATION_STATUS: &str =
     include_str!("sql/migrations/v3_contact_application_status.sql");
@@ -36,13 +32,6 @@ pub(super) fn has_host_config(profile: &IdentityProfile) -> Result<bool> {
 }
 
 pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
-    initialize(profile, false)
-}
-
-// Merely discovering a v4 profile must never migrate it. The multi-version
-// build opts one profile in through the existing explicit configure --init.
-pub(crate) fn initialize(profile: &IdentityProfile, opt_in: bool) -> Result<()> {
-    let upgrade = cfg!(feature = "multi-version") && opt_in;
     let database = profile.join(IDENTITY_DATABASE);
     DirBuilder::new()
         .recursive(true)
@@ -52,32 +41,28 @@ pub(crate) fn initialize(profile: &IdentityProfile, opt_in: bool) -> Result<()> 
     rustix::fs::flock(&root, FlockOperation::LockExclusive).map_err(std::io::Error::from)?;
     if database.try_exists()? {
         let conn = connect_config(profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let version = schema_version(&conn)?;
-        if (1..SCHEMA_VERSION).contains(&version) || (version == 4 && upgrade) {
+        // The read-only probe avoids taking a write lock on normal startup.
+        // Choose migrations from the version in the write transaction.
+        if schema_version(&conn)? != SCHEMA_VERSION {
             drop(conn);
             let mut conn = connect_config(profile, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if schema_version(&tx)? != version {
-                return Err(Error::InvalidConfig(
-                    "identity schema changed during migration".into(),
-                ));
-            }
-            if version == 1 {
-                tx.execute_batch(V2_PERMISSION_CATALOG)?;
-            }
-            if version <= 2 {
-                tx.execute_batch(V3_CONTACT_APPLICATION_STATUS)?;
-            }
-            if version <= 3 {
-                tx.execute_batch(V4_CONTACT_WITHOUT_APPLICATION_ID)?;
-            }
-            #[cfg(feature = "multi-version")]
-            if upgrade {
-                releases::upgrade(&tx)?;
+            match schema_version(&tx)? {
+                version @ 1..=4 => {
+                    if version == 1 {
+                        tx.execute_batch(V2_PERMISSION_CATALOG)?;
+                    }
+                    if version <= 2 {
+                        tx.execute_batch(V3_CONTACT_APPLICATION_STATUS)?;
+                    }
+                    if version <= 3 {
+                        tx.execute_batch(V4_CONTACT_WITHOUT_APPLICATION_ID)?;
+                    }
+                    releases::upgrade(&tx)?;
+                }
+                version => require_version(version)?,
             }
             tx.commit()?;
-        } else {
-            require_version(&conn)?;
         }
         return finish_legacy_migration(profile, &root, database.parent().unwrap());
     }
@@ -108,10 +93,11 @@ pub(crate) fn initialize(profile: &IdentityProfile, opt_in: bool) -> Result<()> 
     let tx = conn.transaction()?;
     access_control::init_schema(&tx)?;
     tx.execute_batch(include_str!("sql/identity.sql"))?;
+    tx.execute_batch(include_str!("sql/package.sql"))?;
     if legacy {
         migration::import(sys, profile.name(), &tx)?;
         tx.execute_batch(V2_PERMISSION_CATALOG)?;
-        tx.pragma_update(None, "user_version", 4)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     } else {
         tx.execute_batch(
             "INSERT INTO access_rule (grantee,method,api,effect,created_at,updated_at) VALUES
@@ -127,10 +113,6 @@ pub(crate) fn initialize(profile: &IdentityProfile, opt_in: bool) -> Result<()> 
              VALUES (?1,'GET','/std/acl/review/list','allow',unixepoch(),unixepoch())",
             [profile.name()],
         )?;
-    }
-    #[cfg(feature = "multi-version")]
-    if upgrade {
-        releases::upgrade(&tx)?;
     }
     tx.commit()?;
     conn.close().map_err(|(_, error)| error)?;
@@ -183,7 +165,7 @@ fn finish_legacy_migration(profile: &IdentityProfile, root: &File, sys: &Path) -
 
 pub(crate) fn open_config(profile: &IdentityProfile, flags: OpenFlags) -> Result<Connection> {
     let conn = connect_config(profile, flags)?;
-    require_version(&conn)?;
+    require_version(schema_version(&conn)?)?;
     Ok(conn)
 }
 
@@ -202,9 +184,22 @@ fn schema_version(conn: &Connection) -> Result<i64> {
     Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
-pub(super) fn require_version(conn: &Connection) -> Result<()> {
-    let version = schema_version(conn)?;
-    if version != SCHEMA_VERSION && !(cfg!(feature = "multi-version") && version == 5) {
+// Older gmutils also sends --init when reading listen state. A query or
+// discovery of a disabled v4 profile must not upgrade its package catalog.
+pub(crate) fn legacy_listen(profile: &IdentityProfile) -> Result<Option<String>> {
+    if !profile.join(IDENTITY_DATABASE).try_exists()? {
+        return Ok(None);
+    }
+    let mut db = connect_config(profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = db.transaction()?;
+    if schema_version(&tx)? == 4 {
+        return super::read_listen(&tx).map(Some);
+    }
+    Ok(None)
+}
+
+fn require_version(version: i64) -> Result<()> {
+    if version != SCHEMA_VERSION {
         return Err(Error::InvalidConfig(format!(
             "unsupported identity database schema {version}"
         )));

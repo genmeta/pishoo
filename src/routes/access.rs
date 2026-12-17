@@ -10,7 +10,7 @@ use axum::{
 use http::{Method, StatusCode};
 
 use super::resource::{GROUP, MESSAGE, conversation, identity_segment};
-use crate::Error;
+use crate::{Error, sandbox::LibraryRejection};
 
 fn local_authority(request: &axum::extract::Request) -> Option<&dhttp::LocalAuthority> {
     request
@@ -264,15 +264,13 @@ pub(crate) async fn authorize(
             // there is an instance to authorize. Preserve that rejection
             // for a declared standard dependency. Never dispatch it again.
             Err(
-                error @ Error::PackagePolicy {
-                    code:
-                        "package_version_unavailable"
-                        | "dependency_version_conflict"
-                        | "invalid_package_version",
+                rejection @ (LibraryRejection::Unavailable(_)
+                | LibraryRejection::DependencyConflict(_)
+                | LibraryRejection::Other(Error::PackagePolicy {
+                    code: "dependency_version_conflict" | "invalid_package_version",
                     ..
-                },
-            ) if cfg!(feature = "multi-version")
-                && standard_read
+                })),
+            ) if standard_read
                 && service.is_some_and(|source| {
                     sandbox
                         .read()
@@ -280,14 +278,18 @@ pub(crate) async fn authorize(
                         .declares_standard_get(source, request.uri().path())
                 }) =>
             {
-                return reject(error);
+                return (
+                    [(http::header::CACHE_CONTROL, "no-store")],
+                    rejection.into_response(),
+                )
+                    .into_response();
             }
-            Err(
+            Err(LibraryRejection::Other(
                 error @ Error::PackagePolicy {
                     code: "package_load_failed",
                     ..
                 },
-            ) if standard_read => {
+            )) if standard_read => {
                 return reject(error);
             }
             _ => {}

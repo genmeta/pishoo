@@ -162,6 +162,10 @@ impl Drop for Pause {
 }
 
 impl Pool {
+    pub(in crate::sandbox) fn is_paused(&self) -> bool {
+        self.active.is_closed()
+    }
+
     pub(in crate::sandbox) fn pause(self: &Arc<Self>) -> Option<Pause> {
         let state = self.state.lock().unwrap();
         if state.stopping.is_cancelled() {

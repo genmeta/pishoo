@@ -1,4 +1,4 @@
-//! Released cross-identity communication paths and contact envelopes.
+//! Wire compatibility for released clients and cross-identity communication.
 use axum::{Extension, Json, extract::State};
 use http::{Method, StatusCode};
 use serde::Deserialize;
@@ -9,6 +9,14 @@ use crate::{
     contact::{Application, Contacts, Failure, apply_contact},
     routes::identity_segment,
 };
+
+// Published genmeta and Workspace clients check this before installing.
+pub(crate) fn package_host_version(headers: &mut http::HeaderMap) {
+    headers.insert(
+        "pishoo-version",
+        http::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+}
 
 pub(crate) async fn contact_protocol<F>(
     expected_subject: Option<&str>,

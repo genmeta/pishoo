@@ -2,13 +2,13 @@
 //! are activated. Reopening v9 with a previous set tests data compatibility,
 //! not simultaneous routing or a production rollback mechanism.
 use super::*;
-use crate::package::{STORE_NAME, STORE_OWNER, installed_packages};
+use crate::package::installed_packages;
 use std::{fs, os::unix::fs::MetadataExt};
 
 const DIRECT: &str = "/std/comm/message/bob";
 const INBOX: &str = "/std/comm/message/alice";
-const GROUP: &str = "/std/comm/group/alice~%23stage3";
-const ATTACHMENT: &[u8] = b"stage-e signed attachment";
+const GROUP: &str = "/std/comm/group/alice~%23team";
+const ATTACHMENT: &[u8] = b"signed attachment";
 
 fn catalog(server: &Server) -> Value {
     installed_packages(&server.profile, None).unwrap()
@@ -65,47 +65,6 @@ async fn pinned(server: &Server, path: &str, version: &str) -> Value {
     assert_eq!(status, StatusCode::OK, "{path}: {body:?}");
     assert_eq!(headers[crate::test_support::EXECUTED_VERSION], version);
     serde_json::from_slice(&body).unwrap()
-}
-
-async fn reject_single(alice: &Server) {
-    let installed = catalog(alice);
-    let before = database(alice);
-    let old = alice.sandbox.read().unwrap().libs_snapshot();
-    let history = pinned(alice, GROUP_MESSAGES, "0.3.8").await;
-    let rejected = json_request(&alice.endpoint, alice, Method::POST, "/std/sys/pkg/install",
-        json!({"author":"dev.genmeta.tech.dhttp.net", "name":"std/comm/message", "version":"0.3.9"}),
-        StatusCode::CONFLICT).await;
-    assert_eq!(rejected["error"], "dependency_version_conflict");
-    assert_eq!(catalog(alice), installed);
-    assert_eq!(database(alice), before);
-    for (id, lib) in old {
-        assert!(Arc::ptr_eq(
-            &lib,
-            alice.sandbox.read().unwrap().lib(&id).unwrap()
-        ));
-        assert!(!lib.stream_retired.is_cancelled());
-    }
-    assert_eq!(history, pinned(alice, GROUP_MESSAGES, "0.3.8").await);
-    assert!(
-        !alice
-            .profile
-            .join("lib/std/comm/message.wasm.0.3.9")
-            .exists()
-    );
-    let (status, _, body) = send(
-        &alice.endpoint,
-        alice,
-        Method::GET,
-        GROUP_MESSAGES,
-        &[(crate::test_support::SELECT_VERSION, "0.3.9")],
-        b"",
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap()["error"],
-        "package_version_unavailable"
-    );
 }
 
 async fn establish(alice: &Server, bob: &Server) -> String {
@@ -286,7 +245,7 @@ async fn verify_history(alice: &Server, bob: &Server, versions: [&str; 2], state
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "stage E runs each step in its own process with temporary identities and signed archives"]
+#[ignore = "run each upgrade step in its own process with temporary identities and signed archives"]
 async fn signed_message_transition() {
     let fixtures = std::path::PathBuf::from(std::env::var_os("PISHOO_RELEASE_FIXTURES").unwrap());
     let step: usize = std::env::var("PISHOO_MESSAGE_STEP")
@@ -303,12 +262,8 @@ async fn signed_message_transition() {
         fs::create_dir(&root).unwrap();
         credentials::generate_with_owner(
             &root,
-            &[
-                ("alice", "alice.dhttp.net"),
-                ("bob", "bob.dhttp.net"),
-                ("store", STORE_NAME),
-            ],
-            Some((STORE_NAME, STORE_OWNER)),
+            &[("alice", "alice.dhttp.net"), ("bob", "bob.dhttp.net")],
+            None,
         );
         json!({"group":[],"files":[],"direct":[]})
     } else {
@@ -347,21 +302,9 @@ async fn signed_message_transition() {
         .await
         .unwrap();
     let bob = load_server(profile_for("bob"), runtime).await.unwrap();
-    let store = IdentityProfile::try_from(root.join("store"))
-        .unwrap()
-        .load_endpoint()
-        .await
-        .unwrap();
-    let files = Arc::new(released::store_files(&[
-        ("new", "message"),
-        ("new", "group"),
-    ]));
-    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let app = released::store_router(files.clone(), requests.clone());
     let deliveries = Deliveries::default();
     let mut listeners = Vec::new();
     for (endpoint, router, owner) in [
-        (&store, app, false),
         (&alice.endpoint, alice.router.clone(), true),
         (&bob.endpoint, bob.router.clone(), false),
     ] {
@@ -419,26 +362,12 @@ async fn signed_message_transition() {
             .await;
         state["group"].as_array_mut().unwrap().push(receipt);
     }
-    if step == 0 {
-        reject_single(&alice).await;
-        let paths = requests.lock().unwrap();
-        for release in [
-            "message/versions/0.3.9/package.waz",
-            "group/versions/0.1.6/package.waz",
-        ] {
-            assert_eq!(
-                paths.iter().filter(|p| p.ends_with(release)).count(),
-                1,
-                "{paths:?}"
-            );
-        }
-    }
     if matches!(step, 1..=3) {
         let receipt = send_file(&alice, &bob, &state, step).await;
         state["files"].as_array_mut().unwrap().push(receipt);
     }
     verify_history(&alice, &bob, versions, &state).await;
-    // Reopen the registered files, including after the rejected store request.
+    // Reopen the registered files after each restart.
     // A row that still claims the previous digest is not proof of its bytes.
     for (server, version) in [&alice, &bob].into_iter().zip(versions) {
         let active = server.sandbox.read().unwrap();

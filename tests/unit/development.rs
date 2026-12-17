@@ -12,12 +12,10 @@ async fn registered_apps_follow_directory_replacement_and_serve_current_files() 
     crate::setup::initialize_config(&profile).unwrap();
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute(
-        "INSERT INTO package(name,author,version,has_lib,has_app,installed_at,updated_at)
-         VALUES ('hello','alice.dhttp.net','1.0.0',0,1,1,1)",
-        [],
-    )
-    .unwrap();
+    db.execute_batch("BEGIN;
+        INSERT INTO package(name,author,default_version,installed_at) VALUES ('hello','alice.dhttp.net','1.0.0',1);
+        INSERT INTO package_release(name,version,has_lib,has_app,installed_at,updated_at)
+        VALUES ('hello','1.0.0',0,1,1,1); COMMIT;").unwrap();
     std::fs::create_dir_all(profile.join("lib/stray.preview")).unwrap();
     std::fs::write(profile.join("lib/stray.wasm.1.0.0"), b"unregistered").unwrap();
     let app = profile.join("app/hello.1.0.0");
@@ -62,7 +60,7 @@ async fn registered_apps_follow_directory_replacement_and_serve_current_files() 
     assert!(state.libs_count() == 0);
     assert!(matches!(
         select_library(&state, &Request::get("/stray").body(Body::empty()).unwrap()),
-        Err(Error::RouteNotFound)
+        Err(LibraryRejection::Other(Error::RouteNotFound))
     ));
     assert!(profile.join("lib/stray.preview").is_dir());
 }

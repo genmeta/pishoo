@@ -1,10 +1,10 @@
-//! Offline replay of a published App-only upgrade on a single-version host.
+//! Offline replay of a published App-only upgrade with retained Lib versions.
 use super::*;
 use http::{Method, StatusCode};
 use serde_json::json;
 
 #[test]
-#[ignore = "stage D needs signed Workspace 0.4.0, 0.4.1 and 0.4.2, isolated TLS and UDP"]
+#[ignore = "requires signed Workspace 0.4.0, 0.4.1 and 0.4.2, isolated TLS and UDP"]
 fn signed_workspace_only_update() {
     released::run_archive_test(exercise_store_install(StoreScenario::WorkspaceTransition));
 }
@@ -23,8 +23,16 @@ async fn call(
             Method::GET
         })
         .uri(format!("https://alice.dhttp.net{path}"));
+    let (select, executed) = if cfg!(feature = "compat-wire") {
+        ("pishoo-package-version", "pishoo-package-version")
+    } else {
+        (
+            crate::test_support::SELECT_VERSION,
+            crate::test_support::EXECUTED_VERSION,
+        )
+    };
     if let Some(version) = pin {
-        req = req.header("pishoo-package-version", version);
+        req = req.header(select, version);
     }
     if body.is_some() {
         req = req.header("content-type", "application/json");
@@ -43,15 +51,15 @@ async fn call(
     assert_eq!(parts.status, expected, "{path}: {bytes:?}");
     if let Some(version) = pin {
         if expected.is_success() {
-            assert_eq!(parts.headers["pishoo-package-version"], version);
+            assert_eq!(parts.headers[executed], version);
             assert!(parts.headers.get_all("vary").iter().any(|h| {
                 h.to_str()
                     .unwrap()
                     .split(',')
-                    .any(|name| name.trim().eq_ignore_ascii_case("pishoo-package-version"))
+                    .any(|name| name.trim().eq_ignore_ascii_case(select))
             }));
         } else {
-            assert!(!parts.headers.contains_key("pishoo-package-version"));
+            assert!(!parts.headers.contains_key(executed));
             assert_eq!(
                 serde_json::from_slice::<Value>(&bytes).unwrap()["error"],
                 "package_version_unavailable"
@@ -264,14 +272,16 @@ pub(super) async fn exercise(
         }
     }
     check_web(client, &released::workspace_files(&next, "0.4.2")).await;
-    let unavailable = read_lists(client, OLD, StatusCode::NOT_ACCEPTABLE).await;
+    let retained = read_lists(client, OLD, StatusCode::OK).await;
+    assert_eq!(retained, lists);
+    let unavailable = read_lists(client, ["0.0.1"; 2], StatusCode::NOT_ACCEPTABLE).await;
     let updated = read_lists(client, ["0.3.9", "0.1.6"], StatusCode::OK).await;
     let final_rows = packages(client).await;
     println!(
         "WORKSPACE_REPLAY {}",
         json!({
             "before":before, "install":install, "response":response, "after":after,
-            "lists":lists, "unavailable":unavailable, "updated":updated, "final":final_rows,
+            "lists":lists, "retained":retained, "unavailable":unavailable, "updated":updated, "final":final_rows,
             "batch": batch, "receipt": receipt
         })
     );

@@ -12,11 +12,9 @@ const OFFICIAL: &str =
 fn compile(directory: &Path, debug: bool, name: Option<&str>, owner: Option<&str>) -> Output {
     let original = include_str!("../src/package/store.rs");
     let start = original.find("pub(crate) const STORE_NAME:").unwrap();
-    let end = original.find("\nasync fn ").unwrap();
-    let source = format!(
-        "{}\nfn main() {{ println!(\"{{}}\\n{{}}\", STORE_NAME, STORE_OWNER); }}\n",
-        &original[start..end]
-    );
+    let (pins, _) = original[start..].split_once("\n\n").unwrap();
+    let source =
+        format!("{pins}\nfn main() {{ println!(\"{{}}\\n{{}}\", STORE_NAME, STORE_OWNER); }}\n");
     let input = directory.join("pins.rs");
     std::fs::write(&input, source).unwrap();
     let mut command = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));

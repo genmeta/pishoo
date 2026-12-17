@@ -15,7 +15,7 @@ fn identity_schema_enables_wal_and_readers_keep_their_snapshot_during_writes() {
     let mut reader = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let writer = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     for (pragma, expected) in [
-        ("user_version", 4),
+        ("user_version", 5),
         ("foreign_keys", 1),
         ("busy_timeout", 3000),
     ] {
@@ -45,6 +45,7 @@ fn identity_schema_enables_wal_and_readers_keep_their_snapshot_during_writes() {
             "identity_delegation",
             "package",
             "package_dependency",
+            "package_release",
             "proxy_location",
             "setting",
             "signed_http_operation",
@@ -96,8 +97,7 @@ fn old_db(profile: &IdentityProfile, name: &str, sql: &str) -> Connection {
 #[test]
 fn catalog_migration_preserves_modern_rules_and_runs_once() {
     let (_root, profile) = profile();
-    initialize_config(&profile).unwrap();
-    let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    let db = crate::test_support::v4_database(&profile);
     let old = "/std/acl/permissions";
     let new = "/std/acl/permission/list";
     db.execute_batch(
@@ -121,7 +121,7 @@ fn catalog_migration_preserves_modern_rules_and_runs_once() {
     .unwrap();
 
     initialize_config(&profile).unwrap();
-    assert_eq!(schema_version(&db).unwrap(), 4);
+    assert_eq!(schema_version(&db).unwrap(), 5);
     let rule = |id| {
         db.query_row(
             "SELECT api,effect,created_at,updated_at FROM access_rule WHERE id=?1",
@@ -176,8 +176,7 @@ fn catalog_migration_preserves_modern_rules_and_runs_once() {
 #[test]
 fn contact_status_migration_preserves_saved_relationships() {
     let (_root, profile) = profile();
-    initialize_config(&profile).unwrap();
-    let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    let db = crate::test_support::v4_database(&profile);
     db.execute_batch(
         "CREATE TABLE contact_v2 AS
            SELECT name,subject_id,alias,description,status,requests_json,offers_json,
@@ -201,7 +200,7 @@ fn contact_status_migration_preserves_saved_relationships() {
             row.get::<_, Option<i64>>(3)?, row.get::<_, i64>(4)?)),
     ).unwrap()
         };
-    assert_eq!(schema_version(&db).unwrap(), 4);
+    assert_eq!(schema_version(&db).unwrap(), 5);
     assert_eq!(
         read("alice.dhttp.net"),
         (
@@ -221,8 +220,7 @@ fn contact_status_migration_preserves_saved_relationships() {
 #[test]
 fn contact_migration_removes_application_ids_without_changing_contact_state() {
     let (_root, profile) = profile();
-    initialize_config(&profile).unwrap();
-    let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    let db = crate::test_support::v4_database(&profile);
     db.execute_batch(
         "ALTER TABLE contact ADD COLUMN application_id TEXT CHECK (length(application_id) = 64);
          INSERT INTO contact (name,subject_id,status,expired_after,created_at,updated_at,application_id)
@@ -230,7 +228,7 @@ fn contact_migration_removes_application_ids_without_changing_contact_state() {
          PRAGMA user_version = 3;",
     ).unwrap();
     initialize_config(&profile).unwrap();
-    assert_eq!(schema_version(&db).unwrap(), 4);
+    assert_eq!(schema_version(&db).unwrap(), 5);
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM pragma_table_info('contact') WHERE name='application_id'",
@@ -355,7 +353,7 @@ fn legacy_identity_imports_active_packages_and_acl_once_then_archives_the_four_d
             (subject.repeat(64), String::new(), "{}".into(), "{}".into())
         );
     }
-    let fact = db.query_row("SELECT version,is_root,json_extract(meta_json,'$.title') FROM package WHERE name='notes'", [],
+    let fact = db.query_row("SELECT version,is_root,json_extract(meta_json,'$.title') FROM package JOIN package_release USING(name) WHERE name='notes'", [],
         |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?,row.get::<_,String>(2)?))).unwrap();
     assert_eq!(fact, ("2.0.0".into(), true, "Notes".into()));
     assert!(
@@ -667,12 +665,14 @@ fn legacy_inactive_dependency_is_preserved_and_reported_without_rebinding() {
         let mut sandbox =
             crate::sandbox::Sandbox::new(std::sync::Arc::new(crate::WasmRuntime::new().unwrap()));
         sandbox.load_libs(&profile).unwrap();
-        let mut introduction = find("introduction").clone();
-        sandbox.describe_release(&mut introduction);
+        let introduction = find("introduction");
         assert!(
-            introduction["load_errors"]["app"]
-                .as_str()
-                .unwrap()
+            sandbox
+                .load_errors(
+                    introduction["id"].as_str().unwrap(),
+                    introduction["version"].as_str().unwrap()
+                )
+                .unwrap()["app"]
                 .contains("0.3.1; active version is 0.3.2")
         );
         initialize_config(&profile).unwrap();
@@ -737,6 +737,14 @@ fn legacy_inactive_dependency_is_preserved_and_reported_without_rebinding() {
         assert!(sandbox.failed("std.dhttp.net/std/profile", "0.3.2"));
         assert!(sandbox.failed("std.dhttp.net/introduction", "0.1.4"));
 
+        // A new release cannot rewrite the exact edge of a retained caller.
+        // Restore the missing, independently signed release first.
+        crate::package::tests::install_fixture_packages(
+            &profile,
+            &[release("std/profile", "0.3.1", false, &[])],
+            &mut sandbox,
+        )
+        .unwrap();
         let profile_dep = json!({"name":"std/profile","version":"0.3.3","publisher":author.name()});
         let intro_dep = json!({"name":"introduction","version":"0.1.5","publisher":author.name()});
         crate::package::tests::install_fixture_packages(
@@ -754,7 +762,12 @@ fn legacy_inactive_dependency_is_preserved_and_reported_without_rebinding() {
             &mut sandbox,
         )
         .unwrap();
-        assert!(sandbox.no_failures());
+        assert!(sandbox.failed("std.dhttp.net/introduction", "0.1.4"));
+        assert!(
+            sandbox
+                .lib_at("std.dhttp.net/std/profile", "0.3.1")
+                .is_some()
+        );
         assert_eq!(
             sandbox
                 .lib("std.dhttp.net/std/profile")
@@ -946,7 +959,7 @@ fn released_split_archives_import_only_into_temporary_identities() {
         initialize_config(&profile).unwrap();
         initialize_config(&profile).unwrap();
         let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        assert_eq!(schema_version(&db).unwrap(), 4);
+        assert_eq!(schema_version(&db).unwrap(), 5);
         assert!(
             !db.prepare("PRAGMA foreign_key_check")
                 .unwrap()

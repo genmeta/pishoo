@@ -89,7 +89,7 @@ fn install_checks_compatibility_and_preserves_loaded_versions_data_and_old_bytes
         installed_libs(&profile, Some("note")).unwrap()["version"],
         "2.0.0"
     );
-    assert_eq!(std::fs::read_dir(profile.join("lib")).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(profile.join("lib")).unwrap().count(), 2);
     remove_lib(&profile, "note").unwrap();
     remove_lib(&profile, "note").unwrap();
     assert!(sandbox.lib("alice.dhttp.net/note").is_some());
@@ -123,10 +123,13 @@ fn disk_catalog_reports_invalid_components_and_rejects_layout_escapes() {
     install_lib(&profile, "note", &component("1"), &runtime).unwrap();
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute(
-        "INSERT INTO package(has_lib,has_app,name,version,installed_at,updated_at) VALUES(1,0,'broken','1.0.0',1,1)",
-        [],
-    ).unwrap();
+    db.execute_batch(
+        "BEGIN;
+        INSERT INTO package(name,default_version,installed_at) VALUES('broken','1.0.0',1);
+        INSERT INTO package_release(name,version,has_lib,has_app,installed_at,updated_at)
+        VALUES('broken','1.0.0',1,0,1,1); COMMIT;",
+    )
+    .unwrap();
     let docs = installed_libs(&profile, None).unwrap();
     assert_eq!(docs[0]["title"], "broken");
     assert_eq!(docs[1]["id"], "alice.dhttp.net/note");
@@ -185,7 +188,10 @@ fn concurrent_installs_queries_and_removal_publish_whole_files() {
     }));
     let root_fd = lib_root(&profile).unwrap();
     assert!(validate_lib(&disk_bytes(&profile, &root_fd, "note").unwrap()).is_ok());
-    assert_eq!(std::fs::read_dir(profile.join("lib")).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_dir(profile.join("lib")).unwrap().count(),
+        releases.len()
+    );
     remove_lib(&profile, "note").unwrap();
     assert_eq!(std::fs::read_dir(profile.join("lib")).unwrap().count(), 0);
 }
@@ -271,8 +277,15 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.headers()["supported-versions"], "v1");
     assert_eq!(
-        response.headers()["pishoo-version"],
-        env!("CARGO_PKG_VERSION")
+        response.headers()["server"],
+        concat!("pishoo/", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("pishoo-version")
+            .map(|v| v.to_str().unwrap()),
+        cfg!(feature = "compat-wire").then_some(env!("CARGO_PKG_VERSION"))
     );
     assert!(!response.headers().contains_key("pishoo-signature-policy"));
     let value: Value = serde_json::from_slice(
@@ -307,7 +320,9 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
     let database =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     database
-        .execute("UPDATE package SET version='2.0.0' WHERE name='note'", [])
+        .execute_batch("BEGIN; INSERT INTO package_release(name,version,has_lib,has_app,installed_at,updated_at)
+            VALUES ('note','2.0.0',1,0,1,1);
+            UPDATE package SET default_version='2.0.0' WHERE name='note'; COMMIT;")
         .unwrap();
     let response = router
         .clone()
@@ -324,7 +339,10 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
     assert_eq!(value["openapi"]["info"]["version"], "1.2.3");
     assert_eq!(value["endpoints"][0]["path"], "/note/upload");
     database
-        .execute("UPDATE package SET version='1.2.3' WHERE name='note'", [])
+        .execute(
+            "UPDATE package SET default_version='1.2.3' WHERE name='note'",
+            [],
+        )
         .unwrap();
     for old in [
         "/std/sys/package/list",
@@ -649,48 +667,40 @@ async fn another_authors_same_name_install_preserves_legacy_data_before_store_re
 }
 
 #[tokio::test]
-async fn package_list_announces_host_and_identity_capabilities_separately() {
+async fn package_list_announces_negotiation_and_release_management() {
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
     let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
         WasmRuntime::new().unwrap(),
     ))));
     let router = pkg_management_router(profile.clone(), endpoint(), sandbox);
-    for opt_in in [false, true] {
-        if opt_in {
-            crate::configure(&profile, None, true).unwrap();
-        }
-        let response = router
-            .clone()
-            .oneshot(request(Method::GET, "/std/sys/pkg/list", AxumBody::empty()))
+    let response = router
+        .clone()
+        .oneshot(request(Method::GET, "/std/sys/pkg/list", AxumBody::empty()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["supported-versions"], "v1");
+    assert_eq!(
+        response.headers()["pishoo-capabilities"],
+        "accept-versions, package-releases"
+    );
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), 16)
             .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        assert_eq!(response.headers()["supported-versions"], "v1");
-        let declared = response
-            .headers()
-            .get("pishoo-capabilities")
-            .map(|v| v.to_str().unwrap());
-        assert_eq!(
-            declared,
-            cfg!(feature = "multi-version").then_some(if opt_in {
-                "accept-version, package-releases"
-            } else {
-                "accept-version"
-            })
-        );
-        assert_eq!(
-            axum::body::to_bytes(response.into_body(), 16)
-                .await
-                .unwrap(),
-            "[]"
-        );
-        let mut denied = request(Method::GET, "/std/sys/pkg/list", AxumBody::empty());
-        denied
-            .headers_mut()
-            .insert("accept-versions", "v9".parse().unwrap());
-        let response = router.clone().oneshot(denied).await.unwrap();
-        assert_eq!(response.status(), 505);
-        assert!(!response.headers().contains_key("pishoo-capabilities"));
-    }
+            .unwrap(),
+        "[]"
+    );
+    let mut denied = request(Method::GET, "/std/sys/pkg/list", AxumBody::empty());
+    denied
+        .headers_mut()
+        .insert("accept-versions", "v9".parse().unwrap());
+    let response = router.clone().oneshot(denied).await.unwrap();
+    assert_eq!(response.status(), 505);
+    assert_eq!(
+        response.headers()["server"],
+        concat!("pishoo/", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(response.headers()["supported-versions"], "v1");
+    assert!(!response.headers().contains_key("pishoo-capabilities"));
 }

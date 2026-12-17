@@ -45,24 +45,18 @@ async fn range_bound_callers_must_still_honor_an_explicit_request_pin() {
     }
     assert!(matches!(
         select(Some("0.3.8")),
-        Err(Error::PackagePolicy {
-            code: "package_version_unavailable",
-            ..
-        })
+        Err(LibraryRejection::Unavailable(_))
     ));
     assert!(matches!(
         select(Some("0.4.0")),
-        Err(Error::PackagePolicy {
-            code: "dependency_version_conflict",
-            ..
-        })
+        Err(LibraryRejection::DependencyConflict(versions)) if versions.len() == 1 && versions[0].to_string() == "0.3.9"
     ));
     assert!(matches!(
         select(Some("^0.3.8")),
-        Err(Error::PackagePolicy {
+        Err(LibraryRejection::Other(Error::PackagePolicy {
             code: "invalid_package_version",
             ..
-        })
+        }))
     ));
 }
 
@@ -101,27 +95,21 @@ async fn only_the_active_version_is_routable_but_inflight_self_calls_remain_boun
     for rejected in [pinned, request(Some("1.0.0")), request(Some("3.0.0"))] {
         assert!(matches!(
             select_library(&sandbox, &rejected),
-            Err(Error::PackagePolicy {
-                code: "package_version_unavailable",
-                status: StatusCode::NOT_ACCEPTABLE
-            })
+            Err(LibraryRejection::Unavailable(_))
         ));
     }
     assert!(matches!(
         select_library(&sandbox, &request(Some("01.0"))),
-        Err(Error::PackagePolicy {
+        Err(LibraryRejection::Other(Error::PackagePolicy {
             code: "invalid_package_version",
             ..
-        })
+        }))
     ));
     let mut conflicting = request(Some("2.0.0"));
     conflicting.extensions_mut().insert(caller);
     assert!(matches!(
         select_library(&sandbox, &conflicting),
-        Err(Error::PackagePolicy {
-            code: "dependency_version_conflict",
-            ..
-        })
+        Err(LibraryRejection::DependencyConflict(versions)) if versions.is_empty()
     ));
     let endpoint = crate::test_support::identity::endpoint("alice");
     let router = super::api_router(&sandbox, endpoint.clone());
@@ -201,7 +189,138 @@ fn replacement_and_retired_instance_share_the_business_volume_and_admission() {
     assert_eq!(new.read("database").unwrap(), b"shared data");
 }
 
-#[cfg(feature = "multi-version")]
+#[tokio::test]
+async fn negotiation_miss_reports_only_routable_versions_for_this_operation() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let id = "dev.genmeta.tech.dhttp.net/std/comm/message";
+    for (version, paths) in [
+        ("0.4.9", r#"{"/comm/message/{id}":{"get":{}}}"#),
+        ("0.4.10", r#"{"/comm/message/{id}":{"get":{}}}"#),
+        ("0.5.0", r#"{"/comm/message/42":{"get":{}}}"#),
+        ("0.5.1", r#"{"/comm/message/42":{"post":{}}}"#),
+        ("0.5.2", r#"{"/comm/message/other":{"get":{}}}"#),
+    ] {
+        let mut lib = super::api::load(&sandbox, directory.path(), paths);
+        let loaded = Arc::get_mut(&mut lib).unwrap();
+        loaded.id = id.into();
+        loaded.openapi.info.version = version.into();
+        sandbox.put(
+            id,
+            version,
+            "0.5.0",
+            ReleaseSlot {
+                lib: Some(lib),
+                ..Default::default()
+            },
+        );
+    }
+    sandbox.put(
+        id,
+        "0.5.3",
+        "0.5.0",
+        ReleaseSlot {
+            errors: BTreeMap::from([("lib", "cannot load".into())]),
+            standard_paths: vec!["/comm/message/{id}".into()],
+            ..Default::default()
+        },
+    );
+    let endpoint = crate::test_support::identity::endpoint("alice");
+    let router = super::api_router(&sandbox, endpoint.clone());
+    let query = |version: &str| {
+        Request::get("/std/comm/message/42")
+            .header("accept-versions", version)
+            .extension(endpoint.local_authority().unwrap().unwrap())
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    let response = router.clone().oneshot(query("0.6")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
+    let headers = response.headers();
+    assert_eq!(headers["supported-versions"], "0.5.0, 0.4.10, 0.4.9");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(
+        headers
+            .get_all("vary")
+            .iter()
+            .any(|v| v == "accept-versions")
+    );
+    assert_eq!(
+        headers
+            .get_all("vary")
+            .iter()
+            .any(|v| v == "pishoo-package-version"),
+        cfg!(feature = "compat-wire")
+    );
+    assert!(!headers.contains_key("version"));
+    assert!(!headers.contains_key("pishoo-package-version"));
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"],
+        "package_version_unavailable"
+    );
+    for (input, status) in [("0.*", 400), ("0.5.1", 405), ("0.5.3", 503)] {
+        let response = router.clone().oneshot(query(input)).await.unwrap();
+        assert_eq!(response.status(), status);
+        assert!(!response.headers().contains_key("supported-versions"));
+    }
+    let mut unknown = query("0.6");
+    *unknown.uri_mut() = "/std/unknown".parse().unwrap();
+    let response = router.clone().oneshot(unknown).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(!response.headers().contains_key("supported-versions"));
+    {
+        let _pause = sandbox.lib(id).unwrap().database.pause().unwrap();
+        let response = router.oneshot(query("0.6")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
+        assert!(!response.headers().contains_key("supported-versions"));
+    }
+
+    // A trusted GET may return directly from the authorization middleware.
+    let mut caller = library(
+        &sandbox,
+        directory.path(),
+        "dev.genmeta.tech.dhttp.net/std/client",
+        "1.0.0",
+    );
+    Arc::get_mut(&mut caller)
+        .unwrap()
+        .dependencies
+        .insert("std/comm/message".into(), (id.into(), "^0.4.9".into()));
+    let access = crate::test_support::access(
+        "sqlite::memory:",
+        "alice.dhttp.net",
+        &access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
+    )
+    .await
+    .unwrap();
+    let authorized = axum::Router::new()
+        .fallback(|| async { StatusCode::NO_CONTENT })
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(access),
+            crate::routes::authorize,
+        ))
+        .layer(axum::Extension(Arc::new(RwLock::new(sandbox))))
+        .layer(axum::Extension(endpoint.clone()));
+    for (input, status) in [("0.4.11", 406), ("0.5", 409)] {
+        let mut req = query(input);
+        req.extensions_mut().insert(caller.clone());
+        let response = authorized.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), status);
+        let headers = response.headers();
+        assert_eq!(headers["supported-versions"], "0.4.10, 0.4.9");
+        assert_eq!(headers["cache-control"], "no-store");
+        assert!(
+            headers
+                .get_all("vary")
+                .iter()
+                .any(|v| v == "accept-versions")
+        );
+        assert!(!headers.contains_key("version"));
+        assert!(!headers.contains_key("pishoo-package-version"));
+    }
+}
+
 #[tokio::test]
 async fn version_choice_uses_the_callers_edge_and_numeric_patch_order() {
     let directory = tempfile::tempdir().unwrap();
@@ -238,7 +357,7 @@ async fn version_choice_uses_the_callers_edge_and_numeric_patch_order() {
         for &version in versions {
             query
                 .headers_mut()
-                .append("accept-version", version.parse().unwrap());
+                .append("accept-versions", version.parse().unwrap());
         }
         if let Some(lib) = source {
             query.extensions_mut().insert(lib.clone());
@@ -267,27 +386,21 @@ async fn version_choice_uses_the_callers_edge_and_numeric_patch_order() {
     ] {
         assert!(matches!(
             select(&input, None),
-            Err(Error::PackagePolicy {
+            Err(LibraryRejection::Other(Error::PackagePolicy {
                 status: StatusCode::BAD_REQUEST,
                 ..
-            })
+            }))
         ));
     }
     for headers in [["0.5"], ["0.4.8"]] {
         assert!(matches!(
             select(&headers, Some(&caller)),
-            Err(Error::PackagePolicy {
-                status: StatusCode::CONFLICT,
-                ..
-            })
+            Err(LibraryRejection::DependencyConflict(_))
         ));
     }
     assert!(matches!(
         select(&["0.5"], Some(&retained[0])),
-        Err(Error::PackagePolicy {
-            status: StatusCode::CONFLICT,
-            ..
-        })
+        Err(LibraryRejection::DependencyConflict(_))
     ));
 }
 
@@ -298,6 +411,22 @@ fn explicit_legacy_pin_never_falls_through_to_the_default() {
     let id = "dev.genmeta.tech.dhttp.net/std/comm/message";
     let lib = library(&sandbox, directory.path(), id, "0.3.9");
     sandbox.insert_lib(id.into(), lib);
+    for with_current in [false, true] {
+        let mut req = request(None);
+        req.headers_mut()
+            .insert("accept-version", "0.4".parse().unwrap());
+        if with_current {
+            req.headers_mut()
+                .insert("accept-versions", "0.3".parse().unwrap());
+        }
+        assert!(matches!(
+            select_library(&sandbox, &req),
+            Err(LibraryRejection::Other(Error::PackagePolicy {
+                code: "invalid_package_version",
+                ..
+            }))
+        ));
+    }
     let select = |pins: &[&str], accept: Option<&str>| {
         let mut req = request(None);
         for pin in pins {
@@ -306,46 +435,41 @@ fn explicit_legacy_pin_never_falls_through_to_the_default() {
         }
         if let Some(value) = accept {
             req.headers_mut()
-                .insert("accept-version", value.parse().unwrap());
+                .insert("accept-versions", value.parse().unwrap());
         }
         select_library(&sandbox, &req).map(|s| s.lib.openapi.info.version.clone())
     };
     for pins in [&["1.0"][..], &["0.3.9", "0.3.9"][..]] {
         assert!(matches!(
             select(pins, None),
-            Err(Error::PackagePolicy {
+            Err(LibraryRejection::Other(Error::PackagePolicy {
                 code: "invalid_package_version",
                 ..
-            })
+            }))
         ));
     }
-    if cfg!(all(feature = "multi-version", not(feature = "compat-wire"))) {
+    if cfg!(feature = "compat-wire") {
+        assert_eq!(select(&["0.3.9"], None).unwrap(), "0.3.9");
+        assert_eq!(select(&["0.3.9"], Some("0.3,0.4")).unwrap(), "0.3.9");
+        assert!(matches!(
+            select(&["0.3.8"], Some("0.3")),
+            Err(LibraryRejection::Unavailable(_))
+        ));
+        assert!(matches!(
+            select(&["0.3.9"], Some("0.4")),
+            Err(LibraryRejection::Other(Error::PackagePolicy {
+                code: "dependency_version_conflict",
+                ..
+            }))
+        ));
+    } else {
         for accept in [None, Some("0.3")] {
             assert!(matches!(
                 select(&["0.3.9"], accept),
-                Err(Error::PackagePolicy {
+                Err(LibraryRejection::Other(Error::PackagePolicy {
                     code: "invalid_package_version",
                     ..
-                })
-            ));
-        }
-    } else {
-        assert_eq!(select(&["0.3.9"], None).unwrap(), "0.3.9");
-        if cfg!(feature = "multi-version") {
-            assert_eq!(select(&["0.3.9"], Some("0.3,0.4")).unwrap(), "0.3.9");
-            assert!(matches!(
-                select(&["0.3.8"], Some("0.3")),
-                Err(Error::PackagePolicy {
-                    status: StatusCode::NOT_ACCEPTABLE,
-                    ..
-                })
-            ));
-            assert!(matches!(
-                select(&["0.3.9"], Some("0.4")),
-                Err(Error::PackagePolicy {
-                    code: "dependency_version_conflict",
-                    ..
-                })
+                }))
             ));
         }
     }
@@ -365,7 +489,11 @@ fn declared_failed_lib_distinguishes_a_missing_version_from_a_failed_selection()
     let code = |s: &Sandbox, v| {
         let mut req = request(v);
         *req.method_mut() = http::Method::GET;
-        select_library(s, &req).err().unwrap().status()
+        select_library(s, &req)
+            .err()
+            .unwrap()
+            .into_response()
+            .status()
     };
     assert_eq!(code(&sandbox, Some("0.3.8")), 406);
     assert_eq!(code(&sandbox, None), 503);

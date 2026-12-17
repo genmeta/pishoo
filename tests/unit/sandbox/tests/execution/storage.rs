@@ -553,7 +553,7 @@ async fn released_avatars_are_readable_in_their_new_scopes() {
     crate::setup::initialize_config(&profile).unwrap();
     let old = profile.join(".volume/std/profile");
     std::fs::create_dir_all(old.join(".file")).unwrap();
-    let bytes = include_bytes!("../../../../fixtures/journal-photo.jpg");
+    let bytes = include_bytes!("../../../../fixtures/avatar.jpg");
     let name = format!("{:x}.jpg", Sha256::digest(bytes));
     std::fs::write(old.join(".file").join(&name), bytes).unwrap();
     let old_db = rusqlite::Connection::open(old.join("profile.db")).unwrap();

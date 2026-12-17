@@ -4,19 +4,10 @@ pub(crate) mod credentials;
 #[path = "test_support/identity.rs"]
 pub(crate) mod identity;
 
-// Generic exact-selection tests use the primary protocol of each build.
-pub(crate) const SELECT_VERSION: &str = if cfg!(feature = "multi-version") {
-    "accept-version"
-} else {
-    "pishoo-package-version"
-};
-pub(crate) const EXECUTED_VERSION: &str = if cfg!(feature = "multi-version") {
-    "version"
-} else {
-    "pishoo-package-version"
-};
+pub(crate) const SELECT_VERSION: &str = "accept-versions";
+pub(crate) const EXECUTED_VERSION: &str = "version";
 
-/// Open Stage 1 daccess against a temporary test identity database.
+/// Open daccess against a temporary test identity database.
 pub(crate) async fn access(
     uri: &str,
     name: &str,
@@ -54,4 +45,21 @@ pub(crate) async fn access(
         subject.clone(),
         Default::default(),
     )
+}
+
+/// The last published identity layout. Build it without calling the current initializer.
+pub(crate) fn v4_database(profile: &crate::identity::IdentityProfile) -> rusqlite::Connection {
+    let path = profile.join(crate::setup::IDENTITY_DATABASE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+        .unwrap();
+    access_control::init_schema(&db).unwrap();
+    db.execute_batch(include_str!("../../src/setup/sql/identity.sql"))
+        .unwrap();
+    db.execute_batch(include_str!(
+        "../../src/setup/sql/migrations/v4_package.sql"
+    ))
+    .unwrap();
+    db
 }

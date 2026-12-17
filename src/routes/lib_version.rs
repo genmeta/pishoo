@@ -1,24 +1,20 @@
-//! Wire protocol for Lib calls. Native management negotiates v1 independently.
+//! Lib calls and native management share the header names but parse different values.
+use super::{ACCEPT_VERSIONS, SUPPORTED_VERSIONS};
 use crate::{Error, Result};
 use http::{HeaderMap, HeaderValue, StatusCode, header::VARY};
 use semver::Version;
 
 mod compat_wire;
 
-// Single-release builds still speak the published protocol. Only negotiated
-// builds can retire it without losing exact selection.
-const ACCEPT: &str = "accept-version";
 const VERSION: &str = "version";
 use compat_wire::PIN;
 
 // In signature order. A field is either supported everywhere or rejected.
-const FIELDS: &[(&str, &str)] = if !cfg!(feature = "multi-version") {
-    &[(PIN, PIN)]
-} else if cfg!(feature = "compat-wire") {
-    &[(ACCEPT, VERSION), (PIN, PIN)]
-} else {
-    &[(ACCEPT, VERSION)]
-};
+const FIELDS: &[(&str, &str)] = &[
+    (ACCEPT_VERSIONS, VERSION),
+    #[cfg(feature = "compat-wire")]
+    (PIN, PIN),
+];
 
 fn invalid() -> Error {
     Error::PackagePolicy {
@@ -29,10 +25,11 @@ fn invalid() -> Error {
 
 // Never forward an unsigned constraint or silently execute the default Lib.
 pub(super) fn signed_fields(headers: &HeaderMap) -> Result<impl Iterator<Item = &'static str>> {
-    for name in [ACCEPT, PIN] {
-        if headers.contains_key(name) && !FIELDS.iter().any(|(key, _)| *key == name) {
-            return Err(invalid());
-        }
+    // A stale preview selector must not silently execute the default release.
+    if headers.contains_key("accept-version")
+        || (!cfg!(feature = "compat-wire") && headers.contains_key(PIN))
+    {
+        return Err(invalid());
     }
     Ok(FIELDS.iter().map(|&(key, _)| key))
 }
@@ -41,21 +38,59 @@ pub(super) fn cors(headers: &mut HeaderMap, preflight: bool) {
     if preflight {
         let mut allowed =
             "Content-Type, Pishoo-As, If-Reviewed, Idempotency-Key, If-Match, Accept".to_owned();
-        if cfg!(feature = "multi-version") {
-            for &(key, _) in FIELDS {
-                allowed.push_str(", ");
-                allowed.push_str(key);
-            }
+        for &(key, _) in FIELDS {
+            allowed.push_str(", ");
+            allowed.push_str(key);
         }
         headers.insert("access-control-allow-headers", allowed.parse().unwrap());
-    } else if cfg!(feature = "multi-version") {
+    } else {
         let exposed = FIELDS
             .iter()
             .map(|&(_, echo)| echo)
+            .chain([SUPPORTED_VERSIONS, http::header::SERVER.as_str()])
             .collect::<Vec<_>>()
             .join(", ");
         headers.append("access-control-expose-headers", exposed.parse().unwrap());
     }
+}
+
+fn vary(headers: &mut HeaderMap) {
+    for &(key, _) in FIELDS {
+        let varies = headers
+            .get_all(VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|v| v.trim() == "*" || v.trim().eq_ignore_ascii_case(key));
+        if !varies {
+            headers.append(VARY, HeaderValue::from_static(key));
+        }
+    }
+}
+
+// Only the router can advertise alternatives, before any guest has run.
+pub(crate) fn rejection(
+    status: StatusCode,
+    code: &'static str,
+    mut versions: Vec<Version>,
+) -> axum::response::Response {
+    let mut response = crate::error::failure(status, code, code);
+    let headers = response.headers_mut();
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    vary(headers);
+    if !versions.is_empty() {
+        versions.sort_unstable_by(|a, b| b.cmp(a));
+        let list = versions
+            .iter()
+            .map(Version::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        headers.insert(SUPPORTED_VERSIONS, list.parse().unwrap());
+    }
+    response
 }
 
 pub(crate) fn response(
@@ -63,22 +98,16 @@ pub(crate) fn response(
     version: &str,
 ) -> axum::response::Response {
     let headers = response.headers_mut();
-    // Guest-supplied version assertions cannot survive on a disabled protocol.
+    // The host owns both the server identity and Lib version assertions.
+    headers.remove("pishoo-version");
     headers.remove(PIN);
     headers.remove(VERSION);
+    headers.remove(SUPPORTED_VERSIONS);
     if let Ok(value) = HeaderValue::from_str(version) {
-        for &(key, echo) in FIELDS {
+        for &(_, echo) in FIELDS {
             headers.insert(echo, value.clone());
-            let varies = headers
-                .get_all(VARY)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|v| v.split(','))
-                .any(|v| v.trim() == "*" || v.trim().eq_ignore_ascii_case(key));
-            if !varies {
-                headers.append(VARY, HeaderValue::from_static(key));
-            }
         }
+        vary(headers);
     }
     response
 }
@@ -135,7 +164,7 @@ impl Requested {
             let Some(raw) = super::signatures::header(headers, key).map_err(|_| invalid())? else {
                 continue;
             };
-            if key == ACCEPT {
+            if key == ACCEPT_VERSIONS {
                 result.0 = raw
                     .split(',')
                     .map(Choice::parse)
@@ -156,11 +185,7 @@ impl Requested {
         self.unconstrained() || self.0.iter().any(|choice| choice.matches(version))
     }
 
-    pub(crate) fn check_bound(&self, bound: &str) -> Result<()> {
-        if self.unconstrained() || self.0.iter().any(|choice| choice.overlaps(bound)) {
-            Ok(())
-        } else {
-            Err(crate::package::conflict("dependency_version_conflict"))
-        }
+    pub(crate) fn overlaps(&self, bound: &str) -> bool {
+        self.unconstrained() || self.0.iter().any(|choice| choice.overlaps(bound))
     }
 }

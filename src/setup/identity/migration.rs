@@ -158,20 +158,28 @@ fn import_packages(source: &Connection, destination: &Connection) -> Result<()> 
         )));
     }
     copy(
-        source, destination,
-        "SELECT p.name,p.author,p.version,p.has_lib,p.has_app,
+        source,
+        destination,
+        "SELECT p.name,p.author,p.author_owner_hash,
           EXISTS(SELECT 1 FROM package_root r WHERE r.name=p.name AND r.version=p.version),
-          json_object('title',p.title,'description',p.description,'license',p.license,'repository',p.repository),
-          p.author_owner_hash,p.package_sha256,p.signer_leaf_fingerprint_sha256,
-          coalesce(p.installed_at,0),coalesce(p.upgraded_at,p.installed_at,0)
-          FROM package p JOIN package_active a ON a.name=p.name AND a.version=p.version",
-        "INSERT INTO package VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+          coalesce(p.installed_at,0),p.version
+          FROM package p JOIN package_active a USING(name,version)",
+        "INSERT INTO package VALUES (?1,?2,?3,?4,?5,?6)",
     )?;
     copy(
         source, destination,
-        "SELECT d.package_name,d.dependency_name,d.version,d.expected_author FROM package_dependency d
+        "SELECT p.name,p.version,p.has_lib,p.has_app,
+          json_object('title',p.title,'description',p.description,'license',p.license,'repository',p.repository),
+          p.package_sha256,p.signer_leaf_fingerprint_sha256,
+          coalesce(p.installed_at,0),coalesce(p.upgraded_at,p.installed_at,0)
+          FROM package p JOIN package_active a USING(name,version)",
+        "INSERT INTO package_release VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+    )?;
+    copy(
+        source, destination,
+        "SELECT d.package_name,d.package_version,d.dependency_name,d.version,d.expected_author FROM package_dependency d
          JOIN package_active a ON a.name=d.package_name AND a.version=d.package_version",
-        "INSERT INTO package_dependency VALUES (?1,?2,?3,?4)",
+        "INSERT INTO package_dependency VALUES (?1,?2,?3,?4,?5)",
     )?;
     Ok(())
 }

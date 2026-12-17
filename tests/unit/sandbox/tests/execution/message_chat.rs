@@ -9,7 +9,7 @@ use super::*;
 async fn message_foundation_http_save_receive_and_scoped_replay() {
     let component = std::fs::read(std::env::var_os("PISHOO_MESSAGE_COMPONENT").unwrap()).unwrap();
     let root = tempfile::tempdir().unwrap();
-    let (local, owner, bob) = journal::journal_credentials(root.path()).await;
+    let (local, owner, bob) = crate::test_support::credentials::owner_and_peer(root.path()).await;
     let directory = root.path().join("message");
     let lib = load(&component, &directory);
     let tasks = TaskTracker::new();
@@ -254,7 +254,7 @@ async fn message_chat_inline_image_roundtrip_and_replay() {
     use base64::Engine;
     let bytes = std::fs::read(std::env::var_os("PISHOO_MESSAGE_COMPONENT").unwrap()).unwrap();
     let root = tempfile::tempdir().unwrap();
-    let (local, owner, bob) = journal::journal_credentials(root.path()).await;
+    let (local, owner, bob) = crate::test_support::credentials::owner_and_peer(root.path()).await;
     let directory = root.path().join("message-data");
     let lib = load(&bytes, &directory);
     let tasks = TaskTracker::new();
@@ -351,7 +351,7 @@ async fn verify_message_stream(large_replay: bool, escaped: bool) {
     )
     .unwrap();
     let root = tempfile::tempdir().unwrap();
-    let (local, owner, bob) = journal::journal_credentials(root.path()).await;
+    let (local, owner, bob) = crate::test_support::credentials::owner_and_peer(root.path()).await;
     let directory = root.path().join("message-data");
     let lib = load(&bytes, &directory);
     let tasks = TaskTracker::new();
@@ -763,7 +763,7 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
         api: api.clone(),
     };
     let local = endpoint.local_authority().unwrap().unwrap().clone();
-    let owner = journal::journal_remote(&local, &local);
+    let owner = crate::test_support::credentials::remote_authority(&local, &local);
     #[expect(
         clippy::async_yields_async,
         reason = "return the reader task so the test can cancel the subscription"
@@ -982,7 +982,7 @@ fn process_usage() -> (u64, f64) {
 async fn message_chat_idle_subscription_resource_samples() {
     let bytes = std::fs::read(std::env::var_os("PISHOO_MESSAGE_COMPONENT").unwrap()).unwrap();
     let root = tempfile::tempdir().unwrap();
-    let (local, owner, _) = journal::journal_credentials(root.path()).await;
+    let (local, owner, _) = crate::test_support::credentials::owner_and_peer(root.path()).await;
     let lib = load(&bytes, &root.path().join("data"));
     for requested in [1, 10, 50] {
         let tasks = TaskTracker::new();

@@ -151,12 +151,10 @@ async fn registered_wasm_replacement_cancels_a_running_stream_at_refresh() {
     crate::setup::initialize_config(&profile).unwrap();
     let db =
         crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute(
-        "INSERT INTO package(name,author,version,has_lib,has_app,installed_at,updated_at)
-         VALUES ('stream','alice.dhttp.net','1.0.0',1,0,1,1)",
-        [],
-    )
-    .unwrap();
+    db.execute_batch("BEGIN;
+        INSERT INTO package(name,author,default_version,installed_at) VALUES ('stream','alice.dhttp.net','1.0.0',1);
+        INSERT INTO package_release(name,version,has_lib,has_app,installed_at,updated_at)
+        VALUES ('stream','1.0.0',1,0,1,1); COMMIT;").unwrap();
     std::fs::create_dir(profile.join("lib")).unwrap();
     let wasm = profile.join("lib/stream.wasm.1.0.0");
     let mut bytes = component(PROBE);
