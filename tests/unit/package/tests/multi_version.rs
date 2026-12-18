@@ -55,7 +55,27 @@ fn v4_queries_preserve_the_database_and_activation_rolls_back_invalid_input() {
     .unwrap();
     assert!(crate::setup::initialize_config(&profile).is_err());
     assert_eq!(schema(), 4);
-    db.execute_batch("UPDATE package_dependency SET version='^1.2.0'")
+    for selector in ["^1.2.0", "=1.2.3", "*"] {
+        db.execute("UPDATE package_dependency SET version=?1", [selector])
+            .unwrap();
+        assert!(matches!(
+            crate::setup::initialize_config(&profile),
+            Err(Error::PackagePolicy {
+                code: "dependency_version_conflict",
+                ..
+            })
+        ));
+        assert_eq!(schema(), 4);
+        assert_eq!(
+            db.query_row("SELECT version FROM package_dependency", [], |row| row
+                .get::<_, String>(
+                0
+            ))
+            .unwrap(),
+            selector
+        );
+    }
+    db.execute_batch("UPDATE package_dependency SET version='1.2.3'")
         .unwrap();
     db.execute("INSERT INTO setting VALUES ('listen','all')", [])
         .unwrap();
@@ -77,7 +97,7 @@ fn v4_queries_preserve_the_database_and_activation_rolls_back_invalid_input() {
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         )
         .unwrap(),
-        ("1.0.0".into(), "^1.2.0".into())
+        ("1.0.0".into(), "=1.2.3".into())
     );
     assert!(
         db.execute("DELETE FROM package_release WHERE name='lib'", [])
@@ -310,7 +330,7 @@ async fn exercise(sandbox: &Sandbox) {
             .uri(format!("https://alice.dhttp.net{path}"))
             .method(if code == 405 { "POST" } else { "GET" });
         if !accept.is_empty() {
-            builder = builder.header("Accept-Versions", accept);
+            builder = builder.header("Accept-Version", accept);
         }
         if !pin.is_empty() {
             builder = builder.header("Pishoo-Package-Version", pin);
@@ -326,7 +346,7 @@ async fn exercise(sandbox: &Sandbox) {
         assert_eq!(
             parts
                 .headers
-                .get("supported-versions")
+                .get("supported-version")
                 .map(|v| v.to_str().unwrap()),
             (code == 406).then_some("0.9.0, 0.8.0, 0.7.0")
         );
@@ -353,7 +373,7 @@ async fn exercise(sandbox: &Sandbox) {
                 .collect::<Vec<_>>()
                 .join(",")
                 .to_lowercase();
-            for field in ["origin", "accept-versions", "pishoo-package-version"] {
+            for field in ["origin", "accept-version", "pishoo-package-version"] {
                 assert_eq!(
                     vary.contains(field),
                     field != "pishoo-package-version" || cfg!(feature = "compat-wire")
@@ -363,7 +383,7 @@ async fn exercise(sandbox: &Sandbox) {
             assert_eq!(value["wasm"], expected);
             assert_eq!(value["path"], path.strip_prefix("/std").unwrap());
         }
-        println!("probe Accept-Versions={accept:?} pin={pin:?} status={code} Wasm={expected}");
+        println!("probe Accept-Version={accept:?} pin={pin:?} status={code} Wasm={expected}");
     }
 }
 
@@ -508,7 +528,7 @@ async fn v5_real_signed_routes_and_cold_restart() {
     assert!(sandbox.lib_at(ID, "0.7.0").is_some());
     let mut query = Request::builder()
         .uri("https://alice.dhttp.net/std/version-probe")
-        .header("accept-versions", "0.8")
+        .header("accept-version", "0.8")
         .body(axum::body::Body::empty())
         .unwrap();
     query
@@ -516,7 +536,7 @@ async fn v5_real_signed_routes_and_cold_restart() {
         .insert(endpoint.local_authority().unwrap().unwrap());
     let response = api_router(&sandbox, endpoint).oneshot(query).await.unwrap();
     assert_eq!(response.status(), 406);
-    assert_eq!(response.headers()["supported-versions"], "0.9.0, 0.7.0");
+    assert_eq!(response.headers()["supported-version"], "0.9.0, 0.7.0");
     assert_eq!(
         delete(json!([{"id":ID,"version":"0.9.0"}]))
             .await
@@ -748,6 +768,61 @@ async fn every_whole_package_delete_checks_retained_handles() {
         assert_eq!(release_snapshot(&profile).unwrap(), before);
     }
     drop(held);
+}
+
+#[test]
+fn retained_app_directory_cannot_be_replaced_by_a_different_package() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    crate::configure(&profile, None, true).unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let signer = publisher("std.dhttp.net", 'b');
+    let id = "std.dhttp.net/std/notes";
+    for (version, kind) in [("1.0.0", "app"), ("2.0.0", "lib")] {
+        let spec = serde_json::json!({
+            "openapi":"3.1.0",
+            "info":{"title":"Notes","version":version,"description":"Notes","license":{"name":"MIT"}},
+            "x-pishoo":{"publisher":signer.name(),"name":"std/notes","kind":kind},
+            "paths":{"/notes":{"get":{"operationId":"read","summary":"Read"}}}
+        });
+        let public = if kind == "app" {
+            std::collections::BTreeMap::from([("index.html".into(), b"original".to_vec())])
+        } else {
+            Default::default()
+        };
+        let bytes = package_fixture(
+            &spec,
+            include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm"),
+            public,
+            &signer,
+        );
+        updates::install_packages(&profile, &[(id.into(), bytes)], &mut sandbox).unwrap();
+    }
+    assert!(sandbox.app(id).is_none());
+    let before = registry::release_snapshot(&profile).unwrap();
+    let error = updates::install_packages(
+        &profile,
+        &[updates::release("notes", "1.0.0", true, &[])],
+        &mut sandbox,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::PackagePolicy {
+                code: "app_mount_conflict",
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert_eq!(registry::release_snapshot(&profile).unwrap(), before);
+    assert_eq!(
+        fs::read(profile.join("app/notes.1.0.0/index.html")).unwrap(),
+        b"original"
+    );
+    sandbox.load_libs(&profile).unwrap();
+    assert!(sandbox.no_failures());
 }
 
 #[test]

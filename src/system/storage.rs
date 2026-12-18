@@ -38,17 +38,12 @@ pub(crate) fn open(home: &IdentityHome) -> Result<Arc<Mutex<Connection>>> {
             return Err(Error::InvalidConfig("unrecognized system database".into()));
         }
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else {
-        if version == 1 {
-            tx.execute_batch(include_str!("migrations/v2_unify_administrators.sql"))?;
-        }
-        if matches!(version, 1 | 2) {
-            tx.execute_batch(include_str!("migrations/v3_text_subject_id.sql"))?;
-        } else if version != 3 {
-            return Err(Error::InvalidConfig(format!(
-                "unsupported system database version {version}"
-            )));
-        }
+    } else if version == 2 {
+        super::migrations::upgrade_v2(&tx)?;
+    } else if version != 3 {
+        return Err(Error::InvalidConfig(format!(
+            "unsupported system database version {version}"
+        )));
     }
     tx.prepare("SELECT name,subject_id FROM administrator LIMIT 0")?;
     tx.prepare("SELECT name,subject_id,phase FROM managed_user LIMIT 0")?;

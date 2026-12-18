@@ -97,13 +97,18 @@ fn old_db(profile: &IdentityProfile, name: &str, sql: &str) -> Connection {
 #[test]
 fn catalog_migration_preserves_modern_rules_and_runs_once() {
     let (_root, profile) = profile();
-    let db = crate::test_support::v4_database(&profile);
     let old = "/std/acl/permissions";
     let new = "/std/acl/permission/list";
-    db.execute_batch(
-        "PRAGMA user_version = 1;
-         DELETE FROM access_rule;
-         INSERT INTO access_rule VALUES
+    old_db(
+        &profile,
+        "setting",
+        "CREATE TABLE setting(key,value); CREATE TABLE proxy_location(location,proxy_pass);",
+    );
+    old_db(&profile, "access",
+        "CREATE TABLE contacts(id INTEGER PRIMARY KEY,name,subject_id,alias,description,status,requests,offers,expired_after,created_at,updated_at);
+         CREATE TABLE access_rules(id,grantee,method,api,effect,created_at,updated_at);
+         CREATE TABLE access_reviews(id,visitor,visitor_sid,method,api,stage,reason,expired_after,created_at,updated_at,remember,decided_at,grant_expires_at,consumed_at,invalidated_at);
+         INSERT INTO access_rules VALUES
          (1,'*?','GET','/std/acl/permissions','allow',1,2),
          (2,'**','GET','/std/acl/permission/list','deny',3,4),
          (3,'alice.dhttp.net','GET','/std/acl/permissions','allow',1,2),
@@ -111,16 +116,15 @@ fn catalog_migration_preserves_modern_rules_and_runs_once() {
          (5,'bob.dhttp.net','GET','/std/acl/permissions','deny',1,2),
          (6,'bob.dhttp.net','PUT','/std/acl/permissions','allow',1,2),
          (7,'bob.dhttp.net','GET','/std/acl/permissions/other','allow',1,2);
-         INSERT INTO access_review
+         INSERT INTO access_reviews
            (id,visitor,visitor_sid,method,api,stage,reason,expired_after,created_at,updated_at)
          VALUES
-           (1,'alice.dhttp.net',printf('%064x',1),'GET','/std/acl/permissions','pending','old',9,1,2),
-           (2,'alice.dhttp.net',printf('%064x',1),'GET','/std/acl/permission/list','pending','new',9,3,4),
-           (3,'bob.dhttp.net',printf('%064x',2),'GET','/std/acl/permissions','allowed','old',9,1,2);",
-    )
-    .unwrap();
-
+           (1,'alice.dhttp.net',printf('%064x',1),'GET','/std/acl/permissions',0,'old',9,1,2),
+           (2,'alice.dhttp.net',printf('%064x',1),'GET','/std/acl/permission/list',0,'new',9,3,4),
+           (3,'bob.dhttp.net',printf('%064x',2),'GET','/std/acl/permissions',1,'old',9,1,2);",
+    );
     initialize_config(&profile).unwrap();
+    let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     assert_eq!(schema_version(&db).unwrap(), 5);
     let rule = |id| {
         db.query_row(
@@ -174,83 +178,28 @@ fn catalog_migration_preserves_modern_rules_and_runs_once() {
 }
 
 #[test]
-fn contact_status_migration_preserves_saved_relationships() {
-    let (_root, profile) = profile();
-    let db = crate::test_support::v4_database(&profile);
-    db.execute_batch(
-        "CREATE TABLE contact_v2 AS
-           SELECT name,subject_id,alias,description,status,requests_json,offers_json,
-                  expired_after,created_at,updated_at FROM contact;
-         DROP TABLE contact;
-         ALTER TABLE contact_v2 RENAME TO contact;
-         INSERT INTO contact VALUES
-           ('alice.dhttp.net',printf('%064x',1),'Alice','hello','pending','{}','{}',456,123,345),
-           ('bob.dhttp.net',printf('%064x',2),'Bob','','active','{}','{}',NULL,123,345);
-         PRAGMA user_version=2;",
-    )
-    .unwrap();
-
-    initialize_config(&profile).unwrap();
-    let read =
-        |name| {
-            db.query_row(
-        "SELECT status,alias,description,expired_after,updated_at FROM contact WHERE name=?1",
-        [name],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-            row.get::<_, Option<i64>>(3)?, row.get::<_, i64>(4)?)),
-    ).unwrap()
-        };
-    assert_eq!(schema_version(&db).unwrap(), 5);
-    assert_eq!(
-        read("alice.dhttp.net"),
-        (
-            "applicant".into(),
-            "Alice".into(),
-            "hello".into(),
-            Some(456),
-            345
-        )
-    );
-    assert_eq!(
-        read("bob.dhttp.net"),
-        ("active".into(), "Bob".into(), "".into(), None, 345)
-    );
-}
-
-#[test]
-fn contact_migration_removes_application_ids_without_changing_contact_state() {
-    let (_root, profile) = profile();
-    let db = crate::test_support::v4_database(&profile);
-    db.execute_batch(
-        "ALTER TABLE contact ADD COLUMN application_id TEXT CHECK (length(application_id) = 64);
-         INSERT INTO contact (name,subject_id,status,expired_after,created_at,updated_at,application_id)
-         VALUES ('alice.dhttp.net',printf('%064x',1),'recipient',456,123,345,printf('%064x',2));
-         PRAGMA user_version = 3;",
-    ).unwrap();
-    initialize_config(&profile).unwrap();
-    assert_eq!(schema_version(&db).unwrap(), 5);
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM pragma_table_info('contact') WHERE name='application_id'",
+fn unpublished_identity_schemas_are_rejected_without_changing_data() {
+    for version in 1..=3 {
+        let (_root, profile) = profile();
+        let db = crate::test_support::v4_database(&profile);
+        db.pragma_update(None, "user_version", version).unwrap();
+        db.execute(
+            "INSERT INTO contact (name,subject_id,status,created_at,updated_at)
+                    VALUES ('alice.dhttp.net',printf('%064x',1),'recipient',123,345)",
             [],
-            |r| r.get::<_, i64>(0)
         )
-        .unwrap(),
-        0
-    );
-    assert_eq!(
-        db.query_row(
-            "SELECT status,expired_after,updated_at FROM contact WHERE name='alice.dhttp.net'",
-            [],
-            |r| Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?
-            ))
-        )
-        .unwrap(),
-        ("recipient".into(), 456, 345)
-    );
+        .unwrap();
+        assert!(
+            matches!(initialize_config(&profile), Err(Error::InvalidConfig(reason))
+            if reason == format!("unsupported identity database schema {version}"))
+        );
+        assert_eq!(schema_version(&db).unwrap(), version);
+        assert_eq!(
+            db.query_row("SELECT status FROM contact", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "recipient"
+        );
+    }
 }
 
 #[test]
@@ -264,7 +213,7 @@ fn released_outbound_only_contact_database_is_archived() {
     old_db(
         &profile,
         "contact",
-        "CREATE TABLE outbound_contact_request(id); INSERT INTO outbound_contact_request VALUES (1);",
+        "PRAGMA user_version=5; CREATE TABLE outbound_contact_request(id); INSERT INTO outbound_contact_request VALUES (1);",
     );
     initialize_config(&profile).unwrap();
     let archived = std::fs::read_dir(profile.join(".volume/sys"))
@@ -324,7 +273,7 @@ fn legacy_identity_imports_active_packages_and_acl_once_then_archives_the_four_d
     let contact = old_db(
         &profile,
         "contact",
-        "CREATE TABLE outbound_contact_request(id); INSERT INTO outbound_contact_request VALUES (1);
+        "PRAGMA user_version=7; CREATE TABLE outbound_contact_request(state);
          CREATE TABLE contact_entries(name,bound_subject,alias,avatar,profile_updated_at,created_at,updated_at);",
     );
     contact
@@ -922,6 +871,38 @@ fn released_pending_application_requires_direction_and_generation_evidence() {
 }
 
 #[test]
+fn terminal_outbound_receipts_supersede_a_pending_legacy_contact() {
+    for (state, expected) in [("denied", "rejected"), ("expired", "expired")] {
+        let (_root, profile) = profile();
+        let (access, contact) = pending_legacy(&profile);
+        contact.execute(
+            "UPDATE outbound_contact_request SET state=?1,updated_at=CASE WHEN ?1='expired' THEN 100 ELSE 80 END", [state]
+        ).unwrap();
+        drop((access, contact));
+        initialize_config(&profile).unwrap();
+        initialize_config(&profile).unwrap();
+        let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (status, text, deadline): (String, String, i64) = db
+            .query_row(
+                "SELECT status,description,expired_after FROM contact WHERE name='peer'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (status.as_str(), text.as_str(), deadline),
+            (expected, "hello", 90)
+        );
+        assert!(
+            !db.prepare("SELECT 1 FROM access_rule")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+}
+
+#[test]
 fn unconfirmed_request_keeps_its_key_and_content_without_creating_a_relationship() {
     let (_root, profile) = profile();
     let (access, contact) = pending_legacy(&profile);
@@ -956,6 +937,9 @@ fn ambiguous_legacy_contacts_never_publish_local_approval_authority() {
         "contact_id=8",
         "target_subject=printf('%064x',3)",
         "state='queued'",
+        "state='failed'",
+        "state='denied',contact_id=8",
+        "state='expired',target_subject=printf('%064x',3)",
         "created_at=9",
         "remote_deadline=89",
         r#"requested='{"groups":[],"access":{}}'"#,
@@ -964,6 +948,7 @@ fn ambiguous_legacy_contacts_never_publish_local_approval_authority() {
         "both",
         "blocked",
         "transferred",
+        "intermediate",
         "future",
         "not-an-allow",
         "wrong-hash",
@@ -973,6 +958,7 @@ fn ambiguous_legacy_contacts_never_publish_local_approval_authority() {
         match change {
             "missing" => contact.execute("DELETE FROM outbound_contact_request",[]),
             "both" => access.execute("INSERT INTO contact_applications VALUES(printf('%064x',2),'peer',zeroblob(32),'71859e65e8465e1496e7f4aec0fcc5b3972612e73c1d91fe18970329b18d7471','pending',10,90)",[]),
+            "intermediate" => contact.execute("PRAGMA user_version=6",[]),
             "future" => contact.execute("PRAGMA user_version=9",[]),
             "wrong-hash" => {
                 contact.execute("DELETE FROM outbound_contact_request",[]).unwrap();

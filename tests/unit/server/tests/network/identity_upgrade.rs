@@ -523,7 +523,7 @@ async fn exercise_components(dir: &Path) {
             &alice,
             Method::GET,
             message,
-            &[(crate::test_support::SELECT_VERSION, "0.3.8")],
+            &[(crate::test_support::SELECT_VERSION, "=0.3.8")],
             b"",
         )
         .await;
@@ -591,18 +591,19 @@ async fn exercise_components(dir: &Path) {
             &alice,
             Method::GET,
             message,
-            &[(crate::test_support::SELECT_VERSION, "0.3.8")],
+            &[(crate::test_support::SELECT_VERSION, "=0.3.8")],
             b"",
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(old_headers[crate::test_support::EXECUTED_VERSION], "0.3.8");
+        // The bare requirement admits the newer patch after both releases load.
         let (status, headers, bytes) = send(
             own,
             &alice,
             Method::GET,
             message,
-            &[(crate::test_support::SELECT_VERSION, "0.3.9")],
+            &[(crate::test_support::SELECT_VERSION, "0.3.8")],
             b"",
         )
         .await;

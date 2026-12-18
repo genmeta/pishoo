@@ -1,3 +1,4 @@
+-- Import the 0.9.2 split ACL database into the v5 identity schema.
 -- Only the catalog read moved. Its former PUT and DELETE operations were retired.
 -- Keep the modern rule if a selector already occupies the same policy slot.
 UPDATE access_rule AS released
@@ -31,5 +32,3 @@ WHERE api = '/std/acl/permissions'
             AND current.visitor_sid = released.visitor_sid
       )
   );
-
-PRAGMA user_version = 2;

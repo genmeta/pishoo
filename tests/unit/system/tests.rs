@@ -807,17 +807,50 @@ async fn administrator_schema_contains_only_identity_bindings() {
     assert_eq!(fields, ["name", "subject_id"]);
 }
 
-#[tokio::test]
-async fn database_upgrade_preserves_all_administrators_and_first_registration() {
+#[test]
+fn unpublished_device_schema_is_rejected_without_rewriting_administrators() {
     let root = tempfile::tempdir().unwrap();
     let home = IdentityHome::new(root.path().into());
     std::fs::create_dir(home.join(".system")).unwrap();
     let db = Connection::open(home.join(".system/database")).unwrap();
     db.execute_batch(include_str!("../../fixtures/system/v1/schema.sql"))
         .unwrap();
-    db.execute("INSERT INTO administrator VALUES('first.name.dhttp.net',?1,'/device/first.name','regular')",[vec![b'a';64]]).unwrap();
     db.execute(
-        "INSERT INTO administrator VALUES('second.name.dhttp.net',?1,NULL,'auxiliary')",
+        "INSERT INTO administrator VALUES('admin',zeroblob(32),'/admin','regular')",
+        [],
+    )
+    .unwrap();
+    assert!(
+        matches!(open(&home), Err(Error::InvalidConfig(reason)) if reason.contains("unsupported system database version 1"))
+    );
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT local_path FROM administrator", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "/admin"
+    );
+}
+
+#[tokio::test]
+async fn database_upgrade_preserves_all_administrators_and_first_registration() {
+    let root = tempfile::tempdir().unwrap();
+    let home = IdentityHome::new(root.path().into());
+    std::fs::create_dir(home.join(".system")).unwrap();
+    let db = Connection::open(home.join(".system/database")).unwrap();
+    db.execute_batch(include_str!("../../fixtures/system/v2/schema.sql"))
+        .unwrap();
+    db.execute(
+        "INSERT INTO administrator VALUES('first.name.dhttp.net',?1)",
+        [vec![b'a'; 64]],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO administrator VALUES('second.name.dhttp.net',?1)",
         [vec![b'b'; 64]],
     )
     .unwrap();
@@ -865,4 +898,112 @@ async fn database_upgrade_preserves_all_administrators_and_first_registration() 
             .unwrap(),
         3
     );
+}
+
+#[test]
+fn database_upgrade_rejects_ambiguous_subjects_without_changing_the_source() {
+    use rusqlite::types::Value as Sql;
+
+    for (table, invalid) in [
+        ("administrator", Sql::Text("a".repeat(32))),
+        ("managed_user", Sql::Text("a".repeat(32))),
+        ("administrator", Sql::Blob(vec![0xff; 64])),
+        ("managed_user", Sql::Blob(vec![0xab; 31])),
+        ("administrator", Sql::Text("x".repeat(64))),
+        (
+            "managed_user",
+            Sql::Text(format!("{}\0extra", "a".repeat(64))),
+        ),
+        ("administrator", Sql::Integer(123)),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let home = IdentityHome::new(root.path().into());
+        std::fs::create_dir(home.join(".system")).unwrap();
+        let path = home.join(".system/database");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("../../fixtures/system/v2/schema.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO device VALUES(1,'admin');
+             INSERT INTO administrator VALUES('admin',zeroblob(32));
+             INSERT INTO managed_user VALUES('child',zeroblob(32),'/child','deleting');",
+        )
+        .unwrap();
+        db.execute(&format!("UPDATE {table} SET subject_id=?1"), [&invalid])
+            .unwrap();
+        drop(db);
+
+        let error = open(&home).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidConfig(ref reason)
+            if reason.contains(table) && reason.contains("subject_id")),
+            "{error:?}"
+        );
+        let db = Connection::open(path).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.query_row(&format!("SELECT subject_id FROM {table}"), [], |r| r
+                .get::<_, Sql>(0))
+                .unwrap(),
+            invalid
+        );
+        assert_eq!(
+            db.query_row("SELECT phase FROM managed_user", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "deleting"
+        );
+    }
+}
+
+#[test]
+fn database_upgrade_distinguishes_raw_bytes_from_hex_text_and_binary_hex() {
+    let root = tempfile::tempdir().unwrap();
+    let home = IdentityHome::new(root.path().into());
+    std::fs::create_dir(home.join(".system")).unwrap();
+    let db = Connection::open(home.join(".system/database")).unwrap();
+    db.execute_batch(include_str!("../../fixtures/system/v2/schema.sql"))
+        .unwrap();
+    db.execute(
+        "INSERT INTO administrator VALUES('admin',?1)",
+        [vec![b'a'; 32]],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO administrator VALUES('other',?1)",
+        ["AB".repeat(32)],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO managed_user VALUES('child',?1,'/child','active')",
+        ["CD".repeat(32).into_bytes()],
+    )
+    .unwrap();
+    db.execute("INSERT INTO device VALUES(1,'admin')", [])
+        .unwrap();
+    drop(db);
+
+    for _ in 0..2 {
+        let database = open(&home).unwrap();
+        let db = database.blocking_lock();
+        let subject = |sql| db.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(
+            subject("SELECT subject_id FROM administrator WHERE name='admin'"),
+            "61".repeat(32)
+        );
+        assert_eq!(
+            subject("SELECT subject_id FROM administrator WHERE name='other'"),
+            "ab".repeat(32)
+        );
+        assert_eq!(
+            subject(
+                "SELECT subject_id FROM managed_user WHERE profile_path='/child' AND phase='active'"
+            ),
+            "cd".repeat(32)
+        );
+    }
 }

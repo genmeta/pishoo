@@ -10,7 +10,7 @@ use crate::{
     routes::identity_segment,
 };
 
-// Published genmeta and Workspace clients check this before installing.
+// Published genmeta and Workspace clients read this on unversioned package requests.
 pub(crate) fn package_host_version(headers: &mut http::HeaderMap) {
     headers.insert(
         "pishoo-version",

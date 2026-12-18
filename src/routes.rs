@@ -44,32 +44,79 @@ pub(crate) async fn identify_server(
     response
 }
 
-// The route determines whether the list names management protocols or Lib releases.
-pub(crate) const ACCEPT_VERSIONS: &str = "accept-versions";
-const SUPPORTED_VERSIONS: &str = "supported-versions";
-const MANAGEMENT_VERSION: &str = "v1";
+// Native requests constrain the running host. Lib requests select an installed release.
+pub(crate) const ACCEPT_VERSION: &str = "accept-version";
+pub(crate) const SUPPORTED_VERSION: &str = "supported-version";
+// Reject stale selectors before an unsigned request can run the default release.
+const RETIRED_SELECTOR: &str = "accept-versions";
 
-pub(crate) fn accepts_management(headers: &http::HeaderMap) -> Result<bool> {
-    let mut supported = !headers.contains_key(ACCEPT_VERSIONS);
-    for field in headers.get_all(ACCEPT_VERSIONS) {
-        let value = field
-            .to_str()
-            .map_err(|_| Error::BadRequest("invalid Accept-Versions".into()))?;
-        supported |= value.split(',').any(|v| v.trim() == MANAGEMENT_VERSION);
-    }
-    Ok(supported)
+#[derive(Clone, Copy)]
+pub(crate) enum ManagementVersion {
+    Unspecified,
+    Accepted,
+    Unavailable,
+    Invalid,
 }
 
-pub(crate) fn management_headers(headers: &mut http::HeaderMap) {
-    headers.insert(header::SERVER, SERVER);
-    headers.insert(
-        header::CACHE_CONTROL,
-        http::HeaderValue::from_static("no-store"),
-    );
-    headers.insert(
-        SUPPORTED_VERSIONS,
-        http::HeaderValue::from_static(MANAGEMENT_VERSION),
-    );
+impl ManagementVersion {
+    pub(crate) fn parse(headers: &http::HeaderMap) -> Self {
+        if headers.contains_key(RETIRED_SELECTOR) {
+            return Self::Invalid;
+        }
+        let Ok(raw) = signatures::header(headers, ACCEPT_VERSION) else {
+            return Self::Invalid;
+        };
+        let Some(raw) = raw else {
+            return Self::Unspecified;
+        };
+        let Ok(req) = semver::VersionReq::parse(raw.trim_matches([' ', '\t'])) else {
+            return Self::Invalid;
+        };
+        let host =
+            semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo package version");
+        if req.matches(&host) {
+            Self::Accepted
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    pub(crate) fn rejection(self) -> Option<Response> {
+        match self {
+            Self::Unspecified | Self::Accepted => None,
+            Self::Invalid => Some(crate::error::failure(
+                StatusCode::BAD_REQUEST,
+                "invalid_host_version",
+                "Invalid Accept-Version requirement",
+            )),
+            Self::Unavailable => {
+                let mut response = crate::error::failure(
+                    StatusCode::NOT_ACCEPTABLE,
+                    "host_version_unavailable",
+                    "The running Pishoo version does not match Accept-Version",
+                );
+                response.headers_mut().insert(
+                    SUPPORTED_VERSION,
+                    http::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+                );
+                Some(response)
+            }
+        }
+    }
+
+    pub(crate) fn headers(self, headers: &mut http::HeaderMap, package: bool) {
+        headers.insert(header::SERVER, SERVER);
+        headers.insert(
+            header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+        #[cfg(feature = "compat-wire")]
+        if package && matches!(self, Self::Unspecified) {
+            crate::compat::package_host_version(headers);
+        }
+        #[cfg(not(feature = "compat-wire"))]
+        let _ = package;
+    }
 }
 
 /// Both management APIs use a 64 KiB JSON limit and reject bodies on

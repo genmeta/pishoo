@@ -60,6 +60,7 @@ fn lib_version_fields_agree_across_signatures_cors_and_responses() {
     for key in [
         "version",
         "pishoo-package-version",
+        "supported-version",
         "supported-versions",
         "pishoo-version",
     ] {
@@ -78,27 +79,22 @@ fn lib_version_fields_agree_across_signatures_cors_and_responses() {
         })
     };
     assert!(contains(response.headers(), "vary", "origin"));
-    assert!(!contains(response.headers(), "vary", "accept-version"));
-    assert!(!contains(
-        &cors,
-        "access-control-allow-headers",
-        "accept-version"
-    ));
-    assert!(!response.headers().contains_key("supported-versions"));
-    assert!(!response.headers().contains_key("pishoo-version"));
+    for field in ["supported-version", "supported-versions", "pishoo-version"] {
+        assert!(!response.headers().contains_key(field));
+    }
     assert!(contains(&actual, "access-control-expose-headers", "server"));
     assert!(contains(
         &actual,
         "access-control-expose-headers",
-        "supported-versions"
+        "supported-version"
     ));
     assert!(!contains(
         &cors,
         "access-control-allow-headers",
-        "supported-versions"
+        "supported-version"
     ));
     for (request, echo, enabled) in [
-        ("accept-versions", "version", true),
+        ("accept-version", "version", true),
         ("pishoo-package-version", "pishoo-package-version", pins),
     ] {
         assert_eq!(
@@ -128,26 +124,29 @@ fn lib_version_fields_agree_across_signatures_cors_and_responses() {
 }
 
 #[test]
-fn accept_versions_has_one_signature_slot_for_each_protocol() {
+fn accept_version_has_one_signature_slot_for_each_protocol() {
     for (path, value) in [
-        ("/std/sys/pkg/list", "v1"),
-        ("/std/demo/message", "0.3, 0.4"),
+        ("/std/sys/pkg/list", "=0.9.5"),
+        ("/std/comm/message/list", ">=0.3, <0.5"),
     ] {
         let mut headers = HeaderMap::new();
-        headers.insert("accept-versions", value.parse().unwrap());
+        headers.insert("accept-version", value.parse().unwrap());
         headers.insert("accept", "application/json".parse().unwrap());
         headers.insert("prefer", "return=minimal".parse().unwrap());
         let uri = path.parse().unwrap();
         let (input, content) = base(&Method::GET, &uri, &headers, "").unwrap();
         assert_eq!(
             input,
-            r#"op=("@method" "@target-uri" "accept" "accept-versions" "prefer")"#
+            r#"op=("@method" "@target-uri" "accept" "accept-version" "prefer")"#
         );
         assert_eq!(
             content.lines().nth(3).unwrap(),
-            format!("\"accept-versions\": {value}")
+            format!("\"accept-version\": {value}")
         );
-        headers.insert("accept-version", "0.3".parse().unwrap());
-        assert!(base(&Method::GET, &uri, &headers, "").is_err());
+        for key in ["accept-version", "accept-versions"] {
+            let mut ambiguous = headers.clone();
+            ambiguous.append(key, "0.3".parse().unwrap());
+            assert!(base(&Method::GET, &uri, &ambiguous, "").is_err());
+        }
     }
 }

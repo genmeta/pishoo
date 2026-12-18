@@ -236,7 +236,7 @@ async fn negotiation_miss_reports_only_routable_versions_for_this_operation() {
     let router = super::api_router(&sandbox, endpoint.clone());
     let query = |version: &str| {
         Request::get("/std/comm/message/42")
-            .header("accept-versions", version)
+            .header("accept-version", version)
             .extension(endpoint.local_authority().unwrap().unwrap())
             .body(axum::body::Body::empty())
             .unwrap()
@@ -244,13 +244,13 @@ async fn negotiation_miss_reports_only_routable_versions_for_this_operation() {
     let response = router.clone().oneshot(query("0.6")).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
     let headers = response.headers();
-    assert_eq!(headers["supported-versions"], "0.5.0, 0.4.10, 0.4.9");
+    assert_eq!(headers["supported-version"], "0.5.0, 0.4.10, 0.4.9");
     assert_eq!(headers["cache-control"], "no-store");
     assert!(
         headers
             .get_all("vary")
             .iter()
-            .any(|v| v == "accept-versions")
+            .any(|v| v == "accept-version")
     );
     assert_eq!(
         headers
@@ -269,18 +269,18 @@ async fn negotiation_miss_reports_only_routable_versions_for_this_operation() {
     for (input, status) in [("0.*.*.*", 400), ("=0.5.1", 405), ("=0.5.3", 503)] {
         let response = router.clone().oneshot(query(input)).await.unwrap();
         assert_eq!(response.status(), status);
-        assert!(!response.headers().contains_key("supported-versions"));
+        assert!(!response.headers().contains_key("supported-version"));
     }
     let mut unknown = query("0.6");
     *unknown.uri_mut() = "/std/unknown".parse().unwrap();
     let response = router.clone().oneshot(unknown).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert!(!response.headers().contains_key("supported-versions"));
+    assert!(!response.headers().contains_key("supported-version"));
     {
         let _pause = sandbox.lib(id).unwrap().database.pause().unwrap();
         let response = router.oneshot(query("0.6")).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
-        assert!(!response.headers().contains_key("supported-versions"));
+        assert!(!response.headers().contains_key("supported-version"));
     }
 
     // A trusted GET may return directly from the authorization middleware.
@@ -315,13 +315,13 @@ async fn negotiation_miss_reports_only_routable_versions_for_this_operation() {
         let response = authorized.clone().oneshot(req).await.unwrap();
         assert_eq!(response.status(), status);
         let headers = response.headers();
-        assert_eq!(headers["supported-versions"], "0.4.10, 0.4.9");
+        assert_eq!(headers["supported-version"], "0.4.10, 0.4.9");
         assert_eq!(headers["cache-control"], "no-store");
         assert!(
             headers
                 .get_all("vary")
                 .iter()
-                .any(|v| v == "accept-versions")
+                .any(|v| v == "accept-version")
         );
         assert!(!headers.contains_key("version"));
         assert!(!headers.contains_key("pishoo-package-version"));
@@ -364,7 +364,7 @@ async fn version_choice_uses_the_callers_edge_and_numeric_patch_order() {
         for &version in versions {
             query
                 .headers_mut()
-                .append("accept-versions", version.parse().unwrap());
+                .append("accept-version", version.parse().unwrap());
         }
         if let Some(lib) = source {
             query.extensions_mut().insert(lib.clone());
@@ -426,22 +426,6 @@ fn explicit_legacy_pin_never_falls_through_to_the_default() {
     let id = "dev.genmeta.tech.dhttp.net/std/comm/message";
     let lib = library(&sandbox, directory.path(), id, "0.3.9");
     sandbox.insert_lib(id.into(), lib);
-    for with_current in [false, true] {
-        let mut req = request(None);
-        req.headers_mut()
-            .insert("accept-version", "0.4".parse().unwrap());
-        if with_current {
-            req.headers_mut()
-                .insert("accept-versions", "0.3".parse().unwrap());
-        }
-        assert!(matches!(
-            select_library(&sandbox, &req),
-            Err(LibraryRejection::Other(Error::PackagePolicy {
-                code: "invalid_package_version",
-                ..
-            }))
-        ));
-    }
     let select = |pins: &[&str], accept: Option<&str>| {
         let mut req = request(None);
         for pin in pins {
@@ -450,7 +434,7 @@ fn explicit_legacy_pin_never_falls_through_to_the_default() {
         }
         if let Some(value) = accept {
             req.headers_mut()
-                .insert("accept-versions", value.parse().unwrap());
+                .insert("accept-version", value.parse().unwrap());
         }
         select_library(&sandbox, &req).map(|s| s.lib.openapi.info.version.clone())
     };

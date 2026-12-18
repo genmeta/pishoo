@@ -70,7 +70,9 @@ pub(super) fn import(sys: &Path, owner: &str, destination: &Connection) -> Resul
                     );
                 }
             }
-            0..=6 => {}
+            // 0.9.0 and 0.9.1 stored outbound requests at v5.
+            5 => {}
+            0 if !db.prepare("SELECT 1 FROM sqlite_schema")?.exists([])? => {}
             version => {
                 return Err(crate::Error::InvalidConfig(format!(
                     "unsupported legacy contact database schema {version}"
@@ -82,6 +84,9 @@ pub(super) fn import(sys: &Path, owner: &str, destination: &Connection) -> Resul
         let source = source.unchecked_transaction()?;
         contacts::import(&source, drafts.as_deref(), owner, destination)?;
         import_access(&source, destination)?;
+        destination.execute_batch(include_str!(
+            "../sql/migrations/v5_import_permission_catalog.sql"
+        ))?;
     }
     if let Some(source) = drafts
         && source.query_row(
