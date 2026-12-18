@@ -29,7 +29,9 @@ pub(crate) use format::PackageFiles;
 pub(crate) use format::read_package;
 #[cfg(test)]
 pub(crate) use format::{package_metadata, package_openapi};
-pub(crate) use manifest::{ComponentSource, api_path_matches, api_paths_overlap, component_metadata};
+pub(crate) use manifest::{
+    ComponentSource, api_path_matches, api_paths_overlap, component_metadata,
+};
 pub use manifest::{validate_lib, validate_openapi};
 pub(crate) use model::Registration;
 pub(crate) use plan::ReleaseGraph;
@@ -38,7 +40,7 @@ pub(crate) use registry::{catalog, release_snapshot};
 pub(crate) use store::install_store_package;
 #[cfg(test)]
 pub(crate) use store::{STORE_NAME, STORE_OWNER};
-pub(crate) use version::{release, release_version, satisfies};
+pub(crate) use version::{release, release_version};
 #[cfg(test)]
 #[path = "../tests/common/package_files.rs"]
 mod fixture_files;
@@ -183,7 +185,8 @@ pub(crate) fn pkg_management_router(
     let handler = move |request: http::Request<axum::body::Body>| {
         let (profile, endpoint, sandbox) = (profile.clone(), endpoint.clone(), sandbox.clone());
         async move {
-            let mut response = pkg_management_request(profile, endpoint, sandbox, request)
+            let version = crate::routes::ManagementVersion::parse(request.headers());
+            let mut response = pkg_management_request(profile, endpoint, sandbox, request, version)
                 .await
                 .unwrap_or_else(|error| {
                     let status = match &error {
@@ -203,9 +206,7 @@ pub(crate) fn pkg_management_router(
                     }
                     response
                 });
-            crate::routes::management_headers(response.headers_mut());
-            #[cfg(feature = "compat-wire")]
-            crate::compat::package_host_version(response.headers_mut());
+            version.headers(response.headers_mut(), true);
             response
         }
     };
@@ -221,11 +222,12 @@ async fn pkg_management_request(
     endpoint: dhttp::Endpoint,
     sandbox: Arc<RwLock<Sandbox>>,
     request: http::Request<axum::body::Body>,
+    version: crate::routes::ManagementVersion,
 ) -> Result<axum::response::Response> {
     use axum::response::IntoResponse;
     use http::{Method, StatusCode};
-    if !crate::routes::accepts_management(request.headers())? {
-        return Ok(StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response());
+    if let Some(response) = version.rejection() {
+        return Ok(response);
     }
     let path = request.uri().path();
     let method = request.method().clone();
@@ -301,7 +303,6 @@ async fn pkg_management_request(
         return Ok(axum::Json(body).into_response());
     }
     if matches!(method, Method::GET | Method::HEAD) {
-        let detail = id.is_some();
         let value = tokio::task::spawn_blocking(move || -> Result<_> {
             let sandbox = sandbox.read().unwrap();
             if all_versions {
@@ -319,11 +320,6 @@ async fn pkg_management_request(
         let mut response = axum::Json(value).into_response();
         if let Some(id) = package_id {
             response.headers_mut().insert("package-id", id);
-        } else if !detail {
-            response.headers_mut().insert(
-                "pishoo-capabilities",
-                http::HeaderValue::from_static("accept-versions, package-releases"),
-            );
         }
         return Ok(response);
     }

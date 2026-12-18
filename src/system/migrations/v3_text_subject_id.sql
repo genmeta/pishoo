@@ -14,12 +14,12 @@ CREATE TABLE managed_user (
 );
 
 INSERT INTO administrator(name,subject_id)
-SELECT name,CASE WHEN length(subject_id)=32 THEN lower(hex(subject_id))
+SELECT name,CASE WHEN typeof(subject_id)='blob' AND length(subject_id)=32 THEN lower(hex(subject_id))
                  ELSE lower(CAST(subject_id AS TEXT)) END
 FROM administrator_v2;
 
 INSERT INTO managed_user(name,subject_id,profile_path,phase)
-SELECT name,CASE WHEN length(subject_id)=32 THEN lower(hex(subject_id))
+SELECT name,CASE WHEN typeof(subject_id)='blob' AND length(subject_id)=32 THEN lower(hex(subject_id))
                  ELSE lower(CAST(subject_id AS TEXT)) END,profile_path,phase
 FROM managed_user_v2;
 

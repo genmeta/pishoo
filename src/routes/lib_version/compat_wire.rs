@@ -1,4 +1,4 @@
-//! The published exact pin can only narrow the caller's Accept-Versions choices.
+//! The published exact pin can only narrow the caller's Accept-Version choices.
 use super::{Requested, VersionReq, invalid};
 
 pub(super) const PIN: &str = "pishoo-package-version";

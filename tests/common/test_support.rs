@@ -4,7 +4,7 @@ pub(crate) mod credentials;
 #[path = "test_support/identity.rs"]
 pub(crate) mod identity;
 
-pub(crate) const SELECT_VERSION: &str = "accept-versions";
+pub(crate) const SELECT_VERSION: &str = "accept-version";
 pub(crate) const EXECUTED_VERSION: &str = "version";
 
 /// Open daccess against a temporary test identity database.

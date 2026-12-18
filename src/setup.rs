@@ -228,18 +228,20 @@ pub(crate) fn config_router(
         let (profile, endpoint, reconcile_notify) =
             (profile.clone(), endpoint.clone(), reconcile_notify.clone());
         async move {
-            let mut response = config_request(profile, endpoint, reconcile_notify, request)
-                .await
-                .unwrap_or_else(|error| {
-                    let status = match &error {
-                        Error::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput => {
-                            StatusCode::CONFLICT
-                        }
-                        _ => error.status(),
-                    };
-                    crate::error::respond_status(status, error)
-                });
-            crate::routes::management_headers(response.headers_mut());
+            let version = crate::routes::ManagementVersion::parse(request.headers());
+            let mut response =
+                config_request(profile, endpoint, reconcile_notify, request, version)
+                    .await
+                    .unwrap_or_else(|error| {
+                        let status = match &error {
+                            Error::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput => {
+                                StatusCode::CONFLICT
+                            }
+                            _ => error.status(),
+                        };
+                        crate::error::respond_status(status, error)
+                    });
+            version.headers(response.headers_mut(), false);
             response
         }
     };
@@ -260,10 +262,11 @@ async fn config_request(
     endpoint: dhttp::Endpoint,
     reconcile_notify: Arc<Notify>,
     request: Request<Body>,
+    version: crate::routes::ManagementVersion,
 ) -> Result<Response> {
     crate::routes::require_owner(&endpoint, request.extensions().get())?;
-    if !crate::routes::accepts_management(request.headers())? {
-        return Ok(StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response());
+    if let Some(response) = version.rejection() {
+        return Ok(response);
     }
 
     let method = request.method().clone();

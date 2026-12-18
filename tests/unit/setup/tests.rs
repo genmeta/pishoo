@@ -590,7 +590,8 @@ async fn config_routes_enforce_protocol_requirements() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    assert_eq!(response.headers()["supported-versions"], "v1");
+    assert!(!response.headers().contains_key("supported-version"));
+    assert!(!response.headers().contains_key("supported-versions"));
     assert_eq!(
         response.headers()["server"],
         concat!("pishoo/", env!("CARGO_PKG_VERSION"))
@@ -616,18 +617,47 @@ async fn config_routes_enforce_protocol_requirements() {
         );
     }
     for (versions, expected) in [
-        ("v2, v1", StatusCode::OK),
-        ("v2", StatusCode::HTTP_VERSION_NOT_SUPPORTED),
+        ("*", StatusCode::OK),
+        (concat!("=", env!("CARGO_PKG_VERSION")), StatusCode::OK),
+        ("<0.0.0", StatusCode::NOT_ACCEPTABLE),
+        ("v1, >=999", StatusCode::BAD_REQUEST),
+        ("v1", StatusCode::BAD_REQUEST),
+        ("v2, v1", StatusCode::BAD_REQUEST),
+        ("v2", StatusCode::BAD_REQUEST),
     ] {
         let mut request = api_request(Method::GET, "/std/sys/listen", Body::empty());
         request
             .headers_mut()
-            .insert("accept-versions", versions.parse().unwrap());
+            .insert("accept-version", versions.parse().unwrap());
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{versions}");
+        assert!(!response.headers().contains_key("pishoo-version"));
         assert_eq!(
-            app.clone().oneshot(request).await.unwrap().status(),
-            expected
+            response
+                .headers()
+                .get("supported-version")
+                .map(|v| v.to_str().unwrap()),
+            (expected == StatusCode::NOT_ACCEPTABLE).then_some(env!("CARGO_PKG_VERSION"))
         );
     }
+    let mut denied = api_request(
+        Method::PATCH,
+        "/std/sys/listen",
+        Body::from(r#"{"listen":"off"}"#),
+    );
+    denied
+        .headers_mut()
+        .insert("accept-version", "<0.0.0".parse().unwrap());
+    denied
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    let response = app.clone().oneshot(denied).await.unwrap();
+    assert_eq!(response.status(), 406);
+    assert_eq!(
+        response.headers()["supported-version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(load_server_config(&profile).unwrap().listen, "internal");
     for (method, path, allow) in [
         (Method::PUT, "/std/sys/listen", "GET,HEAD,PATCH"),
         (Method::POST, "/std/sys/listen", "GET,HEAD,PATCH"),
@@ -763,7 +793,7 @@ async fn listen_routes_reject_invalid_queries_bodies_and_removed_forward_route()
             .await
             .unwrap();
         assert_eq!(response.status(), status, "{uri}");
-        assert_eq!(response.headers()["supported-versions"], "v1");
+        assert!(!response.headers().contains_key("supported-version"));
     }
     for method in [Method::GET, Method::PUT, Method::PATCH, Method::DELETE] {
         assert_eq!(
