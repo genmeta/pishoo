@@ -32,7 +32,11 @@ async fn call(
         )
     };
     if let Some(version) = pin {
-        req = req.header(select, version);
+        req = if cfg!(feature = "compat-wire") {
+            req.header(select, version)
+        } else {
+            req.header(select, format!("={version}"))
+        };
     }
     if body.is_some() {
         req = req.header("content-type", "application/json");

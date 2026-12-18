@@ -31,27 +31,16 @@ fn migrate_pins_and_check_catalog(db: &Connection) -> Result<()> {
             let provider = catalog
                 .active(&name)
                 .ok_or_else(|| package::conflict("dependency_unavailable"))?;
-            if provider.id != id {
-                return Err(conflict());
-            }
-            if package::release_version(&requirement) {
-                if provider.version.as_str() != requirement && !provider.has_bound_publisher() {
-                    return Err(conflict());
-                }
-                // v4 persisted resolved release identities. Carry the same binding
-                // into the requirement column without changing a signed archive.
-                let updated = db.execute(
-                    "UPDATE package_dependency SET version='='||version WHERE package_name=?1 AND package_version=?2 AND dependency_name=?3 AND version=?4",
-                    [&caller.name, caller.version.as_str(), &name, &requirement],
-                )?;
-                if updated != 1 {
-                    return Err(invalid());
-                }
-            } else if !package::satisfies(provider.version.as_str(), &requirement) {
+            // 0.9.3 and 0.9.4 stored only concrete dependency versions.
+            if provider.id != id
+                || !package::release_version(&requirement)
+                || (provider.version.as_str() != requirement && !provider.has_bound_publisher())
+            {
                 return Err(conflict());
             }
         }
     }
+    db.execute("UPDATE package_dependency SET version='='||version", [])?;
     Ok(())
 }
 

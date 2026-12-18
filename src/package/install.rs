@@ -440,11 +440,13 @@ pub(crate) fn register_routes(
 
 fn check_app_mounts(definitions: &registry::Catalog) -> Result<()> {
     let mut mounts = HashSet::new();
-    for entry in definitions
-        .registrations()
-        .filter(|e| definitions.is_default(e))
-    {
-        if entry.has_app && !mounts.insert(app_name(&entry.id)) {
+    let mut directories = HashSet::new();
+    for entry in definitions.registrations().filter(|e| e.has_app) {
+        // Only defaults are mounted, but every retained App owns its files.
+        // The names "std/notes" and "notes" both expand to app/notes.<version>.
+        if !directories.insert(versioned_app_name(&entry.id, entry.version.as_str())?)
+            || (definitions.is_default(entry) && !mounts.insert(app_name(&entry.id)))
+        {
             return Err(super::conflict("app_mount_conflict"));
         }
     }

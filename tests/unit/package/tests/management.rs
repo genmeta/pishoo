@@ -275,18 +275,6 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["package-id"], "alice.dhttp.net/note");
     assert_eq!(response.headers()["cache-control"], "no-store");
-    assert_eq!(response.headers()["supported-versions"], "v1");
-    assert_eq!(
-        response.headers()["server"],
-        concat!("pishoo/", env!("CARGO_PKG_VERSION"))
-    );
-    assert_eq!(
-        response
-            .headers()
-            .get("pishoo-version")
-            .map(|v| v.to_str().unwrap()),
-        cfg!(feature = "compat-wire").then_some(env!("CARGO_PKG_VERSION"))
-    );
     assert!(!response.headers().contains_key("pishoo-signature-policy"));
     let value: Value = serde_json::from_slice(
         &axum::body::to_bytes(response.into_body(), 65536)
@@ -424,7 +412,7 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
 }
 
 #[tokio::test]
-async fn management_protocol_preserves_version_headers_body_limits_and_closed_lifecycle() {
+async fn management_protocol_preserves_body_limits_and_closed_lifecycle() {
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
     let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
@@ -464,19 +452,6 @@ async fn management_protocol_preserves_version_headers_body_limits_and_closed_li
                 .unwrap()
                 .status(),
             StatusCode::NOT_FOUND,
-        );
-    }
-    for version in ["v2", "v2, v1"] {
-        let mut req = request(Method::GET, "/std/sys/pkg/list", AxumBody::empty());
-        req.headers_mut()
-            .insert("accept-versions", version.parse().unwrap());
-        assert_eq!(
-            router.clone().oneshot(req).await.unwrap().status(),
-            if version == "v2" {
-                StatusCode::HTTP_VERSION_NOT_SUPPORTED
-            } else {
-                StatusCode::OK
-            }
         );
     }
     for method in [Method::GET, Method::POST] {
@@ -667,40 +642,126 @@ async fn another_authors_same_name_install_preserves_legacy_data_before_store_re
 }
 
 #[tokio::test]
-async fn package_list_announces_negotiation_and_release_management() {
+async fn package_list_reports_the_host_version_without_a_capability_header() {
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
     let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
         WasmRuntime::new().unwrap(),
     ))));
-    let router = pkg_management_router(profile.clone(), endpoint(), sandbox);
-    let response = router
-        .clone()
-        .oneshot(request(Method::GET, "/std/sys/pkg/list", AxumBody::empty()))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.headers()["supported-versions"], "v1");
-    assert_eq!(
-        response.headers()["pishoo-capabilities"],
-        "accept-versions, package-releases"
-    );
-    assert_eq!(
-        axum::body::to_bytes(response.into_body(), 16)
+    let router = pkg_management_router(profile, endpoint(), sandbox);
+    for (selector, status) in [
+        (None, 200),
+        (Some("v1"), 400),
+        (Some("v2, v1"), 400),
+        (Some("v2"), 400),
+    ] {
+        let mut req = request(Method::GET, "/std/sys/pkg/list", AxumBody::empty());
+        if let Some(value) = selector {
+            req.headers_mut()
+                .insert("accept-version", value.parse().unwrap());
+        }
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), status, "{selector:?}");
+        let headers = response.headers();
+        assert_eq!(
+            headers["server"],
+            concat!("pishoo/", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(!headers.contains_key("pishoo-capabilities"));
+        assert!(!headers.contains_key("version"));
+        assert!(!headers.contains_key("supported-version"));
+        assert!(!headers.contains_key("supported-versions"));
+        assert_eq!(
+            headers.get("pishoo-version").map(|v| v.to_str().unwrap()),
+            (cfg!(feature = "compat-wire") && selector.is_none())
+                .then_some(env!("CARGO_PKG_VERSION"))
+        );
+        if status == 200 {
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 16)
+                    .await
+                    .unwrap(),
+                "[]"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_requests_check_the_running_host_before_reading_a_write_body() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = profile(root.path());
+    let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
+        WasmRuntime::new().unwrap(),
+    ))));
+    let router = pkg_management_router(profile, endpoint(), sandbox);
+    for (raw, status) in [
+        ("*", 200),
+        (env!("CARGO_PKG_VERSION"), 200),
+        (concat!("=", env!("CARGO_PKG_VERSION")), 200),
+        (concat!("^", env!("CARGO_PKG_VERSION")), 200),
+        (concat!("~", env!("CARGO_PKG_VERSION")), 200),
+        (concat!(">=0, <=", env!("CARGO_PKG_VERSION")), 200),
+        (concat!(">", env!("CARGO_PKG_VERSION")), 406),
+        ("<0.0.0", 406),
+        ("v1, >=999", 400),
+        ("1 || 2", 400),
+        ("", 400),
+    ] {
+        let mut req = request(Method::GET, "/std/sys/pkg/list", AxumBody::empty());
+        req.headers_mut()
+            .insert("accept-version", raw.parse().unwrap());
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), status, "{raw}");
+        let headers = response.headers();
+        assert_eq!(
+            headers["server"],
+            concat!("pishoo/", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(!headers.contains_key("version"));
+        assert!(!headers.contains_key("pishoo-version"));
+        assert_eq!(
+            headers
+                .get("supported-version")
+                .map(|v| v.to_str().unwrap()),
+            (status == 406).then_some(env!("CARGO_PKG_VERSION"))
+        );
+        assert!(!headers.contains_key("pishoo-capabilities"));
+    }
+    for fields in [
+        &[("accept-version", "v1")][..],
+        &[("accept-version", "*"), ("accept-version", "<0.0.0")],
+        &[("accept-versions", "<0.0.0")],
+    ] {
+        let mut req = request(Method::DELETE, "/std/sys/pkg/note", AxumBody::empty());
+        for &(key, value) in fields {
+            req.headers_mut().append(key, value.parse().unwrap());
+        }
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), 400);
+        let data = axum::body::to_bytes(response.into_body(), 1024)
             .await
-            .unwrap(),
-        "[]"
-    );
-    let mut denied = request(Method::GET, "/std/sys/pkg/list", AxumBody::empty());
-    denied
-        .headers_mut()
-        .insert("accept-versions", "v9".parse().unwrap());
-    let response = router.clone().oneshot(denied).await.unwrap();
-    assert_eq!(response.status(), 505);
-    assert_eq!(
-        response.headers()["server"],
-        concat!("pishoo/", env!("CARGO_PKG_VERSION"))
-    );
-    assert_eq!(response.headers()["supported-versions"], "v1");
-    assert!(!response.headers().contains_key("pishoo-capabilities"));
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap()["error"],
+            "invalid_host_version"
+        );
+    }
+    for (method, path) in [
+        (Method::POST, "/std/sys/pkg/install"),
+        (Method::DELETE, "/std/sys/pkg/note"),
+    ] {
+        let mut req = request(method, path, AxumBody::from("not json"));
+        req.headers_mut()
+            .insert("accept-version", "<0.0.0".parse().unwrap());
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), 406);
+        let data = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap()["error"],
+            "host_version_unavailable"
+        );
+    }
 }

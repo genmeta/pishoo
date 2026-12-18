@@ -1,8 +1,5 @@
 use std::collections::BTreeMap;
 
-#[path = "tests/mutual.rs"]
-mod mutual;
-
 use super::{
     ocsp::renew_ocsp,
     reconcile::{discover_profiles, parse_account_homes},

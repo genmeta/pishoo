@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 
 use crate::{Error, Result, identity::IdentityHome};
 
+mod migrations;
 mod storage;
 mod users;
 pub(crate) use storage::open;

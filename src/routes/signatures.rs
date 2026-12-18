@@ -69,7 +69,7 @@ const SIGNED_FIELDS: &[&str] = &[
     "range",
     "if-reviewed",
     "accept",
-    // The shared Accept-Versions slot comes next, via lib_version::signed_fields.
+    // The shared Accept-Version slot comes next, via lib_version::signed_fields.
 ];
 
 const SIGNED_AFTER_VERSION: &[&str] = &[

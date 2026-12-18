@@ -58,7 +58,7 @@ async fn pinned(server: &Server, path: &str, version: &str) -> Value {
         server,
         Method::GET,
         path,
-        &[(crate::test_support::SELECT_VERSION, version)],
+        &[(crate::test_support::SELECT_VERSION, &format!("={version}"))],
         b"",
     )
     .await;
@@ -234,7 +234,10 @@ async fn verify_history(alice: &Server, bob: &Server, versions: [&str; 2], state
             bob,
             Method::GET,
             &path,
-            &[(crate::test_support::SELECT_VERSION, versions[1])],
+            &[(
+                crate::test_support::SELECT_VERSION,
+                &format!("={}", versions[1]),
+            )],
             b"",
         )
         .await;

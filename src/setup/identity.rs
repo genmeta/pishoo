@@ -17,11 +17,6 @@ mod runtime;
 pub(crate) const IDENTITY_DATABASE: &str = ".volume/sys/database";
 pub(crate) const LEGACY_SETTING: &str = ".volume/sys/setting/database";
 const SCHEMA_VERSION: i64 = 5;
-const V2_PERMISSION_CATALOG: &str = include_str!("sql/migrations/v2_permission_catalog.sql");
-const V3_CONTACT_APPLICATION_STATUS: &str =
-    include_str!("sql/migrations/v3_contact_application_status.sql");
-const V4_CONTACT_WITHOUT_APPLICATION_ID: &str =
-    include_str!("sql/migrations/v4_contact_without_application_id.sql");
 
 pub(super) fn has_host_config(profile: &IdentityProfile) -> Result<bool> {
     // The old config.db marker enables initialization of a disabled database.
@@ -48,18 +43,8 @@ pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
             let mut conn = connect_config(profile, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             match schema_version(&tx)? {
-                version @ 1..=4 => {
-                    if version == 1 {
-                        tx.execute_batch(V2_PERMISSION_CATALOG)?;
-                    }
-                    if version <= 2 {
-                        tx.execute_batch(V3_CONTACT_APPLICATION_STATUS)?;
-                    }
-                    if version <= 3 {
-                        tx.execute_batch(V4_CONTACT_WITHOUT_APPLICATION_ID)?;
-                    }
-                    releases::upgrade(&tx)?;
-                }
+                // Pishoo 0.9.3 first shipped the combined database at v4.
+                4 => releases::upgrade(&tx)?,
                 version => require_version(version)?,
             }
             tx.commit()?;
@@ -96,8 +81,6 @@ pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
     tx.execute_batch(include_str!("sql/package.sql"))?;
     if legacy {
         migration::import(sys, profile.name(), &tx)?;
-        tx.execute_batch(V2_PERMISSION_CATALOG)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     } else {
         tx.execute_batch(
             "INSERT INTO access_rule (grantee,method,api,effect,created_at,updated_at) VALUES

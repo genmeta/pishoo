@@ -35,9 +35,9 @@ pub(super) fn import(
                 let outbound = sent(drafts, row, &name, &subject, &requests, &grants)?;
                 match (inbound, outbound) {
                     (true, None) => "applicant",
-                    (false, Some(text)) if description.is_empty() => {
+                    (false, Some((status, text))) if description.is_empty() => {
                         description = text;
-                        "recipient"
+                        status
                     }
                     _ => {
                         return Err(Error::InvalidConfig(format!(
@@ -126,20 +126,20 @@ fn sent(
     subject: &str,
     requests: &str,
     offers: &Value,
-) -> Result<Option<String>> {
+) -> Result<Option<(&'static str, String)>> {
     let Some(drafts) = drafts else {
         return Ok(None);
     };
     let receipt = drafts.query_row(
         "SELECT description, json_extract(requested,'$.access'), json_extract(offered,'$.access'),
-             state='pending' AND contact_id=?2 AND target_subject=?3 AND created_at=?4
+             contact_id=?2 AND target_subject=?3 AND created_at=?4
              AND updated_at>=?5 AND min(local_deadline,remote_deadline)=?6 AND ?6>?4
-             AND length(application_id)=64 AND application_id NOT GLOB '*[^0-9a-f]*'
+             AND length(application_id)=64 AND application_id NOT GLOB '*[^0-9a-f]*', state
          FROM outbound_contact_request WHERE target_name=?1",
         params![name,row.get::<_,i64>(0)?,subject,row.get::<_,i64>(9)?,row.get::<_,i64>(10)?,row.get::<_,i64>(8)?],
-        |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<bool>>(3)?)),
+        |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<bool>>(3)?,r.get::<_,String>(4)?)),
     ).optional()?;
-    let Some((description, requested, offered, valid)) = receipt else {
+    let Some((description, requested, offered, valid, state)) = receipt else {
         return Ok(None);
     };
     let invalid =
@@ -149,5 +149,13 @@ fn sent(
     {
         return Err(invalid());
     }
-    Ok(Some(description))
+    // 0.9.2 could finish the outbound request while contacts.status was still 0.
+    // Only a receipt bound to this generation can settle the relationship.
+    let status = match state.as_str() {
+        "pending" => "recipient",
+        "denied" => "rejected",
+        "expired" => "expired",
+        _ => return Err(invalid()),
+    };
+    Ok(Some((status, description)))
 }
