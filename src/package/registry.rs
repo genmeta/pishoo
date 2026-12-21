@@ -95,9 +95,8 @@ pub(super) fn save_dependencies(db: &Connection, metadata: &Registration) -> Res
 #[derive(Debug, PartialEq)]
 pub(crate) struct Catalog {
     pub(super) releases: Vec<InstalledRelease>,
-    pub(crate) defaults: BTreeMap<String, String>,
-    // Only populated when an unsigned release overrides a stored default.
-    pub(super) overridden: BTreeMap<String, String>,
+    // Active version and, only for a deployment, the store default to restore.
+    pub(super) defaults: BTreeMap<String, (String, Option<String>)>,
 }
 
 impl Catalog {
@@ -115,16 +114,17 @@ impl Catalog {
     }
 
     pub(super) fn persisted_default(&self, name: &str) -> Option<&Registration> {
-        self.get(
-            name,
-            self.overridden
-                .get(name)
-                .or_else(|| self.defaults.get(name))?,
-        )
+        let (active, saved) = self.defaults.get(name)?;
+        self.get(name, saved.as_deref().unwrap_or(active))
+    }
+
+    pub(crate) fn default_version(&self, name: &str) -> &str {
+        &self.defaults[name].0
     }
 
     pub(crate) fn active(&self, name: &str) -> Option<&Registration> {
-        self.get(name, self.defaults.get(name)?)
+        let (active, _) = self.defaults.get(name)?;
+        self.get(name, active)
     }
 
     pub(super) fn check_deploy(&self, new: &Registration) -> Result<()> {
@@ -179,9 +179,7 @@ impl Catalog {
     }
 
     pub(crate) fn is_default(&self, entry: &Registration) -> bool {
-        self.defaults
-            .get(&entry.name)
-            .is_some_and(|v| v == entry.version.as_str())
+        self.default_version(&entry.name) == entry.version.as_str()
     }
 }
 
@@ -210,16 +208,14 @@ fn read_catalog(db: &Connection, name: Option<&str>, all: bool) -> Result<Catalo
     let mut statement = db.prepare(source)?;
     let mut rows = statement.query(params![name, all])?;
     let mut releases = Vec::new();
-    let mut defaults = BTreeMap::<String, String>::new();
-    let mut overridden = BTreeMap::new();
+    let mut defaults = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let key = (row.get::<_, String>(0)?, row.get::<_, String>(5)?);
         let dependencies = outgoing.remove(&key).unwrap_or_default();
         let (name, version) = key;
         let stored: String = row.get(4)?;
-        let active = defaults
-            .entry(name.clone())
-            .or_insert_with(|| stored.clone());
+        let is_stored = stored == version;
+        let (active, saved) = defaults.entry(name.clone()).or_insert((stored, None));
         let mut release = Registration::new(name, row.get(1)?, version, row.get(6)?, row.get(7)?);
         release.display =
             serde_json::from_str(&row.get::<_, String>(8)?).map_err(|_| files::expanded_error())?;
@@ -228,11 +224,14 @@ fn read_catalog(db: &Connection, name: Option<&str>, all: bool) -> Result<Catalo
         // The stored default belongs to the verified publisher. An unsigned
         // WAZ beside it must never inherit the signed release's owner hash.
         // Historical bound rows with no digest keep their original owner.
-        if release.is_deployed_waz() && stored != release.version.as_str() {
-            if overridden.insert(release.name.clone(), stored).is_some() {
+        if release.is_deployed_waz() && !is_stored {
+            if saved.is_some() {
                 return Err(super::conflict("package_version_conflict"));
             }
-            *active = release.version.as_str().to_owned();
+            *saved = Some(std::mem::replace(
+                active,
+                release.version.as_str().to_owned(),
+            ));
         } else {
             release.author_owner_hash = row.get(2)?;
         }
@@ -245,13 +244,9 @@ fn read_catalog(db: &Connection, name: Option<&str>, all: bool) -> Result<Catalo
         });
     }
     if !all {
-        releases.retain(|r| defaults[&r.release.name] == r.release.version.as_str());
+        releases.retain(|r| defaults[&r.release.name].0 == r.release.version.as_str());
     }
-    Ok(Catalog {
-        releases,
-        defaults,
-        overridden,
-    })
+    Ok(Catalog { releases, defaults })
 }
 
 pub(super) fn active_release(db: &Connection, name: &str) -> Result<InstalledRelease> {

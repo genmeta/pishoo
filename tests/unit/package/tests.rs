@@ -51,6 +51,20 @@ pub(crate) fn install_fixture_packages(
     sandbox: &mut crate::sandbox::Sandbox,
 ) -> crate::Result<()> {
     let fixtures: Vec<_> = packages.iter().cloned().map(packages::with_proof).collect();
-    install::install_packages(profile, &fixtures, sandbox)?;
-    Ok(())
+    install::install_packages(profile, &fixtures, sandbox)
+}
+
+fn test_host() -> (tempfile::TempDir, IdentityProfile, Sandbox) {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    (root, profile, sandbox)
+}
+
+fn assert_policy(error: Error, expected: &str) {
+    match error {
+        Error::PackagePolicy { code, .. } => assert_eq!(code, expected),
+        error => panic!("expected {expected}, got {error}"),
+    }
 }

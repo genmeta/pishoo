@@ -53,11 +53,11 @@ pub(crate) fn stage_retired_release(profile: &IdentityProfile, dir: &Path, archi
     let root = std::fs::File::open(profile.path()).unwrap();
     let lib = files::runtime_parent(&root, &metadata.id, "lib", true).unwrap();
     let wasm = files::versioned_wasm_name(&metadata.id, metadata.version.as_str()).unwrap();
-    files::write_expanded(&lib, &old.package.files, &wasm, "lib").unwrap();
+    files::write_expanded(&lib, &old.files, &wasm, "lib").unwrap();
     let app = files::runtime_parent(&root, &metadata.id, "app", true).unwrap();
     let name = files::versioned_app_name(&metadata.id, metadata.version.as_str()).unwrap();
     let dir = resource_directory(&app, &name, true).unwrap();
-    files::write_expanded(&dir, &old.package.files, &name, "app").unwrap();
+    files::write_expanded(&dir, &old.files, &name, "app").unwrap();
     let db =
         crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     assert!(metadata.dependencies.is_empty());
@@ -88,34 +88,6 @@ fn verified(dir: &Path, (file, name, version): (&str, &str, &str)) -> store::Rel
         package.manifest.release.package_sha256.as_deref().unwrap()
     );
     store::Release::new(package, &proof, Some(0))
-}
-
-// Read only the staged release pairs. Never open or configure a running identity.
-#[test]
-#[ignore = "requires a separate directory of released WAZs and matching Registry proofs"]
-fn check_release_directory_without_installing() {
-    let dir = std::path::PathBuf::from(std::env::var_os("PISHOO_RELEASE_DIRECTORY").unwrap());
-    let mut count = 0;
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if !path.extension().is_some_and(|value| value == "waz") {
-            continue;
-        }
-        let proof: Value =
-            serde_json::from_slice(&std::fs::read(path.with_extension("json")).unwrap()).unwrap();
-        let file = path.file_stem().unwrap().to_str().unwrap();
-        verified(
-            &dir,
-            (
-                file,
-                proof["name"].as_str().unwrap(),
-                proof["version"].as_str().unwrap(),
-            ),
-        );
-        count += 1;
-    }
-    assert!(count > 0, "no signed releases in directory");
-    println!("Verified {count} archived releases without installation");
 }
 
 pub(crate) fn store_router(
@@ -171,9 +143,7 @@ pub(crate) fn store_files(
 }
 
 pub(crate) fn workspace_files(dir: &Path, version: &'static str) -> PackageFiles {
-    verified(dir, ("workspace", "workspace", version))
-        .package
-        .files
+    verified(dir, ("workspace", "workspace", version)).files
 }
 
 pub(crate) fn install_archives(
@@ -232,7 +202,7 @@ fn check_installed(
             actual["package_sha256"],
             release.registration().package_sha256.as_deref().unwrap()
         );
-        if let Some(expected) = format::waz_backend(&release.package.files) {
+        if let Some(expected) = format::waz_backend(&release.files) {
             let root = lib_root(profile)?;
             assert_eq!(
                 Sha256::digest(expected),
@@ -251,7 +221,7 @@ fn check_installed(
         if actual["has_app"] == true {
             let (version, dir) = sandbox.app(&release.registration().id).unwrap();
             assert_eq!(actual["version"], version);
-            for (key, expected) in &release.package.files {
+            for (key, expected) in &release.files {
                 if let Some(relative) = key.strip_prefix("web/") {
                     use std::io::Read;
                     let mut bytes = Vec::new();
@@ -311,7 +281,7 @@ fn signed_release_sets_survive_a_rejected_partial_update_and_restart() {
     assert!(!original_message.stream_retired.is_cancelled());
     assert_eq!(
         std::fs::read(profile.join("lib/std/comm/message.wasm.0.3.8")).unwrap(),
-        *format::waz_backend(&verified(&old, ORIGINAL[2]).package.files).unwrap()
+        *format::waz_backend(&verified(&old, ORIGINAL[2]).files).unwrap()
     );
     assert!(!profile.join("lib/std/comm/message.wasm.0.3.9").exists());
     db.execute_batch("DROP TRIGGER fail_upgrade; DROP TABLE fault;")

@@ -48,24 +48,13 @@ fn shared_view_preserves_new_fields_but_cannot_emulate_upsert_or_row_counts() {
     )
     .unwrap();
     assert_eq!(update.rows_affected, 0);
+    let count = |sql: &str| query(&db, sql, vec![]).unwrap().len();
     assert_eq!(
-        query(
-            &db,
-            "SELECT 1 FROM record WHERE title='new title' AND note='keep'",
-            vec![]
-        )
-        .unwrap()
-        .len(),
+        count("SELECT 1 FROM record WHERE title='new title' AND note='keep'"),
         1
     );
     assert_eq!(
-        query(
-            &db,
-            "SELECT 1 FROM record WHERE id='b' AND note IS NULL",
-            vec![]
-        )
-        .unwrap()
-        .len(),
+        count("SELECT 1 FROM record WHERE id='b' AND note IS NULL"),
         1
     );
     assert!(matches!(
@@ -82,16 +71,8 @@ fn shared_view_preserves_new_fields_but_cannot_emulate_upsert_or_row_counts() {
         "DELETE FROM item WHERE id='b'; UPDATE record SET title='changed' WHERE id='a';",
     )
     .unwrap();
-    assert_eq!(
-        query(&db, "SELECT 1 FROM item WHERE label='changed'", vec![])
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        query(&db, "SELECT id FROM record", vec![]).unwrap().len(),
-        1
-    );
+    assert_eq!(count("SELECT 1 FROM item WHERE label='changed'"), 1);
+    assert_eq!(count("SELECT id FROM record"), 1);
 }
 
 #[tokio::test]

@@ -1,7 +1,59 @@
 use super::*;
-use crate::package::DEPLOY_PATH;
+use crate::package::{DEPLOY_PATH, release_snapshot};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::fs;
+
+async fn fixture() -> (tempfile::TempDir, Server, dhttp::LocalAuthority) {
+    let root = tempfile::tempdir().unwrap();
+    let server = server(root.path()).await;
+    let owner = server.endpoint.local_authority().unwrap().unwrap();
+    (root, server, owner)
+}
+
+fn delegate() -> dhttp::LocalAuthority {
+    crate::test_support::identity::endpoint("bob.lee")
+        .local_authority()
+        .unwrap()
+        .unwrap()
+}
+
+fn reload(profile: &IdentityProfile) -> Sandbox {
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    sandbox.load_libs(profile).unwrap();
+    assert!(sandbox.no_failures());
+    sandbox
+}
+
+async fn read_app(server: &Server, owner: &dhttp::LocalAuthority, path: &str) -> bytes::Bytes {
+    let req = request(owner, Some(owner), Method::GET, path, "");
+    let response = server.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), 200);
+    axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap()
+}
+
+async fn allow(server: &Server, method: AccessMethod, path: &str, who: Grantee) {
+    server
+        .access
+        .set_rule(method, path, Effect::Allow, who)
+        .await
+        .unwrap();
+}
+
+async fn revoke(server: &Server, method: AccessMethod, path: &str, who: Grantee) {
+    server.access.remove_rule(method, path, who).await.unwrap();
+}
+
+async fn bind(server: &Server, caller: &dhttp::LocalAuthority, digit: &str) {
+    let subject = SubjectId::parse(&digit.repeat(64)).unwrap();
+    server
+        .access
+        .set_subject(caller.name(), subject)
+        .await
+        .unwrap();
+}
 
 fn archive(manifest: &Value, content: &str) -> Vec<u8> {
     let mut files = BTreeMap::from([
@@ -39,7 +91,7 @@ fn upload(caller: &dhttp::LocalAuthority, bytes: Vec<u8>) -> Request<AxumBody> {
         .unwrap()
 }
 
-async fn check(server: &Server, req: Request<AxumBody>, expected: StatusCode) -> Value {
+async fn check(server: &Server, req: Request<AxumBody>, expected: u16) -> Value {
     let response = server.router.clone().oneshot(req).await.unwrap();
     let status = response.status();
     let data = axum::body::to_bytes(response.into_body(), 65536)
@@ -51,57 +103,28 @@ async fn check(server: &Server, req: Request<AxumBody>, expected: StatusCode) ->
 
 #[tokio::test]
 async fn deploy_needs_only_a_bound_named_post_grant_and_hot_reloads() {
-    let temp = tempfile::tempdir().unwrap();
-    let server = server(temp.path()).await;
-    let owner = server.endpoint.local_authority().unwrap().unwrap();
-    let caller = crate::test_support::identity::endpoint("bob.lee")
-        .local_authority()
-        .unwrap()
-        .unwrap();
+    let (_root, server, owner) = fixture().await;
+    let caller = delegate();
     let grant = Grantee::One(caller.name().into());
     let post = AccessMethod::Specified(Method::POST);
     let mut manifest = manifest();
     let bytes = archive(&manifest, "first");
     let attempt = || upload(&caller, bytes.clone());
-    check(&server, attempt(), StatusCode::FORBIDDEN).await;
-    server
-        .access
-        .set_rule(post.clone(), DEPLOY_PATH, Effect::Allow, Grantee::All)
-        .await
-        .unwrap();
-    check(&server, attempt(), StatusCode::FORBIDDEN).await;
+    check(&server, attempt(), 403).await;
+    allow(&server, post.clone(), DEPLOY_PATH, Grantee::All).await;
+    check(&server, attempt(), 403).await;
     let mut anonymous = request(&owner, None, Method::POST, DEPLOY_PATH, "");
     anonymous.extensions_mut().insert(Visitor::new(
         owner.name(),
         SubjectId::parse(&"a".repeat(64)).unwrap(),
     ));
-    check(&server, anonymous, StatusCode::FORBIDDEN).await;
-    server
-        .access
-        .remove_rule(post.clone(), DEPLOY_PATH, Grantee::All)
-        .await
-        .unwrap();
-    server
-        .access
-        .set_subject(caller.name(), SubjectId::parse(&"a".repeat(64)).unwrap())
-        .await
-        .unwrap();
-    server
-        .access
-        .set_rule(post.clone(), "/std/sys", Effect::Allow, grant.clone())
-        .await
-        .unwrap();
-    check(&server, attempt(), StatusCode::FORBIDDEN).await;
-    server
-        .access
-        .remove_rule(post.clone(), "/std/sys", grant.clone())
-        .await
-        .unwrap();
-    server
-        .access
-        .set_rule(post.clone(), DEPLOY_PATH, Effect::Allow, grant.clone())
-        .await
-        .unwrap();
+    check(&server, anonymous, 403).await;
+    revoke(&server, post.clone(), DEPLOY_PATH, Grantee::All).await;
+    bind(&server, &caller, "a").await;
+    allow(&server, post.clone(), "/std/sys", grant.clone()).await;
+    check(&server, attempt(), 403).await;
+    revoke(&server, post.clone(), "/std/sys", grant.clone()).await;
+    allow(&server, post.clone(), DEPLOY_PATH, grant.clone()).await;
     for (method, path) in [
         (Method::GET, "/std/sys/pkg/list"),
         (Method::POST, "/std/sys/pkg/install"),
@@ -109,48 +132,30 @@ async fn deploy_needs_only_a_bound_named_post_grant_and_hot_reloads() {
         check(
             &server,
             request(&owner, Some(&caller), method, path, ""),
-            StatusCode::FORBIDDEN,
+            403,
         )
         .await;
     }
     let mut indirect = attempt();
-    indirect.extensions_mut().insert(
-        server
-            .sandbox
-            .read()
-            .unwrap()
-            .lib_at("alice.dhttp.net/echo", "1.0.0")
-            .unwrap()
-            .clone(),
-    );
-    check(&server, indirect, StatusCode::FORBIDDEN).await;
-    let receipt = check(&server, attempt(), StatusCode::OK).await;
+    let source = server
+        .sandbox
+        .read()
+        .unwrap()
+        .lib_at("alice.dhttp.net/echo", "1.0.0")
+        .unwrap()
+        .clone();
+    indirect.extensions_mut().insert(source);
+    check(&server, indirect, 403).await;
+    let receipt = check(&server, attempt(), 200).await;
     assert_eq!(
         receipt,
         json!({"id":"dev.carol.test.dhttp.net/demo/hello","version":"1.0.0",
         "package_sha256":format!("{:x}",Sha256::digest(&bytes))})
     );
-    let read = || async {
-        let response = server
-            .router
-            .clone()
-            .oneshot(request(
-                &owner,
-                Some(&owner),
-                Method::GET,
-                "/app/demo/hello/",
-                "",
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        axum::body::to_bytes(response.into_body(), 65536)
-            .await
-            .unwrap()
-    };
+    let read = || read_app(&server, &owner, "/app/demo/hello/");
     assert_eq!(read().await, "first");
     let redeploy = upload(&caller, archive(&manifest, "second"));
-    check(&server, redeploy, StatusCode::OK).await;
+    check(&server, redeploy, 200).await;
     assert_eq!(read().await, "second");
     manifest["dependencies"] = json!([{"name":"helper","version":"=2.0.0"}]);
     let mut helper = manifest.clone();
@@ -161,85 +166,60 @@ async fn deploy_needs_only_a_bound_named_post_grant_and_hot_reloads() {
         &[archive(&manifest, "bad"), archive(&helper, "old")],
     );
     assert_eq!(
-        check(&server, failed, StatusCode::CONFLICT).await["error"],
+        check(&server, failed, 409).await["error"],
         "dependency_version_conflict"
     );
     assert_eq!(read().await, "second");
     manifest["dependencies"] = json!([]);
     manifest["package"]["version"] = "1.1.0".into();
-    check(
-        &server,
-        upload(&caller, archive(&manifest, "third")),
-        StatusCode::OK,
-    )
-    .await;
+    check(&server, upload(&caller, archive(&manifest, "third")), 200).await;
     assert_eq!(read().await, "third");
     assert!(!server.profile.join("app/demo/hello.1.0.0").exists());
-    server
-        .access
-        .set_subject(caller.name(), SubjectId::parse(&"b".repeat(64)).unwrap())
-        .await
-        .unwrap();
-    check(&server, attempt(), StatusCode::ACCEPTED).await;
-    server
-        .access
-        .remove_rule(post, DEPLOY_PATH, grant)
-        .await
-        .unwrap();
-    check(&server, attempt(), StatusCode::FORBIDDEN).await;
+    bind(&server, &caller, "b").await;
+    check(&server, attempt(), 202).await;
+    revoke(&server, post, DEPLOY_PATH, grant).await;
+    check(&server, attempt(), 403).await;
     assert_eq!(read().await, "third");
 }
 
 #[tokio::test]
 async fn deploy_rejects_bad_archives_incompatible_hosts_and_signed_overwrites() {
-    let temp = tempfile::tempdir().unwrap();
-    let server = server(temp.path()).await;
-    let owner = server.endpoint.local_authority().unwrap().unwrap();
+    let (_root, server, owner) = fixture().await;
     let post = |manifest: &Value| upload(&owner, archive(manifest, "test"));
-    let mut wrong_type = post(&manifest());
-    wrong_type
-        .headers_mut()
-        .insert("content-type", "text/plain".parse().unwrap());
-    check(&server, wrong_type, StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
-    let mut truncated = post(&manifest());
-    truncated
-        .headers_mut()
-        .insert("content-length", "1".parse().unwrap());
-    check(&server, truncated, StatusCode::BAD_REQUEST).await;
-    check(
-        &server,
-        upload(&owner, vec![0; 128]),
-        StatusCode::BAD_REQUEST,
-    )
-    .await;
-    let mut big = post(&manifest());
-    big.headers_mut()
-        .insert("content-length", (jade_waz::archive::WAZ_LIMIT + 1).into());
-    check(&server, big, StatusCode::PAYLOAD_TOO_LARGE).await;
-    let mut wrong = post(&manifest());
-    wrong
-        .headers_mut()
-        .insert("accept-version", ">=99".parse().unwrap());
-    check(&server, wrong, StatusCode::NOT_ACCEPTABLE).await;
+    for (key, value, status) in [
+        ("content-type", "text/plain", 415),
+        ("content-length", "1", 400),
+        (
+            "content-length",
+            &(jade_waz::archive::WAZ_LIMIT + 1).to_string(),
+            413,
+        ),
+        ("accept-version", ">=99", 406),
+    ] {
+        let mut req = post(&manifest());
+        req.headers_mut().insert(key, value.parse().unwrap());
+        check(&server, req, status).await;
+    }
+    check(&server, upload(&owner, vec![0; 128]), 400).await;
     let mut incompatible = manifest();
     incompatible["package"]["pishoo-version"] = ">=99.0.0".into();
     assert_eq!(
-        check(&server, post(&incompatible), StatusCode::CONFLICT).await["error"],
+        check(&server, post(&incompatible), 409).await["error"],
         "host_version_too_low"
     );
     let mut signed = manifest();
     signed["signature"] = json!({"value":"invalid"});
     assert_eq!(
-        check(&server, post(&signed), StatusCode::UNPROCESSABLE_ENTITY).await["error"],
+        check(&server, post(&signed), 422).await["error"],
         "unsigned_build_required"
     );
     let mut shadow = manifest();
     shadow["package"]["author"] = "alice".into();
     shadow["package"]["name"] = "echo".into();
-    let previous = std::fs::read(server.profile.join("lib/echo.wasm.1.0.0")).unwrap();
-    check(&server, post(&shadow), StatusCode::CONFLICT).await;
+    let previous = fs::read(server.profile.join("lib/echo.wasm.1.0.0")).unwrap();
+    check(&server, post(&shadow), 409).await;
     assert_eq!(
-        std::fs::read(server.profile.join("lib/echo.wasm.1.0.0")).unwrap(),
+        fs::read(server.profile.join("lib/echo.wasm.1.0.0")).unwrap(),
         previous
     );
     assert!(!server.profile.join("app/echo.1.0.0").exists());
@@ -248,28 +228,24 @@ async fn deploy_rejects_bad_archives_incompatible_hosts_and_signed_overwrites() 
 
 #[tokio::test]
 async fn deploy_loads_fullstack_and_preserves_data_on_rebuild() {
-    let temp = tempfile::tempdir().unwrap();
-    let server = server(temp.path()).await;
-    let owner = server.endpoint.local_authority().unwrap().unwrap();
+    let (_root, server, owner) = fixture().await;
     let mut manifest = manifest();
     manifest["wasm"] = "wasm/demo/hello.wasm".into();
     let post = |m: &Value| upload(&owner, archive(m, "web"));
-    check(&server, post(&manifest), StatusCode::OK).await;
+    check(&server, post(&manifest), 200).await;
     let data = server.profile.join(".volume/demo/hello/keep");
-    std::fs::write(&data, "data").unwrap();
-    check(&server, post(&manifest), StatusCode::OK).await;
-    assert_eq!(std::fs::read_to_string(&data).unwrap(), "data");
-    assert!(
-        server
-            .sandbox
-            .read()
-            .unwrap()
-            .lib_at("dev.carol.test.dhttp.net/demo/hello", "1.0.0")
-            .is_some()
-    );
-    manifest["package"]["version"] = "1.1.0".into();
-    check(&server, post(&manifest), StatusCode::OK).await;
-    assert_eq!(std::fs::read_to_string(&data).unwrap(), "data");
+    fs::write(&data, "data").unwrap();
+    for version in ["1.0.0", "1.1.0"] {
+        manifest["package"]["version"] = version.into();
+        check(&server, post(&manifest), 200).await;
+        assert_eq!(fs::read_to_string(&data).unwrap(), "data");
+        let sandbox = server.sandbox.read().unwrap();
+        assert!(
+            sandbox
+                .lib_at("dev.carol.test.dhttp.net/demo/hello", version)
+                .is_some()
+        );
+    }
     assert!(!server.profile.join("lib/demo/hello.wasm.1.0.0").exists());
     assert!(!server.profile.join("app/demo/hello.1.0.0").exists());
     assert!(
@@ -278,19 +254,11 @@ async fn deploy_loads_fullstack_and_preserves_data_on_rebuild() {
             .join("app/demo/hello.1.1.0/index.html")
             .is_file()
     );
-    assert!(
-        server
-            .sandbox
-            .read()
-            .unwrap()
-            .lib_at("dev.carol.test.dhttp.net/demo/hello", "1.1.0")
-            .is_some()
-    );
     manifest["package"]["author"] = "dev.genmeta.tech".into();
     manifest["package"]["name"] = "std/example".into();
     manifest["wasm"] = "wasm/std/example.wasm".into();
     assert_eq!(
-        check(&server, post(&manifest), StatusCode::FORBIDDEN).await["error"],
+        check(&server, post(&manifest), 403).await["error"],
         "standard_publisher_required"
     );
 }
@@ -310,9 +278,7 @@ fn batch(caller: &dhttp::LocalAuthority, archives: &[Vec<u8>]) -> Request<AxumBo
 
 #[tokio::test]
 async fn deploy_local_cycle_is_atomic_and_survives_a_cold_start() {
-    let temp = tempfile::tempdir().unwrap();
-    let server = server(temp.path()).await;
-    let owner = server.endpoint.local_authority().unwrap().unwrap();
+    let (_root, server, owner) = fixture().await;
     let mut app = manifest();
     let mut helper = manifest();
     helper["package"]["name"] = "helper".into();
@@ -320,21 +286,11 @@ async fn deploy_local_cycle_is_atomic_and_survives_a_cold_start() {
     helper["dependencies"] = json!([{"name":"demo/hello","version":"^1"}]);
     let dep = archive(&helper, "helper");
     let unrelated = batch(&owner, &[archive(&app, "first"), dep.clone()]);
-    check(&server, unrelated, StatusCode::BAD_REQUEST).await;
+    check(&server, unrelated, 400).await;
     app["dependencies"] = json!([{"name":"helper","version":"^1"}]);
     let root = archive(&app, "first");
-    check(
-        &server,
-        batch(&owner, &[root.clone(), root.clone()]),
-        StatusCode::BAD_REQUEST,
-    )
-    .await;
-    let receipt = check(
-        &server,
-        batch(&owner, &[root.clone(), dep.clone()]),
-        StatusCode::OK,
-    )
-    .await;
+    check(&server, batch(&owner, &[root.clone(), root.clone()]), 400).await;
+    let receipt = check(&server, batch(&owner, &[root.clone(), dep.clone()]), 200).await;
     assert_eq!(
         receipt["package_sha256"],
         format!("{:x}", Sha256::digest(&root))
@@ -346,8 +302,8 @@ async fn deploy_local_cycle_is_atomic_and_survives_a_cold_start() {
         receipt["batch_sha256"],
         format!("{:x}", Sha256::digest(body))
     );
-    let snapshot = crate::package::release_snapshot(&server.profile).unwrap();
-    let current = || crate::package::release_snapshot(&server.profile).unwrap();
+    let current = || release_snapshot(&server.profile).unwrap();
+    let snapshot = current();
     let mut blocked = manifest();
     blocked["package"]["name"] = "blocked/asset".into();
     let mut update = app.clone();
@@ -355,7 +311,7 @@ async fn deploy_local_cycle_is_atomic_and_survives_a_cold_start() {
         .as_array_mut()
         .unwrap()
         .push(json!({"name":"blocked/asset","version":"^1"}));
-    std::fs::write(server.profile.join("app/blocked"), "occupied").unwrap();
+    fs::write(server.profile.join("app/blocked"), "occupied").unwrap();
     check(
         &server,
         batch(
@@ -366,40 +322,31 @@ async fn deploy_local_cycle_is_atomic_and_survives_a_cold_start() {
                 archive(&blocked, "asset"),
             ],
         ),
-        StatusCode::CONFLICT,
+        409,
     )
     .await;
     assert_eq!(snapshot, current());
     assert_eq!(
-        std::fs::read(server.profile.join("app/blocked")).unwrap(),
+        fs::read(server.profile.join("app/blocked")).unwrap(),
         b"occupied"
     );
     app["package"]["version"] = "2.0.0".into();
-    check(
-        &server,
-        batch(&owner, &[archive(&app, "bad"), dep]),
-        StatusCode::CONFLICT,
-    )
-    .await;
+    check(&server, batch(&owner, &[archive(&app, "bad"), dep]), 409).await;
     assert_eq!(snapshot, current());
     assert_eq!(
-        std::fs::read(server.profile.join("app/demo/hello.1.0.0/index.html")).unwrap(),
+        fs::read(server.profile.join("app/demo/hello.1.0.0/index.html")).unwrap(),
         b"first"
     );
     let profile = server.profile.clone();
     drop(server);
-    let mut restarted = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    restarted.load_libs(&profile).unwrap();
+    let restarted = reload(&profile);
     assert!(
         restarted
             .lib_at("dev.carol.test.dhttp.net/helper", "1.0.0")
             .is_some()
     );
     assert!(restarted.mounted_app("demo/hello/").is_some());
-    assert_eq!(
-        snapshot,
-        crate::package::release_snapshot(&profile).unwrap()
-    );
+    assert_eq!(snapshot, release_snapshot(&profile).unwrap());
 }
 
 fn deletion(caller: &dhttp::LocalAuthority, value: Value) -> Request<AxumBody> {
@@ -412,13 +359,8 @@ fn deletion(caller: &dhttp::LocalAuthority, value: Value) -> Request<AxumBody> {
 
 #[tokio::test]
 async fn undeploy_requires_a_separate_delete_grant_and_the_exact_development_release() {
-    let temp = tempfile::tempdir().unwrap();
-    let server = server(temp.path()).await;
-    let owner = server.endpoint.local_authority().unwrap().unwrap();
-    let caller = crate::test_support::identity::endpoint("bob.lee")
-        .local_authority()
-        .unwrap()
-        .unwrap();
+    let (_root, server, owner) = fixture().await;
+    let caller = delegate();
     let mut app = manifest();
     app["wasm"] = "wasm/demo/hello.wasm".into();
     app["dependencies"] = json!([{"name":"palette","version":"^1"}]);
@@ -430,56 +372,32 @@ async fn undeploy_requires_a_separate_delete_grant_and_the_exact_development_rel
     let palette = "dev.carol.test.dhttp.net/palette";
     let grant = Grantee::One(caller.name().into());
     let post = AccessMethod::Specified(Method::POST);
-    server
-        .access
-        .set_subject(caller.name(), SubjectId::parse(&"a".repeat(64)).unwrap())
-        .await
-        .unwrap();
-    check(&server, remove(id, "1.0.0"), StatusCode::FORBIDDEN).await;
-    server
-        .access
-        .set_rule(post.clone(), DEPLOY_PATH, Effect::Allow, grant.clone())
-        .await
-        .unwrap();
-    check(&server, deploy(), StatusCode::OK).await;
+    bind(&server, &caller, "a").await;
+    check(&server, remove(id, "1.0.0"), 403).await;
+    allow(&server, post.clone(), DEPLOY_PATH, grant.clone()).await;
+    check(&server, deploy(), 200).await;
     // A POST-only grantee cannot use DELETE or submit a JSON command via POST.
-    check(&server, remove(id, "1.0.0"), StatusCode::FORBIDDEN).await;
+    check(&server, remove(id, "1.0.0"), 403).await;
     let mut legacy = deletion(
         &caller,
         json!({"action":"undeploy","id":id,"version":"1.0.0"}),
     );
     *legacy.method_mut() = Method::POST;
-    check(&server, legacy, StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
+    check(&server, legacy, 415).await;
     let delete = AccessMethod::Specified(Method::DELETE);
-    server
-        .access
-        .set_rule(delete.clone(), DEPLOY_PATH, Effect::Allow, Grantee::All)
-        .await
-        .unwrap();
-    check(&server, remove(id, "1.0.0"), StatusCode::FORBIDDEN).await;
-    server
-        .access
-        .remove_rule(delete.clone(), DEPLOY_PATH, Grantee::All)
-        .await
-        .unwrap();
-    server
-        .access
-        .set_rule(delete.clone(), DEPLOY_PATH, Effect::Allow, grant.clone())
-        .await
-        .unwrap();
+    allow(&server, delete.clone(), DEPLOY_PATH, Grantee::All).await;
+    check(&server, remove(id, "1.0.0"), 403).await;
+    revoke(&server, delete.clone(), DEPLOY_PATH, Grantee::All).await;
+    allow(&server, delete.clone(), DEPLOY_PATH, grant.clone()).await;
     let mut wrong = deploy();
     *wrong.method_mut() = Method::DELETE;
-    check(&server, wrong, StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
+    check(&server, wrong, 415).await;
     // The independent DELETE grant remains valid without a POST grant.
-    server
-        .access
-        .remove_rule(post, DEPLOY_PATH, grant.clone())
-        .await
-        .unwrap();
-    check(&server, deploy(), StatusCode::FORBIDDEN).await;
+    revoke(&server, post, DEPLOY_PATH, grant.clone()).await;
+    check(&server, deploy(), 403).await;
     let data = server.profile.join(".volume/demo/hello/keep");
-    std::fs::write(&data, "kept").unwrap();
-    let before = crate::package::release_snapshot(&server.profile).unwrap();
+    fs::write(&data, "kept").unwrap();
+    let before = release_snapshot(&server.profile).unwrap();
     for invalid in [
         json!({"id":id}),
         json!({"id":id,"version":"^1"}),
@@ -487,25 +405,20 @@ async fn undeploy_requires_a_separate_delete_grant_and_the_exact_development_rel
         json!({"id":id,"version":"1.0.0","force":true}),
         json!({"action":"remove","id":id,"version":"1.0.0"}),
     ] {
-        check(&server, deletion(&caller, invalid), StatusCode::BAD_REQUEST).await;
+        check(&server, deletion(&caller, invalid), 400).await;
     }
-    check(&server, remove(id, "1.0.1"), StatusCode::NOT_FOUND).await;
+    check(&server, remove(id, "1.0.1"), 404).await;
     check(
         &server,
         remove("bob.lee.dhttp.net/demo/hello", "1.0.0"),
-        StatusCode::CONFLICT,
+        409,
     )
     .await;
     assert_eq!(
-        check(
-            &server,
-            remove("alice.dhttp.net/echo", "1.0.0"),
-            StatusCode::CONFLICT
-        )
-        .await["error"],
+        check(&server, remove("alice.dhttp.net/echo", "1.0.0"), 409).await["error"],
         "development_package_required"
     );
-    check(&server, remove(palette, "1.0.0"), StatusCode::CONFLICT).await;
+    check(&server, remove(palette, "1.0.0"), 409).await;
     check(
         &server,
         request(
@@ -515,15 +428,12 @@ async fn undeploy_requires_a_separate_delete_grant_and_the_exact_development_rel
             "/std/sys/pkg/demo/hello",
             "",
         ),
-        StatusCode::FORBIDDEN,
+        403,
     )
     .await;
+    assert_eq!(before, release_snapshot(&server.profile).unwrap());
     assert_eq!(
-        before,
-        crate::package::release_snapshot(&server.profile).unwrap()
-    );
-    assert_eq!(
-        check(&server, remove(id, "1.0.0"), StatusCode::OK).await,
+        check(&server, remove(id, "1.0.0"), 200).await,
         json!({"id":id,"version":"1.0.0","removed":true,"data_retained":true})
     );
     assert!(server.sandbox.read().unwrap().lib(id).is_none());
@@ -535,14 +445,10 @@ async fn undeploy_requires_a_separate_delete_grant_and_the_exact_development_rel
             .join("app/palette.1.0.0/index.html")
             .is_file()
     );
-    assert_eq!(std::fs::read(&data).unwrap(), b"kept");
-    check(&server, remove(id, "1.0.0"), StatusCode::NOT_FOUND).await;
-    server
-        .access
-        .remove_rule(delete, DEPLOY_PATH, grant)
-        .await
-        .unwrap();
-    check(&server, remove(palette, "1.0.0"), StatusCode::FORBIDDEN).await;
+    assert_eq!(fs::read(&data).unwrap(), b"kept");
+    check(&server, remove(id, "1.0.0"), 404).await;
+    revoke(&server, delete, DEPLOY_PATH, grant).await;
+    check(&server, remove(palette, "1.0.0"), 403).await;
     assert!(
         server
             .profile
@@ -556,28 +462,21 @@ async fn undeploy_requires_a_separate_delete_grant_and_the_exact_development_rel
 async fn deploy_database_candidates() {
     let dir = std::path::PathBuf::from(std::env::var_os("PISHOO_DATABASE_TEST_WAZS").unwrap());
     let expected: Value =
-        serde_json::from_slice(&std::fs::read(dir.join("expected.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(dir.join("expected.json")).unwrap()).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let server = server_fixture(temp.path(), "dev.genmeta.tech", false).await;
     let owner = server.endpoint.local_authority().unwrap().unwrap();
-    let waz = |name: &str| std::fs::read(dir.join(format!("{name}.waz"))).unwrap();
+    let waz = |name: &str| fs::read(dir.join(format!("{name}.waz"))).unwrap();
     // Profile is shared. Message and Group depend on each other.
-    check(&server, upload(&owner, waz("profile")), StatusCode::OK).await;
-    check(
-        &server,
-        batch(&owner, &[waz("message"), waz("group")]),
-        StatusCode::OK,
-    )
-    .await;
+    check(&server, upload(&owner, waz("profile")), 200).await;
+    check(&server, batch(&owner, &[waz("message"), waz("group")]), 200).await;
     for name in ["calendar", "journal", "medical", "checkup"] {
-        check(&server, upload(&owner, waz(name)), StatusCode::OK).await;
+        check(&server, upload(&owner, waz(name)), 200).await;
     }
     let profile = server.profile.clone();
     drop(server);
-    let mut cold = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    cold.load_libs(&profile).unwrap();
-    assert!(cold.no_failures());
-    let catalog = crate::package::release_snapshot(&profile).unwrap();
+    let cold = reload(&profile);
+    let catalog = release_snapshot(&profile).unwrap();
     let mut actual = json!({});
     for release in catalog.registrations() {
         let version = release.version.as_str();
@@ -636,57 +535,37 @@ fn notes(version: &str, text: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn coexist_redeploy_restart_and_restore_preserve_the_selected_store_release() {
-    let temp = tempfile::tempdir().unwrap();
-    let server = server(temp.path()).await;
-    let owner = server.endpoint.local_authority().unwrap().unwrap();
+    let (_root, server, owner) = fixture().await;
     let id = "alice.dhttp.net/notes";
     // Intentionally select a release that is neither the newest nor the oldest.
     for version in ["1.0.0", "1.9.0", "1.2.0"] {
         store_notes(&server, version, None).unwrap();
     }
     let details = || {
-        check(
-            &server,
-            request(
-                &owner,
-                Some(&owner),
-                Method::GET,
-                "/std/sys/pkg/notes?versions=all",
-                "",
-            ),
-            StatusCode::OK,
-        )
+        let req = request(
+            &owner,
+            Some(&owner),
+            Method::GET,
+            "/std/sys/pkg/notes?versions=all",
+            "",
+        );
+        check(&server, req, 200)
     };
     let original = details().await;
     assert_eq!(original["default_version"], "1.2.0");
-    let before = crate::package::release_snapshot(&server.profile).unwrap();
+    let before = release_snapshot(&server.profile).unwrap();
     let db = server.profile.join(".volume/notes/keep");
-    std::fs::write(&db, b"original").unwrap();
+    fs::write(&db, b"original").unwrap();
     let post = |version: &str, text: &str| upload(&owner, notes(version, text));
     let uninstall = |version: &str| deletion(&owner, json!({"id":id,"version":version}));
-    let read = || async {
-        let res = server
-            .router
-            .clone()
-            .oneshot(request(
-                &owner,
-                Some(&owner),
-                Method::GET,
-                "/app/notes/",
-                "",
-            ))
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        axum::body::to_bytes(res.into_body(), 65536).await.unwrap()
-    };
+    let read = || read_app(&server, &owner, "/app/notes/");
     assert_eq!(read().await, "1.2.0");
     for (version, text) in [
         ("1.3.0", "first"),
         ("1.3.0", "changed"),
         ("1.1.0", "replacement"),
     ] {
-        let receipt = check(&server, post(version, text), StatusCode::OK).await;
+        let receipt = check(&server, post(version, text), 200).await;
         assert_eq!(read().await, text);
         let info = details().await;
         assert_eq!(info["default_version"], version);
@@ -704,7 +583,7 @@ async fn coexist_redeploy_restart_and_restore_preserve_the_selected_store_releas
         let list = crate::package::installed_packages(&server.profile, Some(id)).unwrap();
         assert_eq!(list["version"], version);
         assert_eq!(list["development"], true);
-        assert_eq!(std::fs::read(&db).unwrap(), b"original");
+        assert_eq!(fs::read(&db).unwrap(), b"original");
         let sandbox = server.sandbox.read().unwrap();
         assert_eq!(sandbox.lib(id).unwrap().openapi.info.version, version);
         assert!(sandbox.lib(id).unwrap().author_owner_hash.is_none());
@@ -718,9 +597,7 @@ async fn coexist_redeploy_restart_and_restore_preserve_the_selected_store_releas
     }
     assert!(!server.profile.join("app/notes.1.3.0").exists());
     assert!(!server.profile.join("lib/notes.wasm.1.3.0").exists());
-    let mut cold = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    cold.load_libs(&server.profile).unwrap();
-    assert!(cold.no_failures());
+    let cold = reload(&server.profile);
     assert_eq!(cold.app(id).unwrap().0, "1.1.0");
     assert_eq!(cold.lib(id).unwrap().openapi.info.version, "1.1.0");
     assert!(cold.lib(id).unwrap().author_owner_hash.is_none());
@@ -728,11 +605,11 @@ async fn coexist_redeploy_restart_and_restore_preserve_the_selected_store_releas
     let deployed = details().await;
     for version in ["1.0.0", "1.2.0", "1.9.0"] {
         assert_eq!(
-            check(&server, post(version, "collision"), StatusCode::CONFLICT).await["error"],
+            check(&server, post(version, "collision"), 409).await["error"],
             "package_version_conflict"
         );
         assert_eq!(
-            check(&server, uninstall(version), StatusCode::CONFLICT).await["error"],
+            check(&server, uninstall(version), 409).await["error"],
             "development_package_required"
         );
     }
@@ -740,12 +617,7 @@ async fn coexist_redeploy_restart_and_restore_preserve_the_selected_store_releas
     other["package"]["name"] = "notes".into();
     other["package"]["version"] = "1.4.0".into();
     assert_eq!(
-        check(
-            &server,
-            upload(&owner, archive(&other, "wrong")),
-            StatusCode::CONFLICT
-        )
-        .await["error"],
+        check(&server, upload(&owner, archive(&other, "wrong")), 409).await["error"],
         "publisher_ownership_conflict"
     );
     assert!(store_notes(&server, "1.1.0", None).is_err());
@@ -754,14 +626,14 @@ async fn coexist_redeploy_restart_and_restore_preserve_the_selected_store_releas
     // An unavailable saved default must not silently fall back to the newest.
     let saved = server.profile.join("lib/notes.wasm.1.2.0");
     let moved = server.profile.join("lib/offline");
-    std::fs::rename(&saved, &moved).unwrap();
+    fs::rename(&saved, &moved).unwrap();
     assert_eq!(
-        check(&server, uninstall("1.1.0"), StatusCode::SERVICE_UNAVAILABLE).await["error"],
+        check(&server, uninstall("1.1.0"), 503).await["error"],
         "package_load_failed"
     );
     assert_eq!(read().await, "replacement");
     assert_eq!(details().await, deployed);
-    std::fs::rename(&moved, &saved).unwrap();
+    fs::rename(&moved, &saved).unwrap();
     // Restoring the file changes its ctime. Revalidate it as the running host does.
     server
         .sandbox
@@ -769,17 +641,13 @@ async fn coexist_redeploy_restart_and_restore_preserve_the_selected_store_releas
         .unwrap()
         .refresh_packages(&server.profile)
         .unwrap();
-    std::fs::write(&db, b"new data").unwrap();
-    check(&server, uninstall("1.1.0"), StatusCode::OK).await;
+    fs::write(&db, b"new data").unwrap();
+    check(&server, uninstall("1.1.0"), 200).await;
     assert_eq!(read().await, "1.2.0");
     assert_eq!(details().await, original);
-    assert_eq!(
-        crate::package::release_snapshot(&server.profile).unwrap(),
-        before
-    );
-    assert_eq!(std::fs::read(&db).unwrap(), b"new data");
-    let mut cold = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    cold.load_libs(&server.profile).unwrap();
+    assert_eq!(release_snapshot(&server.profile).unwrap(), before);
+    assert_eq!(fs::read(&db).unwrap(), b"new data");
+    let cold = reload(&server.profile);
     assert_eq!(cold.app(id).unwrap().0, "1.2.0");
     assert_eq!(cold.lib(id).unwrap().openapi.info.version, "1.2.0");
     assert!(cold.lib_at(id, "1.1.0").is_none());
@@ -787,29 +655,17 @@ async fn coexist_redeploy_restart_and_restore_preserve_the_selected_store_releas
 
 #[tokio::test]
 async fn coexist_rejects_incompatible_development_build_without_touching_the_volume() {
-    let temp = tempfile::tempdir().unwrap();
-    let server = server(temp.path()).await;
-    let owner = server.endpoint.local_authority().unwrap().unwrap();
+    let (_root, server, owner) = fixture().await;
     store_notes(&server, "1.0.0", Some("^1")).unwrap();
-    check(
-        &server,
-        upload(&owner, notes("1.1.0", "first")),
-        StatusCode::OK,
-    )
-    .await;
-    let before = crate::package::release_snapshot(&server.profile).unwrap();
+    check(&server, upload(&owner, notes("1.1.0", "first")), 200).await;
+    let before = release_snapshot(&server.profile).unwrap();
     let db = server.profile.join(".volume/notes/database");
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute_batch("CREATE TABLE note(id); INSERT INTO note VALUES (7); PRAGMA user_version=9;")
         .unwrap();
-    let data = std::fs::read(&db).unwrap();
-    let conflict = check(
-        &server,
-        upload(&owner, notes("2.0.0", "bad")),
-        StatusCode::CONFLICT,
-    )
-    .await;
+    let data = fs::read(&db).unwrap();
+    let conflict = check(&server, upload(&owner, notes("2.0.0", "bad")), 409).await;
     assert!(
         conflict["message"]
             .as_str()
@@ -817,30 +673,20 @@ async fn coexist_rejects_incompatible_development_build_without_touching_the_vol
             .contains("shared database"),
         "{conflict}"
     );
-    assert_eq!(
-        before,
-        crate::package::release_snapshot(&server.profile).unwrap()
-    );
-    assert_eq!(std::fs::read(&db).unwrap(), data);
+    assert_eq!(before, release_snapshot(&server.profile).unwrap());
+    assert_eq!(fs::read(&db).unwrap(), data);
     assert!(!server.profile.join("lib/notes.wasm.2.0.0").exists());
     assert_eq!(
-        std::fs::read(server.profile.join("app/notes.1.1.0/index.html")).unwrap(),
+        fs::read(server.profile.join("app/notes.1.1.0/index.html")).unwrap(),
         b"first"
     );
 }
 
 #[tokio::test]
 async fn coexist_store_can_arrive_after_deploy_and_be_removed_separately() {
-    let temp = tempfile::tempdir().unwrap();
-    let server = server(temp.path()).await;
-    let owner = server.endpoint.local_authority().unwrap().unwrap();
+    let (_root, server, owner) = fixture().await;
     let id = "alice.dhttp.net/notes";
-    check(
-        &server,
-        upload(&owner, notes("1.1.0", "first")),
-        StatusCode::OK,
-    )
-    .await;
+    check(&server, upload(&owner, notes("1.1.0", "first")), 200).await;
     assert!(store_notes(&server, "1.1.0", None).is_err());
     store_notes(&server, "1.0.0", None).unwrap();
     assert_eq!(server.sandbox.read().unwrap().app(id).unwrap().0, "1.1.0");
@@ -852,15 +698,14 @@ async fn coexist_store_can_arrive_after_deploy_and_be_removed_separately() {
         &json!({"packages":[{"id":id,"version":"1.0.0"}]}).to_string(),
     );
     let response = server.router.clone().oneshot(remove).await.unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let mut cold = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    cold.load_libs(&server.profile).unwrap();
+    assert_eq!(response.status(), 204);
+    let cold = reload(&server.profile);
     assert!(cold.lib(id).unwrap().author_owner_hash.is_none());
     assert!(cold.lib_at(id, "1.0.0").is_none());
     check(
         &server,
         deletion(&owner, json!({"id":id,"version":"1.1.0"})),
-        StatusCode::OK,
+        200,
     )
     .await;
     assert!(server.sandbox.read().unwrap().app(id).is_none());
@@ -868,9 +713,7 @@ async fn coexist_store_can_arrive_after_deploy_and_be_removed_separately() {
 
 #[tokio::test]
 async fn coexist_legacy_bound_version_without_digest_never_becomes_a_development_package() {
-    let temp = tempfile::tempdir().unwrap();
-    let server = server(temp.path()).await;
-    let owner = server.endpoint.local_authority().unwrap().unwrap();
+    let (_root, server, owner) = fixture().await;
     let id = "alice.dhttp.net/notes";
     store_notes(&server, "1.0.0", None).unwrap();
     store_notes(&server, "1.2.0", None).unwrap();
@@ -878,24 +721,16 @@ async fn coexist_legacy_bound_version_without_digest_never_becomes_a_development
         crate::setup::open_config(&server.profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .unwrap();
     db.execute("UPDATE package_release SET package_sha256=NULL, signer_fp=NULL WHERE name='notes' AND version='1.0.0'",[]).unwrap();
-    let before = crate::package::release_snapshot(&server.profile).unwrap();
+    let before = release_snapshot(&server.profile).unwrap();
     assert!(
         before
             .registrations()
             .filter(|entry| entry.id == id)
             .all(|entry| entry.has_bound_publisher())
     );
-    check(
-        &server,
-        upload(&owner, notes("1.3.0", "local")),
-        StatusCode::OK,
-    )
-    .await;
+    check(&server, upload(&owner, notes("1.3.0", "local")), 200).await;
     let remove = |version: &str| deletion(&owner, json!({"id":id,"version":version}));
-    check(&server, remove("1.0.0"), StatusCode::CONFLICT).await;
-    check(&server, remove("1.3.0"), StatusCode::OK).await;
-    assert_eq!(
-        before,
-        crate::package::release_snapshot(&server.profile).unwrap()
-    );
+    check(&server, remove("1.0.0"), 409).await;
+    check(&server, remove("1.3.0"), 200).await;
+    assert_eq!(before, release_snapshot(&server.profile).unwrap());
 }

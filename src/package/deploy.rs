@@ -11,7 +11,7 @@ use axum::{
 };
 use http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
-use jade_waz::archive::{WAZ_LIMIT, read_v2, waz_manifest};
+use jade_waz::archive::{WAZ_LIMIT, read_v2};
 use sha2::{Digest, Sha256};
 
 use super::{Sandbox, format, signing, store};
@@ -96,14 +96,10 @@ pub(super) async fn receive(
     .await
     .map_err(|_| Error::Deadline)??;
     if undeploy {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Undeploy {
-            id: String,
-            version: String,
-        }
-        let Undeploy { id, version } = serde_json::from_slice(&bytes)
-            .map_err(|_| Error::BadRequest("invalid undeploy request".into()))?;
+        let invalid = || Error::BadRequest("invalid undeploy request".into());
+        let super::releases::Target { id, version } =
+            serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let version = version.ok_or_else(invalid)?;
         super::valid_id(&id)?;
         if super::package_name(&id) == id || !super::release_version(&version) {
             return Err(Error::BadRequest(
@@ -144,17 +140,7 @@ fn parse(
         remaining = remaining
             .checked_sub(files.values().map(Vec::len).sum())
             .ok_or_else(|| signing::policy("package_too_large", StatusCode::PAYLOAD_TOO_LARGE))?;
-        if waz_manifest(&files)
-            .map_err(|e| Error::InvalidComponent(e.to_string()))?
-            .get("signature")
-            .is_some()
-        {
-            return Err(signing::policy(
-                "unsigned_build_required",
-                StatusCode::UNPROCESSABLE_ENTITY,
-            ));
-        }
-        let (mut manifest, api) = format::validate_contents(&files)?;
+        let (mut manifest, api) = format::validate_contents(&files, true)?;
         // Record the actual archive digest for every local release, including
         // dependencies. Only a verified store release has a signer fingerprint.
         manifest.release.package_sha256 = Some(format!("{:x}", Sha256::digest(waz)));
@@ -177,11 +163,9 @@ fn parse(
             return Err(Error::BadRequest("duplicate development package".into()));
         }
         packages.push(store::Release::development(
-            store::Archive {
-                files,
-                manifest,
-                openapi: api,
-            },
+            files,
+            manifest,
+            api,
             index == 0,
         ));
     }

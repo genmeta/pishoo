@@ -18,7 +18,7 @@ mod registry;
 mod releases;
 mod signing;
 mod store;
-mod version;
+pub(crate) use jade_waz::version;
 
 pub(crate) use deploy::DEPLOY_PATH;
 pub(crate) use files::{
@@ -337,11 +337,9 @@ async fn pkg_management_request(
             }
             crate::routes::require_owner(&endpoint, visitor.as_ref())?;
         }
-        let mut results = if collection {
-            store::install_collection(&profile, &endpoint, &roots, &expected, &sandbox).await?
-        } else {
-            store::install_store_packages(&profile, &endpoint, &roots, &sandbox).await?
-        };
+        let expected = collection.then_some(expected.as_slice());
+        let mut results =
+            store::install_store_packages(&profile, &endpoint, &roots, expected, &sandbox).await?;
         let body = if batch {
             serde_json::json!({"packages":results})
         } else {
