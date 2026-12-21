@@ -4,8 +4,6 @@ use std::collections::{BTreeMap, HashSet};
 use super::model::{DependencyEdge, DisplayMetadata, Registration};
 #[cfg(test)]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-#[cfg(test)]
-use jade_waz::archive::waz_toml;
 use jade_waz::archive::{self, waz_layout, waz_manifest, waz_payload, waz_read};
 pub(super) use jade_waz::archive::{waz_backend, waz_signature};
 use serde_json::Value;

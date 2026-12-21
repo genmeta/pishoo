@@ -2768,7 +2768,6 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
- "url",
  "wasmparser 0.259.0",
  "wasmtime",
  "wasmtime-wasi",
