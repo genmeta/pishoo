@@ -274,7 +274,7 @@ async fn pkg_management_request(
         Err(response) => return Ok(response),
     };
     if updates {
-        let rows = store::updates::list(&profile, &endpoint, &sandbox).await?;
+        let rows = store::updates::list(&profile, &endpoint).await?;
         return Ok(axum::Json(rows).into_response());
     }
     if installing {
@@ -309,8 +309,7 @@ async fn pkg_management_request(
             .iter()
             .map(|value| releases::install_target(value, upgrade))
             .collect::<Result<Vec<_>>>()?;
-        // Replacing a confirmed default can also remove its old resources.
-        // A delegated installation permission alone cannot authorize removal.
+        // Confirmed upgrades require the owner even with a delegated install grant.
         if upgrade {
             if from_lib {
                 return Err(Error::Denied);

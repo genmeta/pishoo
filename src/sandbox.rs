@@ -65,6 +65,7 @@ pub(crate) struct ReleaseSlot {
     pub(crate) lib: Option<Arc<Lib>>,
     pub(crate) app: Option<Arc<std::fs::File>>,
     pub(crate) app_description: Option<String>,
+    pub(crate) app_dependencies: HashMap<String, (String, String)>,
     errors: BTreeMap<&'static str, String>,
     standard_paths: Vec<String>,
 }
@@ -403,6 +404,7 @@ impl Sandbox {
                         Ok(dir) => {
                             slot.app = Some(dir);
                             slot.app_description = entry.display.description.clone();
+                            slot.app_dependencies = entry.runtime_dependencies();
                         }
                         Err(error) => fail("app", &error),
                     }
@@ -657,6 +659,33 @@ impl Sandbox {
         result.unwrap_or_else(reject_api)
     }
 
+    // Return only the concrete Libs declared by this mounted App. A visitor
+    // does not need permission to enumerate or inspect installed packages.
+    fn app_versions(&self, id: &str) -> Option<http::HeaderValue> {
+        let dependencies = &self.active(id)?.app_dependencies;
+        if dependencies.is_empty() {
+            return None;
+        }
+        let mut pins = BTreeMap::new();
+        for (name, (provider, raw)) in dependencies {
+            let Some(package) = self.by_id.get(provider) else {
+                continue;
+            };
+            let requirement = crate::package::version::Requirement::dependency(raw)?;
+            if let Some(version) = package
+                .releases
+                .iter()
+                .filter(|(_, slot)| slot.lib.is_some() && !slot.errors.contains_key("lib"))
+                .filter_map(|(v, _)| crate::package::release(v))
+                .filter(|v| requirement.accepts(v))
+                .max()
+            {
+                pins.insert(name, version.to_string());
+            }
+        }
+        http::HeaderValue::from_str(&serde_json::to_string(&pins).ok()?).ok()
+    }
+
     pub(crate) fn mounted_app(
         &self,
         tail: &str,
@@ -679,12 +708,20 @@ impl Sandbox {
         let path = request.uri().path();
         if let Some(tail) = path.strip_prefix("/app/") {
             // Select the longest registered name at a path-segment boundary.
-            let app = sandbox
-                .read()
-                .unwrap()
-                .mounted_app(tail)
-                .map(|(_, mount, directory)| (directory.cloned(), tail[mount.len()..].to_owned()));
-            if let Some((directory, suffix)) = app {
+            let app = {
+                let current = sandbox.read().unwrap();
+                current.mounted_app(tail).map(|(id, mount, directory)| {
+                    let suffix = &tail[mount.len()..];
+                    let versions =
+                        if request.method() == http::Method::HEAD && matches!(suffix, "" | "/") {
+                            current.app_versions(id)
+                        } else {
+                            None
+                        };
+                    (directory.cloned(), suffix.to_owned(), versions)
+                })
+            };
+            if let Some((directory, suffix, versions)) = app {
                 let result = if let Some(directory) = directory {
                     tokio::task::spawn_blocking(move || app_response(&directory, &suffix, &request))
                         .await
@@ -693,14 +730,25 @@ impl Sandbox {
                 } else {
                     Err(package_unavailable())
                 };
-                return result.unwrap_or_else(|error| {
-                    use axum::response::IntoResponse;
-                    (
-                        [(http::header::CACHE_CONTROL, "no-store")],
-                        reject_api(error),
-                    )
-                        .into_response()
-                });
+                return result
+                    .map(|mut response| {
+                        if response.status().is_success()
+                            && let Some(versions) = versions
+                        {
+                            response
+                                .headers_mut()
+                                .insert("pishoo-app-versions", versions);
+                        }
+                        response
+                    })
+                    .unwrap_or_else(|error| {
+                        use axum::response::IntoResponse;
+                        (
+                            [(http::header::CACHE_CONTROL, "no-store")],
+                            reject_api(error),
+                        )
+                            .into_response()
+                    });
             }
         } else if path
             .strip_prefix("/std/")

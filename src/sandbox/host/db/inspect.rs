@@ -151,12 +151,12 @@ impl Pool {
             .permits
             .clone()
             .try_acquire_many_owned(CONNECTIONS as u32)
-            .map_err(|_| invalid("database in use"))?;
+            .map_err(|_| crate::package::conflict("package_busy"))?;
         self.verify_source()?;
         let _active = {
             let state = self.state.lock().unwrap();
             if state.stopping.is_cancelled() || (state.idle.is_empty() && !self.active.is_empty()) {
-                return Err(invalid("volume is busy"));
+                return Err(crate::package::conflict("package_busy"));
             }
             self.active.token()
         };

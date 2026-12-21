@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 
 use pishoo_sdk::db::{
     Database, DbError, ExecResult, Executor, MigrateError, MigrationPlan, Row, TxMode, Value,
-    migrate_with, open_with,
+    migrate_with,
 };
 
 const PLAN: MigrationPlan<'_> = MigrationPlan {
@@ -33,9 +33,6 @@ impl MockDb {
         let value = if sql == "PRAGMA user_version" {
             self.record("read version")?;
             Some(Value::from(version))
-        } else if matches!(sql, "SELECT 0" | "SELECT 1") {
-            self.record(sql)?;
-            Some(Value::from(i32::from(sql == "SELECT 1")))
         } else {
             assert!(sql.contains("sqlite_schema"));
             self.record("check empty")?;
@@ -137,59 +134,6 @@ impl Executor for &MockDb {
     fn execute_batch(&self, sql: &str) -> Result<(), DbError> {
         Executor::execute_batch(*self, sql)
     }
-}
-
-#[test]
-fn shared_layout_is_verified_under_lock_and_never_migrated_implicitly() {
-    for version in [2, 4] {
-        let db = MockDb {
-            version: Cell::new(version),
-            ..MockDb::default()
-        };
-        open_with(&&db, &PLAN, &[(version, "SELECT 1")]).unwrap();
-        assert_eq!(
-            db.calls.take(),
-            [
-                "read version",
-                "begin",
-                "read version",
-                "SELECT 1",
-                "commit"
-            ]
-        );
-        assert_eq!(db.version.get(), version);
-        assert!(matches!(open_with(&&db, &PLAN, &[(version, "SELECT 0")]),
-            Err(MigrateError::UnsupportedVersion(v)) if v == version));
-        assert_eq!(db.calls.take().last().unwrap(), "rollback");
-        assert_eq!(db.version.get(), version);
-    }
-    let db = MockDb {
-        version: Cell::new(2),
-        version_after_lock: Some(5),
-        ..MockDb::default()
-    };
-    assert!(matches!(
-        open_with(&&db, &PLAN, &[(2, "SELECT 1")]),
-        Err(MigrateError::UnsupportedVersion(5))
-    ));
-    assert!(!db.calls.take().iter().any(|sql| sql == "SELECT 1"));
-}
-
-#[test]
-fn ambiguous_shared_layouts_are_rejected_before_access() {
-    let db = MockDb::default();
-    for list in [
-        &[(0, "SELECT 1")][..],
-        &[(3, "SELECT 1")],
-        &[(1, " ")],
-        &[(2, "SELECT 1"), (2, "SELECT 0")],
-    ] {
-        assert!(matches!(
-            open_with(&&db, &PLAN, list),
-            Err(MigrateError::InvalidPlan(_))
-        ));
-    }
-    assert!(db.calls.take().is_empty());
 }
 
 #[test]

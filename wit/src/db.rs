@@ -299,7 +299,7 @@ pub fn migrate(plan: &MigrationPlan<'_>) -> Result<(), MigrateError> {
 }
 
 /// Validate every declared upgrade path without opening a database.
-pub fn validate_plan(plan: &MigrationPlan<'_>) -> Result<(), MigrateError> {
+fn validate_plan(plan: &MigrationPlan<'_>) -> Result<(), MigrateError> {
     if plan.target <= 0
         || plan
             .upgrades
@@ -329,33 +329,7 @@ pub fn validate_plan(plan: &MigrationPlan<'_>) -> Result<(), MigrateError> {
 }
 
 pub fn migrate_with(db: &impl Database, plan: &MigrationPlan<'_>) -> Result<(), MigrateError> {
-    open_with(db, plan, &[])
-}
-
-/// Open an explicitly supported layout without changing its version. Supply a
-/// Lib-owned SELECT per alternate version that returns integer 1 only when
-/// the required objects (including compatibility views and triggers) exist.
-/// A failed check never falls through to a migration.
-///
-/// Other origins use the normal plan. To upgrade a compatible older layout
-/// after draining all its users, call migrate_with explicitly.
-pub fn open_with(
-    db: &impl Database,
-    plan: &MigrationPlan<'_>,
-    compatible: &[(i32, &str)],
-) -> Result<(), MigrateError> {
     validate_plan(plan)?;
-    for (i, &(version, check)) in compatible.iter().enumerate() {
-        if version <= 0
-            || version == plan.target
-            || check.trim().is_empty()
-            || compatible[..i].iter().any(|&(other, _)| other == version)
-        {
-            return Err(MigrateError::InvalidPlan(
-                "invalid shared database layout".into(),
-            ));
-        }
-    }
     let read_version = |executor: &dyn Executor| -> Result<i32, DbError> {
         Ok(executor.query_one("PRAGMA user_version", &[])?.get(0)?)
     };
@@ -366,16 +340,6 @@ pub fn open_with(
         let mut version = read_version(tx)?;
         if version == plan.target {
             return Ok(());
-        }
-        if let Some(&(_, check)) = compatible.iter().find(|&&(v, _)| version == v) {
-            return match tx
-                .query_one(check, &[])?
-                .get::<i32>(0)
-                .map_err(DbError::from)?
-            {
-                1 => Ok(()),
-                _ => Err(MigrateError::UnsupportedVersion(version)),
-            };
         }
         if version == 0 {
             let existing = tx.query_optional(

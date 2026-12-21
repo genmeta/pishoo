@@ -41,16 +41,6 @@ from each supported version to the target. The version update and schema
 changes commit together. `Transaction::commit` and `rollback` consume the
 handle.
 
-For a transition release, `db::open_with(&db::HostDb, &plan, &[(version, check)])`
-accepts an additional, explicitly tested layout without running an upgrade.
-Provide a read-only SQL check that returns a single integer 1 when the required
-columns, views, triggers and constraints are present. A failed check stops
-the open. Unlisted versions follow the normal migration plan. Use
-`migrate_with` to upgrade after all users of the shared database have drained.
-Test the actual old statements against the target layout, including conflict
-handling, generated IDs and affected row counts. A compatibility view alone
-cannot change the version check in a previously compiled component.
-
 `http::ParsedPath` decodes the path once for multiple template matches. Use
 `{param}` for a single segment or `{*rest}` at the end of a template for a
 nonempty suffix. Keep the query separate and use the `http::query` helpers to

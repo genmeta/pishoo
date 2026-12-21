@@ -3,6 +3,7 @@
 //! and signed archive failures always terminate the request.
 use std::collections::{BTreeMap, VecDeque};
 
+use jade_waz::signing::Format;
 use semver::Version;
 use serde_json::Value;
 
@@ -84,6 +85,7 @@ pub(super) struct Candidate {
     pub(super) author: String,
     pub(super) version: Version,
     digest: String,
+    format: Option<Format>,
     pub(super) dependencies: Vec<DependencyEdge>,
 }
 
@@ -105,6 +107,12 @@ impl Candidate {
                 return Ok(None);
             }
         }
+        let format = match row.get("waz_format") {
+            None => None,
+            Some(v) if v == "waz/1" => Some(Format::V1),
+            Some(v) if v == "waz/2" => Some(Format::V2),
+            _ => return Err(invalid()),
+        };
         let digest = text(row, "package_sha256")?;
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(invalid());
@@ -124,10 +132,15 @@ impl Candidate {
             if bound.is_some_and(|a| crate::identity::normalize_name(a).as_deref() != Some(a)) {
                 return Err(invalid());
             }
-            let edge = DependencyEdge::new(
+            let raw = text(dep, "version")?;
+            if format == Some(Format::V1) && !package::release_version(raw) {
+                return Err(invalid());
+            }
+            let edge = DependencyEdge::from_archive(
                 child.into(),
                 bound.map(str::to_owned),
-                text(dep, "version")?.into(),
+                raw.into(),
+                format.unwrap_or(Format::V2),
             );
             edge.requirement().ok_or_else(invalid)?;
             dependencies.push(edge);
@@ -136,11 +149,15 @@ impl Candidate {
             author: author.into(),
             version,
             digest: digest.into(),
+            format,
             dependencies,
         }))
     }
 
-    pub(super) fn verify(&self, actual: &Registration) -> Result<()> {
+    pub(super) fn verify(&self, actual: &Registration, format: Format) -> Result<()> {
+        if self.format.is_some_and(|v| v != format) {
+            return Err(invalid());
+        }
         if actual.author.as_ref() != Some(&self.author)
             || actual.package_sha256.as_ref() != Some(&self.digest)
             || actual.dependencies.len() != self.dependencies.len()
@@ -152,6 +169,7 @@ impl Candidate {
                     actual.name != advertised.name
                         || actual.author != advertised.author
                         || actual.version() != advertised.version()
+                        || self.format.is_some() && actual.requirement() != advertised.requirement()
                 })
         {
             return Err(Error::InvalidComponent(
@@ -321,9 +339,8 @@ pub(super) async fn plan(
         let mut choices = Choices::new();
         match solver.search(missing.clone().into(), &mut choices, &mut budget)? {
             Search::Complete => {
-                // History exposes the signed spelling, not the archive generation.
-                // A bare triple in a legacy WAZ means an exact dependency. Confirm
-                // ambiguous edges from the selected WAZ before scheduling children.
+                // Only older registries omit the archive generation. Their
+                // bare dependencies must be checked against the signed bytes.
                 verified.retain(|name, r| {
                     choices.get(name).is_some_and(|candidate| {
                         r.registration().package_sha256.as_ref() == Some(&candidate.digest)
@@ -331,7 +348,8 @@ pub(super) async fn plan(
                 });
                 let mut refined = false;
                 for (name, candidate) in &choices {
-                    if verified.contains_key(name)
+                    if candidate.format.is_some()
+                        || verified.contains_key(name)
                         || !candidate.dependencies.iter().any(|edge| {
                             package::release_version(edge.version())
                                 && matches!(
@@ -352,7 +370,7 @@ pub(super) async fn plan(
                     .await?;
                     let release = Release::new(package, &proof, None);
                     let actual = release.registration();
-                    candidate.verify(actual)?;
+                    candidate.verify(actual, Format::of(&release.files).map_err(|_| invalid())?)?;
                     if candidate.dependencies != actual.dependencies {
                         let selected = solver
                             .histories

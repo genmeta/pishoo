@@ -217,25 +217,6 @@ pub(super) fn check_revocations(
     supplied: Option<&str>,
     now: i64,
 ) -> Result<()> {
-    verify_revocations(files, db, supplied, now, true)
-}
-
-pub(super) fn inspect_revocations(
-    files: &super::PackageFiles,
-    db: &Connection,
-    supplied: Option<&str>,
-    now: i64,
-) -> Result<()> {
-    verify_revocations(files, db, supplied, now, false)
-}
-
-fn verify_revocations(
-    files: &super::PackageFiles,
-    db: &Connection,
-    supplied: Option<&str>,
-    now: i64,
-    persist: bool,
-) -> Result<()> {
     let chain = certificates(files)?;
     let issuer_id = format!("{:x}", Sha256::digest(chain[1].as_ref()));
     let cached: Option<Vec<u8>> = db
@@ -270,7 +251,7 @@ fn verify_revocations(
         _ => cached.as_deref(),
     };
     if let Some(bytes) = selected {
-        if persist && new > old {
+        if new > old {
             db.execute(
                 "INSERT INTO code_signing_crl (issuer_id,crl_der,updated_at) VALUES (?1,?2,?3)
                  ON CONFLICT(issuer_id) DO UPDATE SET crl_der=excluded.crl_der,updated_at=excluded.updated_at",

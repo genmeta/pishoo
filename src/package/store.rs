@@ -111,8 +111,6 @@ pub(super) struct Release {
     previous: Option<Registration>,
     // Explicit roots keep their request order, even when reached first as dependencies.
     pub(super) request_index: Option<usize>,
-    // Only the explicitly confirmed default can be retired by an upgrade.
-    pub(super) retire_default: bool,
 }
 
 impl Release {
@@ -131,7 +129,6 @@ impl Release {
                 .map(str::to_owned),
             previous: None,
             request_index,
-            retire_default: false,
         }
     }
 
@@ -148,7 +145,6 @@ impl Release {
             revocation_list: None,
             previous: None,
             request_index: root.then_some(0),
-            retire_default: false,
         }
     }
 
@@ -576,7 +572,11 @@ async fn install(
             if let Some(candidate) = planned.get(&name)
                 && candidate.version.to_string() == version
             {
-                candidate.verify(release.registration())?;
+                candidate.verify(
+                    release.registration(),
+                    jade_waz::signing::Format::of(&release.files)
+                        .map_err(|_| Error::InvalidComponent("invalid WAZ format".into()))?,
+                )?;
             }
             if let Some(current) = installed.persisted_default(&name).filter(|p| p.id == id)
                 && !current.is_deployed_waz()
@@ -846,6 +846,16 @@ fn verify_release_at(
         ));
     }
     let document = &package.manifest.release;
+    if let Some(raw) = metadata.get("waz_format") {
+        let actual = if package.files.contains_key("manifest.toml") {
+            "waz/2"
+        } else {
+            "waz/1"
+        };
+        if raw != actual {
+            return Err(invalid("store package format mismatch"));
+        }
+    }
     let envelope = super::format::waz_signature(&package.files)
         .map_err(|_| invalid("invalid signature envelope"))?;
     if metadata["id"] != format!("{publisher}/{name}")

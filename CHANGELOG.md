@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Keep WAZ v1 dependencies exact across installation and restart. Interpret bare WAZ v2 requirements, including historical releases, using Cargo compatibility rules.
-- Resolve missing installation dependencies on the host and check independent upgrades against retained releases and shared data.
+- Resolve installation dependencies on the host. Discover update candidates from Registry metadata, verify them on installation and retain prior store releases.
+- Provide a mounted App with its selected Lib versions on the authenticated entry HEAD. Visitors need no access to the package catalog.
 - Add persistent WAZ deployment and removal with separate named permissions. Development releases can coexist with store versions and restore the saved default.
 - Include WASI interface dependencies in the SDK 0.2.1 package.
 
