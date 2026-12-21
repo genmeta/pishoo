@@ -29,7 +29,10 @@ impl Baseline {
         })
     }
 
-    pub(super) fn validate(&self, releases: &[super::store::Release]) -> Result<()> {
+    pub(super) fn validate<'a>(
+        &'a self,
+        releases: &'a [super::store::Release],
+    ) -> Result<ReleaseGraph<'a>> {
         let proven = releases
             .iter()
             .filter_map(super::store::Release::previous)
@@ -85,7 +88,7 @@ fn same_registration(a: &InstalledRelease, b: &InstalledRelease) -> bool {
 pub(super) fn validate<'a>(
     installed: impl IntoIterator<Item = &'a Registration>,
     targets: impl IntoIterator<Item = &'a Registration>,
-) -> Result<()> {
+) -> Result<ReleaseGraph<'a>> {
     let key = |row: &'a Registration| (row.name.as_str(), row.version.as_str());
     let mut changes = BTreeMap::new();
     for entry in targets {
@@ -100,7 +103,7 @@ pub(super) fn validate<'a>(
 }
 
 /// Borrow both the registration and its parsed key from this snapshot.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct ReleaseGraph<'a>(BTreeMap<&'a str, BTreeMap<&'a Version, &'a Registration>>);
 
 impl<'a> ReleaseGraph<'a> {
@@ -222,7 +225,9 @@ impl<'a> ReleaseGraph<'a> {
 
 // Validate candidates before indexing. Duplicate release keys and changes of
 // publisher cannot be hidden by a map insertion.
-pub(super) fn check_set<'a>(candidates: impl IntoIterator<Item = &'a Registration>) -> Result<()> {
+pub(super) fn check_set<'a>(
+    candidates: impl IntoIterator<Item = &'a Registration>,
+) -> Result<ReleaseGraph<'a>> {
     let mut graph = ReleaseGraph::default();
     for row in candidates {
         let versions = graph.0.entry(&row.name).or_default();
@@ -253,7 +258,7 @@ pub(super) fn check_set<'a>(candidates: impl IntoIterator<Item = &'a Registratio
             }
         }
     }
-    Ok(())
+    Ok(graph)
 }
 
 #[cfg(test)]

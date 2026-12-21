@@ -116,13 +116,12 @@ pub(super) fn detail(profile: &IdentityProfile, name: &str, sandbox: &Sandbox) -
     Ok(json!({"id":active.id,"default_version":active.version.as_str(),"versions":versions}))
 }
 
-pub(super) fn install_target(value: &Value) -> Result<(String, String, String)> {
+pub(super) fn install_target(value: &Value, upgrade: bool) -> Result<(String, String, String)> {
     let invalid = || Error::BadRequest("invalid package release fields".into());
     let fields = value.as_object().ok_or_else(invalid)?;
-    if fields
-        .keys()
-        .any(|k| !matches!(k.as_str(), "name" | "author" | "version"))
-    {
+    if fields.keys().any(|k| {
+        !matches!(k.as_str(), "name" | "author" | "version") && !(upgrade && k == "from_version")
+    }) {
         return Err(invalid());
     }
     let name = value["name"].as_str().ok_or_else(invalid)?;

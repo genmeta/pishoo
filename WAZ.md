@@ -60,7 +60,7 @@ Readers also accept earlier v2 manifests using `backend` and `frontend`.
 The two naming schemes cannot be mixed in a manifest.
 Unknown manifest, package, and document fields are rejected.
 
-`dependencies` is an explicit array of exact name/version objects, with at most
+`dependencies` is an explicit array of package names and version requirements, with at most
 100 entries. A nonempty TOML dependency list may use tables.
 
 ```toml
@@ -90,18 +90,22 @@ entry points are the URLs in `[docs]`.
 
 ## Shared database compatibility
 
-A Lib can restrict which releases of the same package may share its volume.
-Include one optional `pishoo:db-lib-versions` custom section in the backend
-component or its Rust core module. The payload is a UTF-8 Cargo version
-requirement of at most 256 bytes and must include the declaring release.
-The WAZ signature covers the component. This adds no manifest field.
+Declare the host and shared database requirements in the source project's
+`jade.toml`. This fragment applies to a Lib at version 0.3.2.
 
-```rust
-#[cfg(target_arch = "wasm32")]
-#[used]
-#[unsafe(link_section = "pishoo:db-lib-versions")]
-static DB_LIB_VERSIONS: [u8; 7] = *b">=0.3.2";
+```toml
+[package]
+pishoo = ">=0.9.5"
+compat = ">=0.3.2"
 ```
+
+Jade writes the host requirement to `package.pishoo-version` in the signed
+manifest. The source alias `pishoo-version` is still accepted on its own.
+For both development and release builds, Jade embeds `compat` in the Wasm
+component as `pishoo:db-lib-versions`. The optional UTF-8 requirement must fit
+in 256 bytes and include the declaring Lib. Frontend-only projects omit it.
+A pre-existing declaration in the component or a nested core module must
+agree with the source. The WAZ signature covers the component.
 
 This example excludes a retained 0.3.1 even if a different release is the
 default. Every retained Lib must satisfy every declared requirement.
