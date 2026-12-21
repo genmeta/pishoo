@@ -179,7 +179,9 @@ impl Catalog {
     }
 
     pub(crate) fn is_default(&self, entry: &Registration) -> bool {
-        self.default_version(&entry.name) == entry.version.as_str()
+        self.defaults
+            .get(&entry.name)
+            .is_some_and(|(active, _)| active == entry.version.as_str())
     }
 }
 

@@ -126,7 +126,7 @@ pub(crate) fn router(mut catalog: Catalog, sandbox: Arc<RwLock<Sandbox>>) -> Rou
         let sandbox = sandbox.clone();
         async move {
             let version = super::ManagementVersion::parse(request.headers());
-            let mut response = if let Some(rejection) = version.rejection() {
+            let response = if let Some(rejection) = version.rejection() {
                 rejection
             } else if request.uri().query().is_some() {
                 crate::error::respond(Error::BadRequest("unexpected API catalog query".into()))
@@ -139,8 +139,7 @@ pub(crate) fn router(mut catalog: Catalog, sandbox: Arc<RwLock<Sandbox>>) -> Rou
                 let snapshot = sandbox.read().unwrap().clone();
                 Json(native.with_packages(&snapshot)).into_response()
             };
-            version.headers(response.headers_mut(), false);
-            response
+            version.respond(Ok(response), false)
         }
     };
     native_routes! { catalog;

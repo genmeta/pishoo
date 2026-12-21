@@ -105,7 +105,25 @@ impl ManagementVersion {
         }
     }
 
-    pub(crate) fn headers(self, headers: &mut http::HeaderMap, package: bool) {
+    pub(crate) fn respond(self, result: Result<Response>, package: bool) -> Response {
+        let mut response = result.unwrap_or_else(|error| {
+            let status = match &error {
+                Error::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput => {
+                    StatusCode::CONFLICT
+                }
+                Error::InvalidComponent(_) if package => StatusCode::BAD_REQUEST,
+                _ => error.status(),
+            };
+            let retry = package && matches!(error, Error::SigningStatusUnavailable);
+            let mut response = crate::error::respond_status(status, error);
+            if retry {
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, http::HeaderValue::from_static("30"));
+            }
+            response
+        });
+        let headers = response.headers_mut();
         headers.insert(header::SERVER, SERVER);
         headers.insert(
             header::CACHE_CONTROL,
@@ -115,8 +133,7 @@ impl ManagementVersion {
         if package && matches!(self, Self::Unspecified) {
             crate::compat::package_host_version(headers);
         }
-        #[cfg(not(feature = "compat-wire"))]
-        let _ = package;
+        response
     }
 }
 
