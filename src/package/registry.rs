@@ -27,28 +27,41 @@ pub(super) fn save_package(
         .as_deref()
         .ok_or_else(files::expanded_error)?;
     let version = metadata.version.as_str();
-    let display = serde_json::to_string(&metadata.display).map_err(|_| files::expanded_error())?;
     let owner = metadata.author_owner_hash.as_deref();
-    let digest = metadata.package_sha256.as_deref();
-    // Enforce continuity at the write itself, for both signed and development installs.
-    if db.execute(
+    // The package row belongs to the store while releases coexist. A local
+    // build cannot change its publisher, root status or saved default.
+    if metadata.is_development() {
+        if db.execute(
+            "INSERT INTO package(name,author,is_root,installed_at,default_version)
+             VALUES(?1,?2,?3,unixepoch(),?4) ON CONFLICT(name) DO UPDATE SET
+               is_root=CASE WHEN author_subject IS NULL THEN max(is_root,excluded.is_root) ELSE is_root END,
+               default_version=CASE WHEN author_subject IS NULL THEN excluded.default_version ELSE default_version END
+             WHERE package.author IS excluded.author",
+            params![name,author,requested,version],
+        )? == 0 {
+            return Err(super::conflict("publisher_ownership_conflict"));
+        }
+    } else if db.execute(
         "INSERT INTO package(name,author,author_subject,is_root,installed_at,default_version)
          VALUES(?1,?2,?3,?4,unixepoch(),?5) ON CONFLICT(name) DO UPDATE SET
            is_root=max(package.is_root,excluded.is_root),
            default_version=CASE WHEN excluded.is_root THEN excluded.default_version ELSE package.default_version END
          WHERE package.author IS excluded.author AND package.author_subject IS excluded.author_subject
            AND (package.default_version=excluded.default_version OR (?3 IS NOT NULL AND ?6 IS NOT NULL))",
-        params![name, author, owner, requested, version, digest],
+        params![name, author, owner, requested, version, metadata.package_sha256],
     )? == 0 {
         return Err(super::conflict("publisher_ownership_conflict"));
     }
+    let display = serde_json::to_string(&metadata.display).map_err(|_| files::expanded_error())?;
     if db.execute(
         "INSERT INTO package_release(name,version,has_lib,has_app,meta_json,package_sha256,signer_fp,installed_at,updated_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch(),unixepoch()) ON CONFLICT(name,version) DO UPDATE SET
-           has_lib=excluded.has_lib,has_app=excluded.has_app,meta_json=excluded.meta_json,updated_at=excluded.updated_at
-         WHERE package_release.package_sha256 IS excluded.package_sha256",
-        params![name, version, metadata.has_lib, metadata.has_app, display, digest,
-            metadata.signer_leaf_fingerprint_sha256],
+           has_lib=excluded.has_lib,has_app=excluded.has_app,meta_json=excluded.meta_json,
+           package_sha256=excluded.package_sha256,updated_at=excluded.updated_at
+         WHERE package_release.signer_fp IS excluded.signer_fp
+           AND (?8 OR package_release.package_sha256 IS excluded.package_sha256)",
+        params![name, version, metadata.has_lib, metadata.has_app, display, metadata.package_sha256,
+            metadata.signer_leaf_fingerprint_sha256,metadata.is_development()],
     )? == 0 {
         return Err(super::conflict("package_version_conflict"));
     }
@@ -83,6 +96,8 @@ pub(super) fn save_dependencies(db: &Connection, metadata: &Registration) -> Res
 pub(crate) struct Catalog {
     pub(super) releases: Vec<InstalledRelease>,
     pub(crate) defaults: BTreeMap<String, String>,
+    // Only populated when an unsigned release overrides a stored default.
+    pub(super) overridden: BTreeMap<String, String>,
 }
 
 impl Catalog {
@@ -99,8 +114,30 @@ impl Catalog {
         &rows[start..end]
     }
 
+    pub(super) fn persisted_default(&self, name: &str) -> Option<&Registration> {
+        self.get(
+            name,
+            self.overridden
+                .get(name)
+                .or_else(|| self.defaults.get(name))?,
+        )
+    }
+
     pub(crate) fn active(&self, name: &str) -> Option<&Registration> {
         self.get(name, self.defaults.get(name)?)
+    }
+
+    pub(super) fn check_deploy(&self, new: &Registration) -> Result<()> {
+        for installed in self.versions(&new.name) {
+            let old = &installed.release;
+            if old.id != new.id || (!old.is_development() && !old.has_bound_publisher()) {
+                return Err(super::conflict("publisher_ownership_conflict"));
+            }
+            if !old.is_development() && old.version == new.version {
+                return Err(super::conflict("package_version_conflict"));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn get(&self, name: &str, version: &str) -> Option<&Registration> {
@@ -128,9 +165,8 @@ impl Catalog {
         for edge in &entry.dependencies {
             if graph.provider(edge).is_none() {
                 let actual = self
-                    .defaults
-                    .get(&edge.name)
-                    .map(String::as_str)
+                    .active(&edge.name)
+                    .map(|entry| entry.version.as_str())
                     .unwrap_or("<missing>");
                 return Err(Error::InvalidConfig(format!(
                     "requires {} {}; active version is {actual}",
@@ -145,7 +181,7 @@ impl Catalog {
     pub(crate) fn is_default(&self, entry: &Registration) -> bool {
         self.defaults
             .get(&entry.name)
-            .is_some_and(|v| entry.version.as_str() == v)
+            .is_some_and(|v| v == entry.version.as_str())
     }
 }
 
@@ -156,15 +192,15 @@ fn read_catalog(db: &Connection, name: Option<&str>, all: bool) -> Result<Catalo
           r.has_lib,r.has_app,r.meta_json,r.package_sha256,r.signer_fp,r.updated_at,
           CASE WHEN ?2 THEN r.installed_at ELSE p.installed_at END AS installed_at
           FROM package p JOIN package_release r USING(name)
-          WHERE (?1 IS NULL OR p.name=?1) AND (?2 OR r.version=p.default_version) ORDER BY p.name,r.version";
+          WHERE (?1 IS NULL OR p.name=?1) ORDER BY p.name,r.version";
     let edges = "SELECT d.package_name,d.package_version,d.dependency_name,coalesce(d.expected_author,p.author),d.version
-          FROM package_dependency d JOIN package c ON c.name=d.package_name
+          FROM package_dependency d
           LEFT JOIN package p ON d.dependency_name=p.name
-          WHERE (?1 IS NULL OR d.package_name=?1) AND (?2 OR d.package_version=c.default_version)
+          WHERE (?1 IS NULL OR d.package_name=?1)
           ORDER BY d.dependency_name";
     let mut outgoing = BTreeMap::<(String, String), Vec<DependencyEdge>>::new();
     let mut statement = db.prepare(edges)?;
-    let mut rows = statement.query(params![name, all])?;
+    let mut rows = statement.query([name])?;
     while let Some(row) = rows.next()? {
         outgoing
             .entry((row.get(0)?, row.get(1)?))
@@ -174,18 +210,32 @@ fn read_catalog(db: &Connection, name: Option<&str>, all: bool) -> Result<Catalo
     let mut statement = db.prepare(source)?;
     let mut rows = statement.query(params![name, all])?;
     let mut releases = Vec::new();
-    let mut defaults = BTreeMap::new();
+    let mut defaults = BTreeMap::<String, String>::new();
+    let mut overridden = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let key = (row.get::<_, String>(0)?, row.get::<_, String>(5)?);
         let dependencies = outgoing.remove(&key).unwrap_or_default();
         let (name, version) = key;
-        defaults.insert(name.clone(), row.get(4)?);
+        let stored: String = row.get(4)?;
+        let active = defaults
+            .entry(name.clone())
+            .or_insert_with(|| stored.clone());
         let mut release = Registration::new(name, row.get(1)?, version, row.get(6)?, row.get(7)?);
-        release.author_owner_hash = row.get(2)?;
         release.display =
             serde_json::from_str(&row.get::<_, String>(8)?).map_err(|_| files::expanded_error())?;
         release.package_sha256 = row.get(9)?;
         release.signer_leaf_fingerprint_sha256 = row.get(10)?;
+        // The stored default belongs to the verified publisher. An unsigned
+        // WAZ beside it must never inherit the signed release's owner hash.
+        // Historical bound rows with no digest keep their original owner.
+        if release.is_deployed_waz() && stored != release.version.as_str() {
+            if overridden.insert(release.name.clone(), stored).is_some() {
+                return Err(super::conflict("package_version_conflict"));
+            }
+            *active = release.version.as_str().to_owned();
+        } else {
+            release.author_owner_hash = row.get(2)?;
+        }
         release.dependencies = dependencies;
         releases.push(InstalledRelease {
             release,
@@ -194,7 +244,14 @@ fn read_catalog(db: &Connection, name: Option<&str>, all: bool) -> Result<Catalo
             installed_at: row.get(12)?,
         });
     }
-    Ok(Catalog { releases, defaults })
+    if !all {
+        releases.retain(|r| defaults[&r.release.name] == r.release.version.as_str());
+    }
+    Ok(Catalog {
+        releases,
+        defaults,
+        overridden,
+    })
 }
 
 pub(super) fn active_release(db: &Connection, name: &str) -> Result<InstalledRelease> {

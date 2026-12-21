@@ -73,7 +73,7 @@
   real owner and safe filesystem permissions; load changed WASM on demand and
   fall back to installed dependencies when no local project exists. Local code
   needs no developer certificate or subscription; formal store installs retain
-  all signature and publication checks. See [local development](docs/jade-run.md).
+  all signature and publication checks. See [local development](docs/jade-deploy.md).
 - Support audited, compile-time author-transfer authorizations for exact
   historical installations. Transfers preserve runtime files, private data, ACLs
   and original signing facts, and commit each authorized group atomically.

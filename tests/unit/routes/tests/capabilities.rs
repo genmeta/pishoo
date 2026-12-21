@@ -13,7 +13,8 @@ async fn permission_catalog_uses_openapi_from_the_active_release() {
     let sandbox = Arc::new(std::sync::RwLock::new(crate::sandbox::Sandbox::new(
         runtime,
     )));
-    let router = capabilities_router(sandbox.clone());
+    let router = capabilities_router(&mut Default::default(), sandbox.clone());
+    let apis = crate::routes::api::router(Default::default(), sandbox.clone());
     let id = "alice.dhttp.net/notes";
     for version in ["1.0.0", "2.0.0"] {
         let document = json!({
@@ -50,7 +51,19 @@ async fn permission_catalog_uses_openapi_from_the_active_release() {
         let body: Value =
             serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        assert_eq!(body.as_object().unwrap().len(), 1);
+        assert_eq!(body.as_object().unwrap().len(), 2);
+        assert_eq!(
+            body["pishoo · 应用部署 / Application deployment"]["endpoints"],
+            json!({"/std/sys/deploy":["POST","DELETE"]})
+        );
+        let items = api_items(&apis).await;
+        let reads = items
+            .iter()
+            .filter(|op| op["path"] == "/notes/entry/list")
+            .collect::<Vec<_>>();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0]["version"], version);
+        assert_eq!(reads[0]["description"], "Read");
         let key = format!("{id} · Read {version}");
         assert_eq!(body[key]["endpoints"], json!({"/notes/entry/list":["GET"]}));
     }
@@ -73,7 +86,8 @@ async fn catalog_keeps_full_mounts_and_reports_ambiguous_legacy_labels() {
     let sandbox = Arc::new(std::sync::RwLock::new(crate::sandbox::Sandbox::new(
         Arc::new(crate::WasmRuntime::new().unwrap()),
     )));
-    let router = capabilities_router(sandbox.clone());
+    let router = capabilities_router(&mut Default::default(), sandbox.clone());
+    let apis = crate::routes::api::router(Default::default(), sandbox.clone());
     let author = crate::package::tests::publisher("alice.dhttp.net", 'a');
     let id = "alice.dhttp.net/suite/notes";
     for (version, second_title) in [("1.0.0", "Write"), ("2.0.0", "阅读 / Read")] {
@@ -122,6 +136,23 @@ async fn catalog_keeps_full_mounts_and_reports_ambiguous_legacy_labels() {
                 .unwrap(),
         )
         .unwrap();
+        let operations = api_items(&apis).await;
+        let app = operations
+            .iter()
+            .find(|item| item["source"] == "app")
+            .unwrap();
+        assert_eq!(app["package"], id);
+        assert_eq!(app["version"], version);
+        assert_eq!(app["path"], "/app/suite/notes");
+        assert_eq!(app["method"], "GET");
+        assert_eq!(app["description"], "test");
+        let ungrouped = operations
+            .iter()
+            .find(|op| op["method"] == "DELETE")
+            .unwrap();
+        assert_eq!(ungrouped["path"], "/suite/notes/entry/{id}");
+        assert_eq!(ungrouped["description"], "not grouped");
+        assert_eq!(ungrouped["version"], version);
         if version == "1.0.0" {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(
@@ -140,4 +171,34 @@ async fn catalog_keeps_full_mounts_and_reports_ambiguous_legacy_labels() {
             assert!(body.get(format!("{id} · 阅读 / Read")).is_none());
         }
     }
+    sandbox
+        .write()
+        .unwrap()
+        .update_packages(|all| all.remove(id));
+    assert!(
+        api_items(&apis)
+            .await
+            .iter()
+            .all(|op| op["source"] == "native")
+    );
+}
+
+async fn api_items(apis: &axum::Router) -> Vec<Value> {
+    let response = apis
+        .clone()
+        .oneshot(
+            Request::get("/std/acl/api/list")
+                .body(AxumBody::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    body["items"].as_array().unwrap().clone()
 }

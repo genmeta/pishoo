@@ -5,7 +5,6 @@ use axum::{
     Extension, Json, Router,
     extract::{Path, State},
     response::{IntoResponse, Response},
-    routing::{get, put},
 };
 use http::StatusCode;
 use serde::Deserialize;
@@ -37,23 +36,19 @@ impl From<access_control::Error> for Failure {
 
 type Result<T> = std::result::Result<T, Failure>;
 
-pub(super) fn router(access: Arc<AccessService>) -> Router {
-    Router::new()
-        .route("/std/acl/rule/list", get(rules))
-        .route("/std/acl/rule/{grantee}", get(grantee_rules))
-        .route(
-            "/std/acl/rule/{grantee}/{method}",
-            put(set_root_rule).delete(delete_root_rule),
-        )
-        .route(
-            "/std/acl/rule/{grantee}/{method}/{*resource}",
-            put(set_rule).delete(delete_rule),
-        )
-        .route("/std/acl/review/list", get(reviews))
-        .route(
-            "/std/acl/review/{id}",
-            get(review).patch(decide).delete(delete_review),
-        )
+pub(super) fn router(apis: &mut crate::routes::api::Catalog, access: Arc<AccessService>) -> Router {
+    super::api::native_routes! { apis;
+        "/std/acl/rule/list" => get(rules, Acl, "List access rules");
+        "/std/acl/rule/{grantee}" => get(grantee_rules, Acl, "Read rules for a grantee");
+        "/std/acl/rule/{grantee}/{method}" => put(set_root_rule, Owner, "Set a root rule"),
+            delete(delete_root_rule, Owner, "Remove a root rule");
+        "/std/acl/rule/{grantee}/{method}/{*resource}" => put(set_rule, Owner, "Set an access rule"),
+            delete(delete_rule, Owner, "Remove an access rule");
+        "/std/acl/review/list" => get(reviews, Acl, "List access reviews");
+        "/std/acl/review/{id}" => get(review, Acl, "Read a review"),
+            patch(decide, Acl, "Decide an access review"),
+            delete(delete_review, Acl, "Remove an access review");
+    }
         .with_state(access)
         .layer(axum::middleware::from_fn(crate::routes::no_store))
 }

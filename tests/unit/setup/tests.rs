@@ -516,6 +516,7 @@ async fn mount_http_updates_and_deletes_without_changing_listening() {
     let profile = profile(root.path());
     let reconcile = Arc::new(Notify::new());
     let app = config_router(
+        &mut Default::default(),
         profile.clone(),
         api_endpoint("alice.dhttp.net"),
         reconcile.clone(),
@@ -579,6 +580,7 @@ async fn config_routes_enforce_protocol_requirements() {
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
     let app = config_router(
+        &mut Default::default(),
         profile.clone(),
         api_endpoint("alice.dhttp.net"),
         Arc::new(Notify::new()),
@@ -742,9 +744,16 @@ async fn config_routes_do_not_trust_forged_visitors_after_daccess_authorization(
         )
         .await
         .unwrap();
-    let app = config_router(profile, endpoint.clone(), Arc::new(Notify::new())).layer(
-        axum::middleware::from_fn_with_state(access, crate::routes::authorize),
-    );
+    let app = config_router(
+        &mut Default::default(),
+        profile,
+        endpoint.clone(),
+        Arc::new(Notify::new()),
+    )
+    .layer(axum::middleware::from_fn_with_state(
+        access,
+        crate::routes::authorize,
+    ));
     let mut request = api_request(Method::GET, "/std/sys/listen", Body::empty());
     request.extensions_mut().insert(dhttp::HandshakeSummary {
         alpn: None,
@@ -762,6 +771,7 @@ async fn listen_routes_reject_invalid_queries_bodies_and_removed_forward_route()
     use tower::ServiceExt;
     let root = tempfile::tempdir().unwrap();
     let app = config_router(
+        &mut Default::default(),
         profile(root.path()),
         api_endpoint("alice.dhttp.net"),
         Arc::new(Notify::new()),

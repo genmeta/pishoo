@@ -73,7 +73,12 @@ async fn administrator_group_visibility_follows_verified_device_membership() {
         }
     };
     let baseline = catalog(true, false).await;
-    assert!(baseline.as_object().unwrap().is_empty());
+    assert_eq!(baseline.as_object().unwrap().len(), 1);
+    assert!(
+        baseline
+            .get("pishoo · 应用部署 / Application deployment")
+            .is_some()
+    );
     crate::system::register_host(&database, &server.profile, &server.endpoint)
         .await
         .unwrap();

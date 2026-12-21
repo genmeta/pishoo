@@ -26,7 +26,8 @@ fn check_target(
     if !author.is_empty() && old.author.as_deref() != Some(author) {
         return Err(conflict("publisher_ownership_conflict"));
     }
-    if expected.is_some_and(|from| old.version.as_str() != from)
+    if old.is_deployed_waz()
+        || expected.is_some_and(|from| old.version.as_str() != from)
         || old.version.parsed().is_none()
         || package::release(version).as_ref() <= old.version.parsed()
     {
@@ -115,7 +116,12 @@ fn check(baseline: &Baseline, releases: &[Release]) -> Result<BTreeSet<(String, 
         }
     }
     let graph = baseline.validate(releases)?;
-    providers(&graph, &targets)
+    // Run-time range negotiation can use a local release. An independent
+    // store upgrade must still have a complete non-development dependency graph.
+    let store = graph.without_deployments();
+    let mut reused = providers(&store, &targets)?;
+    reused.extend(providers(&graph, &targets)?);
+    Ok(reused)
 }
 
 pub(super) async fn prepare(
@@ -235,14 +241,15 @@ async fn latest(
     let (Some(author), Some(version)) = (&old.author, old.version.parsed()) else {
         return Ok(None);
     };
-    if old.package_sha256.is_none() && !old.has_bound_publisher() {
+    if old.is_development() || old.package_sha256.is_none() && !old.has_bound_publisher() {
         return Ok(None);
     }
     let candidates = discovery::history(&endpoint, &name, author, Some(version)).await?;
     if candidates.is_empty() {
         return Ok(None);
     }
-    let graph = ReleaseGraph::installed(catalog.registrations());
+    let graph =
+        ReleaseGraph::installed(catalog.registrations().filter(|row| !row.is_development()));
     for candidate in candidates {
         // History is enough to rule out missing dependencies. A positive answer
         // requires the signed Wasm's database declaration and an exact receipt.

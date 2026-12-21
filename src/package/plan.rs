@@ -33,14 +33,32 @@ impl Baseline {
         &'a self,
         releases: &'a [super::store::Release],
     ) -> Result<ReleaseGraph<'a>> {
+        for release in releases {
+            let new = release.registration();
+            if release.is_development() {
+                self.installed.check_deploy(new)?;
+            } else if self
+                .installed
+                .get(&new.name, new.version.as_str())
+                .is_some_and(Registration::is_deployed_waz)
+            {
+                return Err(super::conflict("package_version_conflict"));
+            }
+        }
         let proven = releases
             .iter()
             .filter_map(super::store::Release::previous)
             .map(|r| (r.name.as_str(), r))
             .collect::<BTreeMap<_, _>>();
+        let replaced = releases
+            .iter()
+            .filter(|r| r.is_development())
+            .map(|r| r.registration().name.as_str())
+            .collect::<BTreeSet<_>>();
         validate(
             self.installed
                 .registrations()
+                .filter(|row| !replaced.contains(row.name.as_str()) || !row.is_development())
                 .map(|r| proven.get(r.name.as_str()).copied().unwrap_or(r)),
             releases.iter().map(super::store::Release::registration),
         )
@@ -72,7 +90,10 @@ impl Baseline {
             if !same && !self.reused.iter().any(|(name, _)| name == key) {
                 return Err(super::conflict("package_version_conflict"));
             }
-            if !same || self.installed.defaults.get(key) != current.defaults.get(key) {
+            if !same
+                || self.installed.defaults.get(key) != current.defaults.get(key)
+                || self.installed.overridden.get(key) != current.overridden.get(key)
+            {
                 return Err(conflict());
             }
         }
@@ -180,8 +201,26 @@ impl<'a> ReleaseGraph<'a> {
         graph
     }
 
+    pub(super) fn without_deployments(&self) -> Self {
+        Self::installed(
+            self.0
+                .values()
+                .flat_map(|rows| rows.values().copied())
+                .filter(|r| !r.is_development()),
+        )
+    }
+
     pub(super) fn highest(&self, name: &str) -> Option<&'a Registration> {
         self.0.get(name)?.last_key_value().map(|(_, row)| *row)
+    }
+
+    pub(super) fn highest_store(&self, name: &str) -> Option<&'a Registration> {
+        self.0
+            .get(name)?
+            .values()
+            .rev()
+            .copied()
+            .find(|row| !row.is_development())
     }
 
     pub(super) fn matching(&self, name: &str, expected: &Requirement) -> Option<&'a Registration> {
@@ -233,9 +272,7 @@ pub(super) fn check_set<'a>(
         let versions = graph.0.entry(&row.name).or_default();
         let version = row.version.parsed().ok_or_else(conflict)?;
         if let Some((_, previous)) = versions.first_key_value()
-            && (previous.author != row.author
-                || !row.has_bound_publisher()
-                || previous.author_owner_hash != row.author_owner_hash)
+            && previous.author != row.author
         {
             return Err(super::conflict("publisher_ownership_conflict"));
         }
@@ -243,7 +280,23 @@ pub(super) fn check_set<'a>(
             return Err(super::conflict("package_version_conflict"));
         }
     }
-    for name in graph.0.keys() {
+    for (name, versions) in &graph.0 {
+        if versions.len() > 1 {
+            let mut owner = None;
+            let mut deployed = false;
+            for entry in versions.values() {
+                if entry.is_deployed_waz() && !deployed {
+                    deployed = true;
+                    continue;
+                }
+                if !entry.has_bound_publisher()
+                    || owner.is_some_and(|bound| Some(bound) != entry.author_owner_hash.as_deref())
+                {
+                    return Err(super::conflict("publisher_ownership_conflict"));
+                }
+                owner = entry.author_owner_hash.as_deref();
+            }
+        }
         graph.check_database(name)?;
     }
     for caller in graph.0.values().flat_map(|versions| versions.values()) {

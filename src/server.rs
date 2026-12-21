@@ -52,11 +52,10 @@ struct Server {
 #[path = "../tests/unit/server/tests.rs"]
 mod tests;
 
-fn dhttp_router(endpoint: dhttp::Endpoint) -> Router {
-    Router::new().route(
-        &format!("{DHTTP_PREFIX}{{*path}}"),
-        any(move |request: Request<AxumBody>| forward_dhttp(endpoint.clone(), request)),
-    )
+fn dhttp_router(apis: &mut crate::routes::api::Catalog, endpoint: dhttp::Endpoint) -> Router {
+    crate::routes::api::native_routes! { apis;
+        &format!("{DHTTP_PREFIX}{{*path}}") => any(move |request: Request<AxumBody>| forward_dhttp(endpoint.clone(), request), Acl, "Forward a DHTTP request");
+    }
 }
 
 fn server_router(
@@ -68,37 +67,45 @@ fn server_router(
     system_router: Router<Router>,
     reconcile_notify: Arc<Notify>,
 ) -> Router {
-    let catalog = capabilities_router(sandbox.clone());
+    let mut apis = crate::routes::api::Catalog::default();
+    let forward = dhttp_router(&mut apis, endpoint.clone());
+    let catalog = capabilities_router(&mut apis, sandbox.clone());
     let native = catalog
         .clone()
         .merge(crate::file::personal_files_router(
+            &mut apis,
             profile.join("file"),
             endpoint.clone(),
         ))
-        .merge(crate::routes::access_router(access.clone()))
+        .merge(crate::routes::access_router(&mut apis, access.clone()))
         .merge(crate::contact::contact_router(
+            &mut apis,
             profile.clone(),
             endpoint.clone(),
             access.clone(),
         ))
         .merge(crate::routes::agents::router(
+            &mut apis,
             profile.clone(),
             endpoint.clone(),
         ))
         .merge(config_router(
+            &mut apis,
             profile.clone(),
             endpoint.clone(),
             reconcile_notify,
         ))
         .merge(crate::package::pkg_management_router(
+            &mut apis,
             profile.clone(),
             endpoint.clone(),
             sandbox.clone(),
         ))
+        .merge(crate::routes::api::router(apis, sandbox.clone()))
         .layer(axum::middleware::from_fn(
             crate::routes::native_error_response,
         ))
-        .merge(dhttp_router(endpoint.clone()));
+        .merge(forward);
     let delegation_version = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let authorize_requests = axum::middleware::from_fn_with_state(access.clone(), authorize);
     let outgoing = native

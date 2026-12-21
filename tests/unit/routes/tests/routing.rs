@@ -8,7 +8,7 @@ fn test_router(
 ) -> Router {
     let proxies = config.proxy_locations.clone();
     Router::new()
-        .merge(access_router(access.clone()))
+        .merge(access_router(&mut Default::default(), access.clone()))
         .fallback(axum::routing::any(move |request: Request<AxumBody>| {
             proxy_pass(proxies.clone(), request)
         }))

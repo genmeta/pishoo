@@ -6,7 +6,6 @@ use axum::{
     Extension, Json, Router,
     extract::{Path, State},
     response::{IntoResponse, Response},
-    routing::get,
 };
 use futures::{StreamExt, stream};
 use http::{StatusCode, Uri};
@@ -106,6 +105,7 @@ const CONTACT_FACT: &str = "SELECT json_object('name',name,'subject_id',subject_
 const APPLICATION_TTL: i64 = 86400;
 
 pub(crate) fn contact_router(
+    apis: &mut crate::routes::api::Catalog,
     profile: IdentityProfile,
     endpoint: dhttp::Endpoint,
     access: Arc<AccessService>,
@@ -115,13 +115,14 @@ pub(crate) fn contact_router(
         endpoint,
         access,
     };
-    let router = Router::new()
-        .route("/std/contact/list", get(list))
-        .route("/std/contact", get(application_receipt))
-        .route(
-            "/std/contact/{name}",
-            get(detail).post(apply).patch(update).delete(remove),
-        );
+    let router = crate::routes::api::native_routes! { apis;
+        "/std/contact/list" => get(list, Owner, "List contacts");
+        "/std/contact" => get(application_receipt, Authenticated, "Read your contact application receipt");
+        "/std/contact/{name}" => get(detail, Owner, "Read a contact"),
+            post(apply, Acl, "Apply to become a contact"),
+            patch(update, Owner, "Update a contact or decide an application"),
+            delete(remove, Owner, "Remove a contact");
+    };
     #[cfg(feature = "compat-wire")]
     let router = router.route(
         "/std/contact",

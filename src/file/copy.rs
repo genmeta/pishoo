@@ -119,28 +119,28 @@ fn source_version(metadata: &std::fs::Metadata) -> String {
         )
     )
 }
-pub(crate) fn personal_files_router(root: std::path::PathBuf, endpoint: dhttp::Endpoint) -> Router {
+pub(crate) fn personal_files_router(
+    apis: &mut crate::routes::api::Catalog,
+    root: std::path::PathBuf,
+    endpoint: dhttp::Endpoint,
+) -> Router {
     let files_root = root.clone();
     let files_endpoint = endpoint.clone();
     let handler = move |request: Request<Body>| {
         let (root, endpoint) = (files_root.clone(), files_endpoint.clone());
         async move { reply(personal_file(root, endpoint, request).await) }
     };
-    Router::new()
-        .route(
-            "/std/sys/file/list",
-            axum::routing::get(move |request: Request<Body>| {
-                let (root, endpoint) = (root.clone(), endpoint.clone());
-                async move { reply(list_library(root, endpoint, request).await) }
-            }),
-        )
-        .route(
-            "/std/sys/file/{*path}",
-            axum::routing::get(handler.clone())
-                .head(handler.clone())
-                .put(handler.clone())
-                .delete(handler),
-        )
+    let list = move |request: Request<Body>| {
+        let (root, endpoint) = (root.clone(), endpoint.clone());
+        async move { reply(list_library(root, endpoint, request).await) }
+    };
+    crate::routes::api::native_routes! { apis;
+        "/std/sys/file/list" => get(list, Owner, "List personal files");
+        "/std/sys/file/{*path}" => get(handler.clone(), Owner, "Read a personal file"),
+            head(handler.clone(), Owner, "Read file metadata"),
+            put(handler.clone(), Owner, "Write a personal file"),
+            delete(handler, Owner, "Delete a personal file");
+    }
 }
 
 fn personal_io(error: std::io::Error) -> Failure {

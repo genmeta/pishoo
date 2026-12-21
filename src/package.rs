@@ -7,6 +7,7 @@ use std::{
 
 use crate::{Error, Result, identity::IdentityProfile, sandbox::Sandbox};
 
+mod deploy;
 mod files;
 mod format;
 pub(crate) mod install;
@@ -19,6 +20,7 @@ mod signing;
 mod store;
 mod version;
 
+pub(crate) use deploy::DEPLOY_PATH;
 pub(crate) use files::{
     FileFingerprint, app_file, app_mount, app_name, identity_lock, installed_app_directory,
     lib_data_path, move_identity_resource, read_runtime_wasm, registered_app_inode,
@@ -177,11 +179,11 @@ fn installed_catalog(
 }
 
 pub(crate) fn pkg_management_router(
+    apis: &mut crate::routes::api::Catalog,
     profile: IdentityProfile,
     endpoint: dhttp::Endpoint,
     sandbox: Arc<RwLock<Sandbox>>,
 ) -> axum::Router {
-    use axum::routing::{get, post};
     let handler = move |request: http::Request<axum::body::Body>| {
         let (profile, endpoint, sandbox) = (profile.clone(), endpoint.clone(), sandbox.clone());
         async move {
@@ -210,16 +212,17 @@ pub(crate) fn pkg_management_router(
             response
         }
     };
-    axum::Router::new()
-        .route("/std/sys/pkg/list", get(handler.clone()))
-        .route("/std/sys/pkg/install", post(handler.clone()))
-        .route(
-            "/std/sys/pkg",
-            get(handler.clone())
-                .post(handler.clone())
-                .delete(handler.clone()),
-        )
-        .route("/std/sys/pkg/{*name}", get(handler.clone()).delete(handler))
+    crate::routes::api::native_routes! { apis;
+        DEPLOY_PATH => post(handler.clone(), Named, "Install or replace unsigned development packages"),
+            delete(handler.clone(), Named, "Remove an unsigned development release and retain its data");
+        "/std/sys/pkg/list" => get(handler.clone(), Acl, "List installed packages");
+        "/std/sys/pkg/install" => post(handler.clone(), Acl, "Install signed store releases");
+        "/std/sys/pkg" => get(handler.clone(), Acl, "List packages and available upgrades"),
+            post(handler.clone(), Acl, "Install packages or upgrade as the owner"),
+            delete(handler.clone(), Owner, "Remove a batch of packages");
+        "/std/sys/pkg/{*name}" => get(handler.clone(), Acl, "Read package details"),
+            delete(handler, Acl, "Remove a package");
+    }
 }
 
 async fn pkg_management_request(
@@ -233,6 +236,9 @@ async fn pkg_management_request(
     use http::{Method, StatusCode};
     if let Some(response) = version.rejection() {
         return Ok(response);
+    }
+    if request.uri().path() == DEPLOY_PATH {
+        return deploy::receive(profile, &endpoint, sandbox, request).await;
     }
     let path = request.uri().path();
     let method = request.method().clone();
@@ -368,6 +374,15 @@ async fn pkg_management_request(
         Some(name) => releases::Removal::Name(name, expected_id),
         None => releases::parse(&bytes)?,
     };
+    remove_packages(profile, sandbox, removal).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn remove_packages(
+    profile: IdentityProfile,
+    sandbox: Arc<RwLock<Sandbox>>,
+    removal: releases::Removal,
+) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         let mut sandbox = sandbox.write().unwrap();
         if sandbox.tasks.is_closed() {
@@ -375,8 +390,7 @@ async fn pkg_management_request(
         }
         install::remove_targets(&profile, removal, &mut sandbox)
     })
-    .await??;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    .await?
 }
 
 #[cfg(test)]

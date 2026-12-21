@@ -330,12 +330,9 @@ pub(crate) fn read_runtime_wasm(file: std::fs::File) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn write_component(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
-    write_runtime_file(dir, name, bytes)
-}
-
-fn write_runtime_file(dir: &File, name: &str, mut source: impl std::io::Read) -> Result<()> {
+fn write_component(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
     use rustix::fs::{Mode, OFlags, openat};
+    use std::io::Write;
     let (parent, name) = resource_location(dir, name, true)?;
     let dir = &parent;
     let file = std::fs::File::from(
@@ -350,35 +347,11 @@ fn write_runtime_file(dir: &File, name: &str, mut source: impl std::io::Read) ->
     let mut file = scopeguard::guard(file, |_| {
         let _ = rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty());
     });
-    std::io::copy(&mut source, &mut *file)?;
+    file.write_all(bytes)?;
     inherit_owner(&file, dir)?;
     file.sync_all()?;
     dir.sync_all()?;
     drop(scopeguard::ScopeGuard::into_inner(file));
-    Ok(())
-}
-
-pub(super) fn copy_development_app(source: &File, target: &File) -> Result<()> {
-    let entries = cap_std::fs::Dir::from_std_file(source.try_clone()?);
-    for entry in entries.entries()? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_str().ok_or_else(expanded_error)?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            let directory = child_dir(source, OsStr::new(name))?;
-            let destination = resource_directory(target, name, true)?;
-            copy_development_app(&directory, &destination)?;
-        } else if kind.is_file() {
-            let file = expanded_file(source, name)?;
-            write_runtime_file(target, name, file)?;
-        } else {
-            return Err(Error::BadRequest(
-                "App source must contain only directories and regular files".into(),
-            ));
-        }
-    }
-    target.sync_all()?;
     Ok(())
 }
 

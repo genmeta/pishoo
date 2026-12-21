@@ -74,6 +74,9 @@ impl InstalledRelease {
                 value[key] = text.as_str().into();
             }
         }
+        if self.release.is_development() {
+            value["development"] = true.into();
+        }
         value["is_root"] = self.is_root.into();
         value["installed_at"] = self.installed_at.into();
         value["upgraded_at"] = self.upgraded_at.into();
@@ -113,7 +116,14 @@ pub(super) fn detail(profile: &IdentityProfile, name: &str, sandbox: &Sandbox) -
         release["dependents"] = callers.into();
         versions.push(release);
     }
-    Ok(json!({"id":active.id,"default_version":active.version.as_str(),"versions":versions}))
+    let mut detail =
+        json!({"id":active.id,"default_version":active.version.as_str(),"versions":versions});
+    if let Some(saved) = catalog.persisted_default(name)
+        && saved.version != active.version
+    {
+        detail["store_default_version"] = saved.version.as_str().into();
+    }
+    Ok(detail)
 }
 
 pub(super) fn install_target(value: &Value, upgrade: bool) -> Result<(String, String, String)> {
@@ -168,6 +178,7 @@ pub(super) enum Removal {
     Name(String, Option<http::HeaderValue>),
     Whole(Vec<Target>),
     Scoped(Vec<Target>),
+    Development { id: String, version: String },
 }
 
 pub(super) fn parse(bytes: &[u8]) -> Result<Removal> {

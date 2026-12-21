@@ -366,7 +366,7 @@ async fn persistent_reviews_are_scoped_to_the_subject_and_write_durable_acl() {
     let id = review.id();
     let pending = serde_json::to_value(PendingReviewResponse::from(review)).unwrap();
     let path = pending["status_url"].as_str().unwrap();
-    let app = access_router(access.clone());
+    let app = access_router(&mut Default::default(), access.clone());
     for (subject, expected) in [
         (visitor.subject_id().clone(), StatusCode::OK),
         (
@@ -404,7 +404,7 @@ async fn persistent_reviews_are_scoped_to_the_subject_and_write_durable_acl() {
 async fn status_routes_reject_a_forged_visitor_on_an_anonymous_connection() {
     use tower::ServiceExt;
     let (access, _) = authorization_app(access_control::Effect::Allow).await;
-    let app = access_router(access.clone())
+    let app = access_router(&mut Default::default(), access.clone())
         .layer(axum::middleware::from_fn_with_state(access, authorize));
     for (path, expected) in [
         ("/std/acl/review/1", StatusCode::FORBIDDEN),
@@ -484,7 +484,7 @@ async fn business_requests_trigger_break_and_waiting_reviews_without_a_permissio
     assert_eq!(pending["status"], "pending_review");
     assert!(pending.get("error").is_none());
     assert_eq!(access.list_pending_reviews().await.unwrap().len(), 1);
-    let management = access_router(access.clone());
+    let management = access_router(&mut Default::default(), access.clone());
     for action in ["allow", "deny", "cancel"] {
         access
             .remove_rule(
@@ -615,7 +615,7 @@ async fn waiting_timeout_cleans_up_without_granting_acl() {
         ));
     tokio::time::pause();
     let task = tokio::spawn(app.oneshot(reviewed_request("waiting")));
-    let management = access_router(access.clone());
+    let management = access_router(&mut Default::default(), access.clone());
     loop {
         let response = management
             .clone()
@@ -1004,7 +1004,7 @@ async fn only_owner_and_appointed_group_service_can_change_acl_rules() {
         )
         .await
         .unwrap();
-    let app = crate::routes::access_router(access.clone()).layer(
+    let app = crate::routes::access_router(&mut Default::default(), access.clone()).layer(
         axum::middleware::from_fn_with_state(access.clone(), authorize),
     );
     let send = |visitor: &dhttp::RemoteAuthority,

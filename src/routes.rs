@@ -9,6 +9,7 @@ use self::proxy::proxy;
 use crate::{Error, Result, setup::ProxyLocation};
 mod access;
 pub(crate) mod agents;
+pub(crate) mod api;
 mod capabilities;
 pub(crate) mod delegation;
 pub(crate) mod lib_version;

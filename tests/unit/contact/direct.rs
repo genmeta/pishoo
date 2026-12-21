@@ -20,7 +20,12 @@ async fn fixture() -> (tempfile::TempDir, Contacts, Router) {
         )
         .unwrap(),
     );
-    let router = contact_router(profile.clone(), endpoint.clone(), access.clone());
+    let router = contact_router(
+        &mut Default::default(),
+        profile.clone(),
+        endpoint.clone(),
+        access.clone(),
+    );
     (
         root,
         Contacts {

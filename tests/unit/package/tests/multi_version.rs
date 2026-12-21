@@ -458,7 +458,12 @@ async fn v5_real_signed_routes_and_cold_restart() {
     use serde_json::json;
     let endpoint = crate::test_support::identity::endpoint("alice");
     let shared = Arc::new(std::sync::RwLock::new(sandbox));
-    let router = pkg_management_router(profile.clone(), endpoint.clone(), shared.clone());
+    let router = pkg_management_router(
+        &mut Default::default(),
+        profile.clone(),
+        endpoint.clone(),
+        shared.clone(),
+    );
     let query = |method: &str, path: &str, body: String| {
         let mut req = Request::builder()
             .method(method)
@@ -736,7 +741,12 @@ async fn every_whole_package_delete_checks_retained_handles() {
     }
     let held = sandbox.app(id).unwrap().1.clone();
     let endpoint = crate::test_support::identity::endpoint("alice");
-    let router = pkg_management_router(profile.clone(), endpoint, Arc::new(RwLock::new(sandbox)));
+    let router = pkg_management_router(
+        &mut Default::default(),
+        profile.clone(),
+        endpoint,
+        Arc::new(RwLock::new(sandbox)),
+    );
     let before = release_snapshot(&profile).unwrap();
     for (path, body) in [
         ("/std/sys/pkg/calendar", String::new()),

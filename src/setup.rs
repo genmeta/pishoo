@@ -5,7 +5,6 @@ use axum::{
     Json, Router,
     body::Body,
     response::{IntoResponse, Response},
-    routing::get,
 };
 use http::{Method, Request, StatusCode, header};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
@@ -220,6 +219,7 @@ fn valid_path(path: &str) -> bool {
 }
 
 pub(crate) fn config_router(
+    apis: &mut crate::routes::api::Catalog,
     profile: IdentityProfile,
     endpoint: dhttp::Endpoint,
     reconcile_notify: Arc<Notify>,
@@ -245,16 +245,13 @@ pub(crate) fn config_router(
             response
         }
     };
-    Router::new()
-        .route(
-            "/std/sys/listen",
-            get(handler.clone()).patch(handler.clone()),
-        )
-        .route("/std/sys/mount/list", get(handler.clone()))
-        .route(
-            "/std/sys/mount",
-            axum::routing::put(handler.clone()).delete(handler),
-        )
+    crate::routes::api::native_routes! { apis;
+        "/std/sys/listen" => get(handler.clone(), Owner, "Read listening settings"),
+            patch(handler.clone(), Owner, "Change listening settings");
+        "/std/sys/mount/list" => get(handler.clone(), Owner, "List proxy mounts");
+        "/std/sys/mount" => put(handler.clone(), Owner, "Configure a proxy mount"),
+            delete(handler, Owner, "Remove a proxy mount");
+    }
 }
 
 async fn config_request(
