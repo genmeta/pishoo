@@ -359,6 +359,13 @@ async fn version_choice_uses_the_callers_edge_and_numeric_patch_order() {
         .unwrap()
         .dependencies
         .insert("std/comm/message".into(), (id.into(), "^0.4.9".into()));
+    sandbox
+        .fixture_slot("client".into(), "1.0.0")
+        .app_dependencies = caller.dependencies.clone();
+    assert_eq!(
+        sandbox.app_versions("client").unwrap(),
+        r#"{"std/comm/message":"0.4.10"}"#
+    );
     let select = |versions: &[&str], source: Option<&Arc<Lib>>| {
         let mut query = request(None);
         for &version in versions {

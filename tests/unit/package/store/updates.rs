@@ -1,4 +1,5 @@
 use super::*;
+use crate::Error;
 use crate::package::model::{DependencyEdge, InstalledRelease};
 
 const AUTHOR: &str = "alice.dhttp.net";
@@ -102,9 +103,6 @@ fn rejects_stale_or_unbound_targets_and_downgrades() {
             ..
         })
     ));
-    assert!(!blocked(&conflict("publisher_ownership_conflict")));
-    assert!(!blocked(&Error::SigningStatusUnavailable));
-    assert!(!blocked(&conflict("package_signature_invalid")));
 }
 
 #[test]

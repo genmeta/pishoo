@@ -1,16 +1,15 @@
 //! Independent updates never invoke dependency acquisition. A candidate must
 //! work against the complete installed snapshot, including non-default callers.
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
+use std::collections::BTreeSet;
 
 use futures::{StreamExt, TryStreamExt};
 use serde_json::{Value, json};
 
 use super::{Baseline, Registration, Release, discovery, download_release};
 use crate::{
-    Error, Result,
+    Result,
     identity::IdentityProfile,
-    package::{self, ReleaseGraph, Sandbox, conflict, install, registry::Catalog},
+    package::{self, ReleaseGraph, conflict, registry::Catalog},
 };
 
 fn check_target<'a>(
@@ -141,8 +140,7 @@ pub(super) async fn prepare(
     }
     let mut releases = Vec::with_capacity(targets.len());
     for (index, (old, version)) in targets.into_iter().enumerate() {
-        let mut release = fetch(endpoint, catalog, old, version, index).await?;
-        release.retire_default = !expected.is_empty();
+        let release = fetch(endpoint, catalog, old, version, index).await?;
         // A batch cannot make an otherwise blocked single upgrade eligible.
         if requests.len() > 1 {
             check(baseline, std::slice::from_ref(&release))?;
@@ -153,92 +151,16 @@ pub(super) async fn prepare(
     Ok(releases)
 }
 
-fn blocked(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::DatabaseLibConflict(_)
-            | Error::PackagePolicy {
-                code: "dependency_unavailable"
-                    | "dependency_version_conflict"
-                    | "package_resource_conflict"
-                    | "app_mount_conflict"
-                    | "route_conflict"
-                    | "native_route_conflict",
-                ..
-            }
-    )
-}
-
-fn inspect(
-    profile: &IdentityProfile,
-    sandbox: &RwLock<Sandbox>,
-    baseline: &Baseline,
-    release: &mut Release,
-) -> Result<bool> {
-    let reused = match check(baseline, std::slice::from_ref(release)) {
-        Ok(rows) => rows,
-        Err(error) if blocked(&error) => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let catalog = &baseline.installed;
-    let target = release.registration();
-    let db = crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    package::signing::inspect_revocations(
-        &release.files,
-        &db,
-        release.revocation_list.as_deref(),
-        chrono::Utc::now().timestamp(),
-    )?;
-    let runtime = {
-        let guard = sandbox.read().unwrap();
-        let root = package::identity_lock(profile, rustix::fs::FlockOperation::LockShared)?;
-        for (name, version) in reused {
-            let provider = catalog
-                .get(&name, &version)
-                .ok_or_else(|| conflict("dependency_version_conflict"))?;
-            if !guard.release_ready(&root, provider)? {
-                return Ok(false);
-            }
-        }
-        let mut routes = BTreeMap::new();
-        if let Some(api) = release.openapi.as_ref() {
-            for lib in guard.all_libs().filter(|lib| lib.id != target.id) {
-                install::register_routes(&mut routes, &lib.id, &lib.openapi)?;
-            }
-            if let Err(err) = install::register_routes(&mut routes, &target.id, api) {
-                if blocked(&err) {
-                    return Ok(false);
-                }
-                return Err(err);
-            }
-        }
-        if target.has_app
-            && catalog.registrations().any(|other| {
-                other.has_app
-                    && other.id != target.id
-                    && package::app_name(&other.id) == package::app_name(&target.id)
-                    && (catalog.is_default(other) || other.version == target.version)
-            })
-        {
-            return Ok(false);
-        }
-        guard.runtime.clone()
-    };
-    // Compile and inspect without loading business code or initiating migration.
-    install::compile_releases(&runtime, profile, std::slice::from_mut(release))?;
-    Ok(true)
-}
-
+// Discovery only reads authenticated history. The signed archive, routes,
+// database and current revocations are checked by the installing POST.
 async fn latest(
-    profile: IdentityProfile,
-    endpoint: dhttp::Endpoint,
-    sandbox: Arc<RwLock<Sandbox>>,
-    baseline: Arc<Baseline>,
-    name: String,
+    endpoint: &dhttp::Endpoint,
+    catalog: &Catalog,
+    available: &ReleaseGraph<'_>,
+    name: &str,
 ) -> Result<Option<Value>> {
-    let catalog = &baseline.installed;
     let old = catalog
-        .active(&name)
+        .active(name)
         .ok_or_else(|| conflict("package_version_conflict"))?;
     let (Some(author), Some(version)) = (&old.author, old.version.parsed()) else {
         return Ok(None);
@@ -246,32 +168,31 @@ async fn latest(
     if old.is_development() || old.package_sha256.is_none() && !old.has_bound_publisher() {
         return Ok(None);
     }
-    // A negative answer needs no provider selection or new graph. The signed
-    // candidate and all retained callers are still checked by inspect.
-    let available = |edge: &super::DependencyEdge| {
-        let Some(req) = edge.requirement() else {
-            return false;
-        };
-        catalog.versions(&edge.name).iter().any(|row| {
-            !row.release.is_development()
-                && row.release.version.parsed().is_some_and(|v| req.accepts(v))
+    let allowed = catalog
+        .versions(name)
+        .iter()
+        .filter(|row| old.has_lib && row.release.has_lib)
+        .filter_map(|row| row.release.display.db_lib_versions.as_deref())
+        .map(|raw| {
+            package::version::Requirement::dependency(raw).ok_or_else(|| {
+                crate::Error::InvalidConfig("invalid shared database requirement".into())
+            })
         })
-    };
-    for candidate in discovery::history(&endpoint, &name, author, Some(version)).await? {
-        if !candidate.dependencies.iter().all(available) {
+        .collect::<Result<Vec<_>>>()?;
+    for candidate in discovery::history(endpoint, name, author, Some(version)).await? {
+        if !allowed.iter().all(|req| req.accepts(&candidate.version))
+            || !candidate.dependencies.iter().all(|edge| {
+                edge.requirement()
+                    .and_then(|req| available.matching(&edge.name, req))
+                    .is_some_and(|row| edge.author.is_none() || row.author == edge.author)
+            })
+        {
             continue;
         }
-        let next = candidate.version.to_string();
-        let mut release = fetch(&endpoint, catalog, old, &next, 0).await?;
-        candidate.verify(release.registration())?;
-        let (profile, sandbox, snapshot) = (profile.clone(), sandbox.clone(), baseline.clone());
-        if tokio::task::spawn_blocking(move || inspect(&profile, &sandbox, &snapshot, &mut release))
-            .await??
-        {
-            return Ok(Some(
-                json!({"name":name,"author":author,"version":old.version.as_str(),"latest_version":next}),
-            ));
-        }
+        return Ok(Some(json!({
+            "name":name, "author":author, "version":old.version.as_str(),
+            "latest_version":candidate.version.to_string()
+        })));
     }
     Ok(None)
 }
@@ -279,27 +200,24 @@ async fn latest(
 pub(in crate::package) async fn list(
     profile: &IdentityProfile,
     endpoint: &dhttp::Endpoint,
-    sandbox: &Arc<RwLock<Sandbox>>,
 ) -> Result<Vec<Value>> {
-    let input = profile.clone();
-    let baseline = Arc::new(tokio::task::spawn_blocking(move || Baseline::read(&input)).await??);
-    let names = baseline.installed.defaults.keys().cloned();
-    let rows = futures::stream::iter(names.map(|name| {
-        latest(
-            profile.clone(),
-            endpoint.clone(),
-            sandbox.clone(),
-            baseline.clone(),
-            name,
-        )
-    }))
-    .buffered(3)
-    .try_collect::<Vec<_>>()
-    .await?;
-    let input = profile.clone();
-    if tokio::task::spawn_blocking(move || package::release_snapshot(&input)).await??
-        != baseline.installed
-    {
+    let snapshot = || {
+        let profile = profile.clone();
+        tokio::task::spawn_blocking(move || package::release_snapshot(&profile))
+    };
+    let catalog = snapshot().await??;
+    let available =
+        ReleaseGraph::installed(catalog.registrations().filter(|r| !r.is_development()));
+    let pending: Vec<_> = catalog
+        .defaults
+        .keys()
+        .map(|name| latest(endpoint, &catalog, &available, name))
+        .collect();
+    let rows = futures::stream::iter(pending)
+        .buffered(3)
+        .try_collect::<Vec<_>>()
+        .await?;
+    if snapshot().await?? != catalog {
         return Err(conflict("package_version_conflict"));
     }
     Ok(rows.into_iter().flatten().collect())

@@ -113,6 +113,7 @@ pub(super) async fn exercise(
     )
     .await;
     let before = crate::package::release_snapshot(profile).unwrap();
+    requests.lock().unwrap().clear();
     assert_eq!(
         list().await,
         updates(&[
@@ -121,6 +122,13 @@ pub(super) async fn exercise(
         ])
     );
     assert_eq!(before, crate::package::release_snapshot(profile).unwrap());
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|path| !path.contains("package.waz"))
+    );
     requests.lock().unwrap().clear();
     let blocked = call(
         "/std/sys/pkg",
@@ -183,14 +191,14 @@ pub(super) async fn exercise(
         ])
     );
     assert_eq!(std::fs::read_to_string(data).unwrap(), "private");
-    assert!(!profile.join("lib/standalone.wasm.1.0.0").exists());
+    assert!(profile.join("lib/standalone.wasm.1.0.0").exists());
     let after = crate::package::release_snapshot(profile).unwrap();
     assert_eq!(
         after
             .registrations()
             .filter(|r| r.name == "standalone")
             .count(),
-        1
+        2
     );
     assert_eq!(
         after.registrations().filter(|r| r.name == "group").count(),

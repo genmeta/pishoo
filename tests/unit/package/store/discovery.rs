@@ -12,6 +12,7 @@ fn release(version: &str, dependencies: Vec<DependencyEdge>) -> Candidate {
         author: AUTHOR.into(),
         version: package::release(version).unwrap(),
         digest: "a".repeat(64),
+        format: None,
         dependencies,
     }
 }
@@ -119,9 +120,16 @@ fn rejects_changed_or_wrong_identity_and_filters_withdrawn_or_unsupported_releas
         false,
     );
     actual.package_sha256 = Some(candidate.digest.clone());
-    candidate.verify(&actual).unwrap();
+    row["dependencies"] = json!([{"name":"group","version":"0.1.5"}]);
+    for (format, matches_patch) in [("waz/1", false), ("waz/2", true)] {
+        row["waz_format"] = format.into();
+        let candidate = read(&row).unwrap().unwrap();
+        let requirement = candidate.dependencies[0].requirement().unwrap();
+        assert_eq!(requirement.matches("0.1.6"), matches_patch);
+    }
+    candidate.verify(&actual, Format::V2).unwrap();
     actual.package_sha256 = Some("b".repeat(64));
-    assert!(candidate.verify(&actual).is_err());
+    assert!(candidate.verify(&actual, Format::V2).is_err());
     row["status"] = "yanked".into();
     assert!(read(&row).unwrap().is_none());
     row["status"] = "published".into();

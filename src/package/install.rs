@@ -211,87 +211,11 @@ fn commit(
         register_routes(&mut routes, &lib.id, &lib.openapi)?;
     }
     let definitions = stage.verify(&tx, profile, &storage, &sandbox.runtime)?;
-    // Validate coexistence *before* considering cleanup. Retiring a version
-    // must never be a way to admit an incompatible database migration.
-    let mut retired = obsolete_defaults(&previous, &definitions, packages, sandbox, &root)?;
-    for old in &retired {
-        if tx.execute(
-            "DELETE FROM package_release WHERE name=?1 AND version=?2",
-            [&old.name, old.version.as_str()],
-        )? != 1
-        {
-            return Err(super::conflict("package_version_conflict"));
-        }
-    }
-    if !retired.is_empty() {
-        registry::checked_documents(&tx)?;
-    }
-    // Development replacements already left the catalog in save_development.
-    retired.extend(replaced);
-    let mut next = stage.load(profile, sandbox, &definitions, compiled, &retired)?;
-    stage.publish(tx, &previous, &mut next, &retired)?;
+    // Store upgrades retain every installed version until explicit removal.
+    let mut next = stage.load(profile, sandbox, &definitions, compiled, &replaced)?;
+    stage.publish(tx, &previous, &mut next, &replaced)?;
     sandbox.replace_packages(next);
     Ok(())
-}
-
-// Only former defaults explicitly selected by the owner are candidates.
-// A browser may keep its startup pin after the request handle is gone.
-fn obsolete_defaults<'a>(
-    previous: &'a registry::Catalog,
-    current: &registry::Catalog,
-    packages: &[Release],
-    sandbox: &Sandbox,
-    root: &File,
-) -> Result<Vec<&'a Registration>> {
-    let mut candidates = BTreeMap::new();
-    for release in packages.iter().filter(|r| r.retire_default) {
-        let new = release.registration();
-        let old = previous.active(&new.name).ok_or_else(expanded_error)?;
-        if old.has_app
-            || !new.has_lib
-            || old.package_sha256.is_none()
-            || sandbox.in_use(&old.id, old.version.as_str())
-            || !sandbox.release_ready(root, old)?
-        {
-            continue;
-        }
-        let pinned_by_page = current.registrations().any(|caller| {
-            caller.has_app
-                && caller.dependencies.iter().any(|edge| {
-                    edge.name == old.name
-                        && edge
-                            .requirement()
-                            .is_some_and(|req| req.matches(old.version.as_str()))
-                })
-        });
-        if !pinned_by_page {
-            candidates.insert((old.name.as_str(), old.version.as_str()), old);
-        }
-    }
-    if candidates.is_empty() {
-        return Ok(vec![]);
-    }
-    // Start from every protected release, not only default roots. An isolated
-    // cycle of replaced versions can be retired together.
-    let graph = super::ReleaseGraph::installed(current.registrations());
-    let mut pending = current
-        .registrations()
-        .filter(|r| !candidates.contains_key(&(r.name.as_str(), r.version.as_str())))
-        .collect::<Vec<_>>();
-    while let Some(caller) = pending.pop() {
-        for edge in &caller.dependencies {
-            let selected = graph
-                .provider(edge)
-                .ok_or_else(|| super::conflict("dependency_version_conflict"))?;
-            if candidates
-                .remove(&(selected.name.as_str(), selected.version.as_str()))
-                .is_some()
-            {
-                pending.push(selected);
-            }
-        }
-    }
-    Ok(candidates.into_values().collect())
 }
 
 fn save_development<'a>(
@@ -651,6 +575,7 @@ impl<'a> InstallStage<'a> {
                 let directory = resource_directory(&self.dir, &app.source, false)?;
                 slot.app = Some(Arc::new(directory));
                 slot.app_description = metadata.display.description.clone();
+                slot.app_dependencies = installed.runtime_dependencies();
             }
             next.put(
                 id,
