@@ -1,0 +1,312 @@
+//! Select missing ranges from authenticated Registry metadata before installation.
+//! Only metadata constraints participate in search. Network, identity, receipt
+//! and signed archive failures always terminate the request.
+use std::collections::{BTreeMap, VecDeque};
+
+use semver::Version;
+use serde_json::Value;
+
+use super::{DependencyEdge, Error, Registration, Release, Result, store_get};
+use crate::package::{self, ReleaseGraph, conflict};
+
+const PAGE: usize = 40;
+const MAX_ROWS: usize = 10_000;
+
+fn invalid() -> Error {
+    Error::InvalidComponent("invalid Registry dependency metadata".into())
+}
+
+fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
+    value[field]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid)
+}
+
+fn publisher(row: &Value, name: &str) -> Result<String> {
+    let author = text(row, "author")?;
+    if crate::identity::normalize_name(author).as_deref() != Some(author)
+        || row["name"] != name
+        || row["id"] != format!("{author}/{name}")
+    {
+        return Err(invalid());
+    }
+    Ok(author.to_owned())
+}
+
+async fn page(endpoint: &dhttp::Endpoint, path: &str, index: usize) -> Result<Value> {
+    let data = store_get(endpoint, path, 8 * 1024 * 1024).await?;
+    let result: Value = serde_json::from_slice(&data).map_err(|_| invalid())?;
+    if result["page"] != index || result["page_size"] != PAGE {
+        return Err(invalid());
+    }
+    Ok(result)
+}
+
+// The catalog search is fuzzy. Require exactly one canonical match over all
+// pages and use the authenticated publisher's history, never a display alias.
+async fn find_author(endpoint: &dhttp::Endpoint, name: &str) -> Result<Option<String>> {
+    let mut author = None;
+    let mut total = None;
+    let query = name.replace('/', "%2F");
+    for n in 1.. {
+        let path = format!(
+            "/store/v1/packages?q={query}&pishoo_version={}&page={n}&page_size={PAGE}",
+            env!("CARGO_PKG_VERSION")
+        );
+        let result = page(endpoint, &path, n).await?;
+        let count = result["total"]
+            .as_u64()
+            .filter(|c| *c <= MAX_ROWS as u64)
+            .ok_or_else(invalid)? as usize;
+        let rows = result["packages"].as_array().ok_or_else(invalid)?;
+        if total
+            .replace(count)
+            .is_some_and(|previous| previous != count)
+            || rows.len() != (count - (n - 1) * PAGE).min(PAGE)
+        {
+            return Err(invalid());
+        }
+        for row in rows {
+            if text(row, "name")? == name && author.replace(publisher(row, name)?).is_some() {
+                return Err(conflict("package_name_conflict"));
+            }
+        }
+        if n * PAGE >= count {
+            break;
+        }
+    }
+    Ok(author)
+}
+
+#[derive(Clone)]
+pub(super) struct Candidate {
+    pub(super) author: String,
+    pub(super) version: Version,
+    digest: String,
+    dependencies: Vec<DependencyEdge>,
+}
+
+impl Candidate {
+    fn read(row: &Value, name: &str, author: &str) -> Result<Option<Self>> {
+        if publisher(row, name)? != author {
+            return Err(invalid());
+        }
+        match text(row, "status")? {
+            "published" => {}
+            "yanked" => return Ok(None),
+            _ => return Err(invalid()),
+        }
+        let version = package::release(text(row, "version")?).ok_or_else(invalid)?;
+        if row.get("pishoo_version").is_some() {
+            let (_, req) = package::version::host_requirement(text(row, "pishoo_version")?)
+                .ok_or_else(invalid)?;
+            if !req.matches(&package::release(env!("CARGO_PKG_VERSION")).ok_or_else(invalid)?) {
+                return Ok(None);
+            }
+        }
+        let digest = text(row, "package_sha256")?;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        let edges = row["dependencies"]
+            .as_array()
+            .filter(|v| v.len() <= 100)
+            .ok_or_else(invalid)?;
+        let mut dependencies = Vec::new();
+        for dep in edges {
+            let child = text(dep, "name")?;
+            package::valid_id(child)?;
+            if package::package_name(child) != child {
+                return Err(invalid());
+            }
+            let bound = dep.get("author").map(|_| text(dep, "author")).transpose()?;
+            if bound.is_some_and(|a| crate::identity::normalize_name(a).as_deref() != Some(a)) {
+                return Err(invalid());
+            }
+            let edge = DependencyEdge::new(
+                child.into(),
+                bound.map(str::to_owned),
+                text(dep, "version")?.into(),
+            );
+            edge.requirement().ok_or_else(invalid)?;
+            dependencies.push(edge);
+        }
+        Ok(Some(Self {
+            author: author.into(),
+            version,
+            digest: digest.into(),
+            dependencies,
+        }))
+    }
+
+    pub(super) fn verify(&self, actual: &Registration) -> Result<()> {
+        if actual.author.as_ref() != Some(&self.author)
+            || actual.package_sha256.as_ref() != Some(&self.digest)
+            || actual.dependencies != self.dependencies
+        {
+            return Err(Error::InvalidComponent(
+                "Registry selection changed before installation".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn history(endpoint: &dhttp::Endpoint, name: &str, author: &str) -> Result<Vec<Candidate>> {
+    package::valid_id(&format!("{author}/{name}"))?;
+    let mut versions = BTreeMap::new();
+    for n in 1.. {
+        let path = format!("/store/v1/packages/{author}/{name}/versions?page={n}&page_size={PAGE}");
+        let result = page(endpoint, &path, n).await?;
+        let rows = result["versions"]
+            .as_array()
+            .filter(|rows| rows.len() <= PAGE)
+            .ok_or_else(invalid)?;
+        if (n - 1) * PAGE + rows.len() > MAX_ROWS {
+            return Err(invalid());
+        }
+        for row in rows {
+            if let Some(candidate) = Candidate::read(row, name, author)?
+                && versions
+                    .insert(candidate.version.clone(), candidate)
+                    .is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        if rows.len() < PAGE {
+            break;
+        }
+    }
+    Ok(versions.into_values().rev().collect())
+}
+
+type Choices = BTreeMap<String, Candidate>;
+
+enum Search {
+    Complete,
+    Fetch(String, Option<String>),
+    Unsatisfied(&'static str),
+}
+
+struct Solver<'a> {
+    installed: &'a ReleaseGraph<'a>,
+    fixed: BTreeMap<&'a str, &'a Registration>,
+    histories: BTreeMap<String, Vec<Candidate>>,
+}
+
+impl Solver<'_> {
+    fn search(
+        &self,
+        mut queue: VecDeque<DependencyEdge>,
+        chosen: &mut Choices,
+        budget: &mut usize,
+    ) -> Result<Search> {
+        while let Some(edge) = queue.pop_front() {
+            let name = &edge.name;
+            let req = edge.requirement().ok_or_else(invalid)?;
+            if let Some(row) = self.installed.matching(name, req) {
+                if edge.author.is_some() && edge.author != row.author {
+                    return Err(super::other_publisher(name));
+                }
+                continue;
+            }
+            if let Some(row) = self.fixed.get(name.as_str()) {
+                if edge.author.is_some() && edge.author != row.author {
+                    return Err(super::other_publisher(name));
+                }
+                if !req.matches(row.version.as_str()) {
+                    return Ok(Search::Unsatisfied("dependency_version_conflict"));
+                }
+                continue;
+            }
+            if let Some(candidate) = chosen.get(name) {
+                if edge.author.as_ref().is_some_and(|a| a != &candidate.author) {
+                    return Err(super::other_publisher(name));
+                }
+                if !req.accepts(&candidate.version) {
+                    return Ok(Search::Unsatisfied("dependency_version_conflict"));
+                }
+                continue;
+            }
+            if self.fixed.len() + chosen.len() >= 100 {
+                return Err(Error::BadRequest(
+                    "installation exceeds 100 packages".into(),
+                ));
+            }
+            let Some(history) = self.histories.get(name) else {
+                let bound = self
+                    .installed
+                    .highest(name)
+                    .and_then(|row| row.author.clone());
+                if bound.is_some() && edge.author.is_some() && edge.author != bound {
+                    return Err(super::other_publisher(name));
+                }
+                return Ok(Search::Fetch(name.clone(), bound.or(edge.author)));
+            };
+            let mut reason = "dependency_unavailable";
+            for candidate in history {
+                if edge.author.as_ref().is_some_and(|a| a != &candidate.author) {
+                    return Err(super::other_publisher(name));
+                }
+                if !req.accepts(&candidate.version) {
+                    continue;
+                }
+                *budget = budget
+                    .checked_sub(1)
+                    .ok_or_else(|| Error::BadRequest("dependency search limit exceeded".into()))?;
+                let mut next = queue.clone();
+                next.extend(candidate.dependencies.iter().cloned());
+                chosen.insert(name.clone(), candidate.clone());
+                match self.search(next, chosen, budget)? {
+                    Search::Unsatisfied(code) => reason = code,
+                    result => return Ok(result),
+                }
+                chosen.remove(name);
+            }
+            return Ok(Search::Unsatisfied(reason));
+        }
+        Ok(Search::Complete)
+    }
+}
+
+pub(super) async fn plan(
+    endpoint: &dhttp::Endpoint,
+    installed: &ReleaseGraph<'_>,
+    resources: &[Release],
+    mut missing: Vec<DependencyEdge>,
+) -> Result<Choices> {
+    missing.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut solver = Solver {
+        installed,
+        fixed: resources
+            .iter()
+            .map(|r| (r.registration().name.as_str(), r.registration()))
+            .collect(),
+        histories: BTreeMap::new(),
+    };
+    let mut budget = MAX_ROWS;
+    loop {
+        let mut choices = Choices::new();
+        match solver.search(missing.clone().into(), &mut choices, &mut budget)? {
+            Search::Complete => return Ok(choices),
+            Search::Unsatisfied(code) => return Err(conflict(code)),
+            Search::Fetch(name, bound) => {
+                let author = match bound {
+                    Some(author) => Some(author),
+                    None => find_author(endpoint, &name).await?,
+                };
+                let versions = match author {
+                    None => vec![],
+                    Some(author) => history(endpoint, &name, &author).await?,
+                };
+                solver.histories.insert(name, versions);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/package/store/discovery.rs"]
+mod tests;

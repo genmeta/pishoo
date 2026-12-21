@@ -135,10 +135,12 @@ Package installation and upgrades require the registry's `author` / `.waz` proto
 Deploy the compatible registry and publish the application releases before upgrading
 through Workspace. The requested package and dependencies that need updating are
 validated and committed together. WAZ v2 dependencies and host requirements use Cargo version requirements.
-A bare `1.2.3` permits compatible releases. Use `=1.2.3` to pin a release. A range can use
-an installed release or a concrete target in the same batch. If neither
-satisfies the requirement, installation stops. Requests, downloads and
-responses use concrete versions. Matching loaded dependencies are reused. Conflicts with other installed applications
+A bare `1.2.3` permits compatible releases. Use `=1.2.3` to pin a release.
+Pishoo reuses matching installed dependencies and honors explicit targets.
+For a missing range, the host searches the authenticated publisher's version
+history for the newest compatible release whose dependencies can be resolved.
+It verifies the selected archives before committing. Requests, downloads and
+responses use concrete versions. Conflicts with other installed applications
 reject the update, and failures restore the previous installation. Same-author API
 and capability changes preserve existing ACL rules and private data. See the
 [preview.5 release notes](CHANGELOG.md#090-preview5---2026-10-23).
