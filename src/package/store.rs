@@ -21,6 +21,8 @@ use super::{
 };
 use crate::{Error, Result, identity::IdentityProfile};
 
+mod discovery;
+
 // Sandbox pins are a debug-build facility. Fail closed if a release build
 // inherits either override, including an empty value, from its build environment.
 pub(crate) const STORE_NAME: &str = {
@@ -294,7 +296,7 @@ pub(super) async fn install_store_packages(
         if version.parsed().is_none() {
             return Err(Error::BadRequest("invalid package version".into()));
         }
-        targets.insert(name.as_str(), version);
+        targets.insert(name.clone(), version);
     }
     // Match the published offline fast path for both forms of a single
     // target. Never promote one root before a larger batch can commit.
@@ -363,7 +365,23 @@ pub(super) async fn install_store_packages(
         .collect::<std::collections::HashMap<_, _>>();
     let mut resources: Vec<Release> = Vec::new();
     let mut visited = std::collections::BTreeSet::new();
-    while let Some((publisher, name, version)) = pending.pop() {
+    let mut missing = Vec::new();
+    let mut planned = std::collections::BTreeMap::new();
+    while !pending.is_empty() || !missing.is_empty() {
+        if pending.is_empty() {
+            // Collect constraints from every explicit root before choosing new releases.
+            let choices =
+                discovery::plan(endpoint, &graph, &resources, std::mem::take(&mut missing)).await?;
+            for (name, candidate) in choices {
+                let version = candidate.version.to_string();
+                targets.insert(name.clone(), ReleaseVersion::new(version.clone()));
+                pending.push((candidate.author.clone(), name.clone(), version));
+                planned.insert(name, candidate);
+            }
+        }
+        let Some((publisher, name, version)) = pending.pop() else {
+            break;
+        };
         let id = format!("{publisher}/{name}");
         let key = (id.clone(), version.clone());
         let request_index = roots.get(&key).copied();
@@ -416,6 +434,11 @@ pub(super) async fn install_store_packages(
             )
             .await?;
             let mut release = Release::new(package, &proof, request_index);
+            if let Some(candidate) = planned.get(&name)
+                && candidate.version.to_string() == version
+            {
+                candidate.verify(release.registration())?;
+            }
             if let Some(current) = installed.active(&name).filter(|p| p.id == id)
                 && current.author_owner_hash.is_none()
             {
@@ -439,6 +462,13 @@ pub(super) async fn install_store_packages(
                 .ok_or_else(|| super::conflict("dependency_version_conflict"))?;
             let current = graph.matching(name, req);
             let installed = current.map(|p| &p.version);
+            if installed.is_none()
+                && !targets.contains_key(name)
+                && matches!(req, Requirement::Range(_))
+            {
+                missing.push(dep.clone());
+                continue;
+            }
             let version = resolve_requirement(dep, targets.get(name), installed)?;
             if !installed.is_some_and(|v| v.as_str() == version)
                 && selected_versions
@@ -449,12 +479,21 @@ pub(super) async fn install_store_packages(
             {
                 return Err(super::conflict("dependency_version_conflict"));
             }
-            let known = dep.author.as_deref().or_else(|| {
-                current
-                    .filter(|p| p.version.as_str() == version)?
-                    .author
-                    .as_deref()
-            });
+            let known = dep
+                .author
+                .as_deref()
+                .or_else(|| {
+                    current
+                        .filter(|p| p.version.as_str() == version)?
+                        .author
+                        .as_deref()
+                })
+                .or_else(|| {
+                    planned
+                        .get(name)
+                        .filter(|p| p.version.to_string() == version)
+                        .map(|p| p.author.as_str())
+                });
             let author = match known {
                 Some(author) => author.to_owned(),
                 None => resolve_author(endpoint, name, &version, &mut resolved).await?,
@@ -495,8 +534,8 @@ pub(super) async fn install_store_packages(
     .await?
 }
 
-// A range is never a Registry path. Only the caller's explicit targets and
-// installed releases are candidates. Exact edges retain historical resolution.
+// Once discovery has selected concrete targets, use the same checks as for
+// explicitly named versions. Exact edges retain historical resolution.
 fn resolve_requirement(
     edge: &DependencyEdge,
     target: Option<&ReleaseVersion>,
