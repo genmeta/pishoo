@@ -115,9 +115,14 @@ fn check(baseline: &Baseline, releases: &[Release]) -> Result<BTreeSet<(String, 
     let graph = baseline.validate(releases)?;
     // Run-time range negotiation can use a local release. An independent
     // store upgrade must still have a complete non-development dependency graph.
-    let store = graph.without_deployments();
-    let mut reused = providers(&store, &targets)?;
-    reused.extend(providers(&graph, &targets)?);
+    let mut reused = providers(&graph, &targets)?;
+    if baseline
+        .installed
+        .registrations()
+        .any(Registration::is_development)
+    {
+        reused.extend(providers(&graph.without_deployments(), &targets)?);
+    }
     Ok(reused)
 }
 
@@ -241,20 +246,19 @@ async fn latest(
     if old.is_development() || old.package_sha256.is_none() && !old.has_bound_publisher() {
         return Ok(None);
     }
-    let candidates = discovery::history(&endpoint, &name, author, Some(version)).await?;
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    let graph =
-        ReleaseGraph::installed(catalog.registrations().filter(|row| !row.is_development()));
-    for candidate in candidates {
-        // History is enough to rule out missing dependencies. A positive answer
-        // requires the signed Wasm's database declaration and an exact receipt.
-        if candidate.dependencies.iter().any(|edge| {
-            edge.requirement()
-                .and_then(|req| graph.matching(&edge.name, req))
-                .is_none()
-        }) {
+    // A negative answer needs no provider selection or new graph. The signed
+    // candidate and all retained callers are still checked by inspect.
+    let available = |edge: &super::DependencyEdge| {
+        let Some(req) = edge.requirement() else {
+            return false;
+        };
+        catalog.versions(&edge.name).iter().any(|row| {
+            !row.release.is_development()
+                && row.release.version.parsed().is_some_and(|v| req.accepts(v))
+        })
+    };
+    for candidate in discovery::history(&endpoint, &name, author, Some(version)).await? {
+        if !candidate.dependencies.iter().all(available) {
             continue;
         }
         let next = candidate.version.to_string();

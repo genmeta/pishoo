@@ -188,28 +188,8 @@ pub(crate) fn pkg_management_router(
         let (profile, endpoint, sandbox) = (profile.clone(), endpoint.clone(), sandbox.clone());
         async move {
             let version = crate::routes::ManagementVersion::parse(request.headers());
-            let mut response = pkg_management_request(profile, endpoint, sandbox, request, version)
-                .await
-                .unwrap_or_else(|error| {
-                    let status = match &error {
-                        Error::InvalidComponent(_) => http::StatusCode::BAD_REQUEST,
-                        Error::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput => {
-                            http::StatusCode::CONFLICT
-                        }
-                        _ => error.status(),
-                    };
-                    let retry = matches!(error, Error::SigningStatusUnavailable);
-                    let mut response = crate::error::respond_status(status, error);
-                    if retry {
-                        response.headers_mut().insert(
-                            http::header::RETRY_AFTER,
-                            http::HeaderValue::from_static("30"),
-                        );
-                    }
-                    response
-                });
-            version.headers(response.headers_mut(), true);
-            response
+            let result = pkg_management_request(profile, endpoint, sandbox, request, version).await;
+            version.respond(result, true)
         }
     };
     crate::routes::api::native_routes! { apis;

@@ -229,20 +229,9 @@ pub(crate) fn config_router(
             (profile.clone(), endpoint.clone(), reconcile_notify.clone());
         async move {
             let version = crate::routes::ManagementVersion::parse(request.headers());
-            let mut response =
-                config_request(profile, endpoint, reconcile_notify, request, version)
-                    .await
-                    .unwrap_or_else(|error| {
-                        let status = match &error {
-                            Error::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput => {
-                                StatusCode::CONFLICT
-                            }
-                            _ => error.status(),
-                        };
-                        crate::error::respond_status(status, error)
-                    });
-            version.headers(response.headers_mut(), false);
-            response
+            let result =
+                config_request(profile, endpoint, reconcile_notify, request, version).await;
+            version.respond(result, false)
         }
     };
     crate::routes::api::native_routes! { apis;

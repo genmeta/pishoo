@@ -5,11 +5,9 @@ use super::{
     model::{InstalledRelease, Registration},
     package_name, registry, release_version, valid_id,
 };
-use crate::{Error, Result, identity::IdentityProfile, setup::open_config};
-use rusqlite::OpenFlags;
+use crate::{Error, Result, identity::IdentityProfile};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
 
 impl Registration {
     // Both responses expose the package fields. Only an installed release
@@ -86,9 +84,7 @@ impl InstalledRelease {
 }
 
 pub(super) fn detail(profile: &IdentityProfile, name: &str, sandbox: &Sandbox) -> Result<Value> {
-    let mut db = open_config(profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let tx = db.transaction()?;
-    let catalog = registry::catalog(&tx)?;
+    let catalog = registry::release_snapshot(profile)?;
     let active = catalog.active(name).ok_or(Error::RouteNotFound)?;
     let mut rows = catalog.versions(name).iter().collect::<Vec<_>>();
     rows.sort_by_key(|row| std::cmp::Reverse(row.release.version.parsed()));
@@ -192,17 +188,20 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Removal> {
     if !(1..=100).contains(&targets.len()) {
         return Err(invalid());
     }
-    let mut seen = HashSet::new();
-    for target in &targets {
-        valid_id(&target.id)?;
-        if (scoped && package_name(&target.id) == target.id)
+    // At most 100 targets. Whole-package removal overlaps every version of the same ID.
+    for (index, target) in targets.iter().enumerate() {
+        let id = target.id.as_str();
+        valid_id(id)?;
+        if (scoped && package_name(id) == id)
             || target
                 .version
                 .as_deref()
                 .is_some_and(|v| !release_version(v))
-            || !seen.insert((&target.id, &target.version))
-            || targets.iter().any(|other| {
-                other.id == target.id && other.version.is_none() != target.version.is_none()
+            || targets[..index].iter().any(|other| {
+                other.id == id
+                    && (target.version.is_none()
+                        || other.version.is_none()
+                        || target.version == other.version)
             })
         {
             return Err(invalid());
