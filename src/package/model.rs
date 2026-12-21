@@ -49,6 +49,32 @@ impl DependencyEdge {
         }
     }
 
+    pub(super) fn from_archive(
+        name: String,
+        author: Option<String>,
+        version: String,
+        format: jade_waz::signing::Format,
+    ) -> Self {
+        // Keep the signed spelling for receipt comparisons. Persist the effective
+        // selector so later opens never have to infer the original WAZ format.
+        let requirement = Requirement::dependency(&format.dependency_selector(&version));
+        Self {
+            name,
+            author,
+            version,
+            requirement,
+        }
+    }
+
+    pub(super) fn selector(&self) -> std::borrow::Cow<'_, str> {
+        if matches!(self.requirement, Some(Requirement::Exact(_)))
+            && version::release_version(&self.version)
+        {
+            return format!("={}", self.version).into();
+        }
+        self.version.as_str().into()
+    }
+
     pub(super) fn version(&self) -> &str {
         &self.version
     }
@@ -150,7 +176,7 @@ impl Registration {
     ) -> std::collections::HashMap<String, (String, String)> {
         self.dependencies
             .iter()
-            .map(|edge| (edge.name.clone(), (edge.id(), edge.version.clone())))
+            .map(|edge| (edge.name.clone(), (edge.id(), edge.selector().into_owned())))
             .collect()
     }
 }

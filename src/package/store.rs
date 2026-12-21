@@ -486,11 +486,18 @@ async fn install(
     let mut visited = std::collections::BTreeSet::new();
     let mut missing = Vec::new();
     let mut planned = std::collections::BTreeMap::new();
+    let mut verified = std::collections::BTreeMap::new();
     while !pending.is_empty() || !missing.is_empty() {
         if pending.is_empty() {
             // Collect constraints from every explicit root before choosing new releases.
-            let choices =
-                discovery::plan(endpoint, &graph, &resources, std::mem::take(&mut missing)).await?;
+            let choices = discovery::plan(
+                endpoint,
+                &graph,
+                &resources,
+                std::mem::take(&mut missing),
+                &mut verified,
+            )
+            .await?;
             for (name, candidate) in choices {
                 let version = candidate.version.to_string();
                 targets.insert(name.clone(), ReleaseVersion::new(version.clone()));
@@ -568,18 +575,29 @@ async fn install(
             if installed.active(&name).is_some_and(|p| p.id != id) {
                 return Err(other_publisher(&name));
             }
-            let (package, proof) = download_release(
-                endpoint,
-                &publisher,
-                &name,
-                &version,
-                resolved
-                    .get_mut(&(name.clone(), version.clone()))
-                    .filter(|r| r.author == publisher)
-                    .and_then(|r| r.proof.take()),
-            )
-            .await?;
-            let mut release = Release::new(package, &proof, request_index);
+            let mut release = if let Some(cached) = verified.remove(&name) {
+                let metadata = cached.registration();
+                if metadata.id != id
+                    || metadata.version.as_str() != version
+                    || request_index.is_some()
+                {
+                    return Err(super::conflict("dependency_version_conflict"));
+                }
+                cached
+            } else {
+                let (package, proof) = download_release(
+                    endpoint,
+                    &publisher,
+                    &name,
+                    &version,
+                    resolved
+                        .get_mut(&(name.clone(), version.clone()))
+                        .filter(|r| r.author == publisher)
+                        .and_then(|r| r.proof.take()),
+                )
+                .await?;
+                Release::new(package, &proof, request_index)
+            };
             if let Some(candidate) = planned.get(&name)
                 && candidate.version.to_string() == version
             {

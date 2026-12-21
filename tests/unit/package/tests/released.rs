@@ -351,3 +351,36 @@ fn signed_release_sets_survive_a_rejected_partial_update_and_restart() {
     );
     assert_eq!(installed_packages(&profile, None).unwrap(), final_rows);
 }
+
+#[test]
+#[ignore = "set PISHOO_RELEASE_FIXTURES to the isolated old/new WAZ and receipt folders"]
+fn signed_v2_bare_versions_use_cargo_ranges_even_for_archived_workspace() {
+    let archives = std::path::PathBuf::from(std::env::var_os("PISHOO_RELEASE_FIXTURES").unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(temp.path().join("alice")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let runtime = Arc::new(WasmRuntime::new().unwrap());
+    let mut sandbox = Sandbox::new(runtime.clone());
+    install_archives(&profile, &mut sandbox, &archives.join("old"), ORIGINAL).unwrap();
+    let assert_choice = |version: &str| {
+        let snapshot = release_snapshot(&profile).unwrap();
+        let workspace = snapshot.active("workspace").unwrap();
+        assert_eq!(workspace.version.as_str(), "0.4.0");
+        let edge = workspace
+            .dependencies
+            .iter()
+            .find(|e| e.name == "std/comm/message")
+            .unwrap();
+        assert_eq!(edge.version(), "0.3.8");
+        let graph = ReleaseGraph::installed(snapshot.registrations());
+        assert_eq!(graph.provider(edge).unwrap().version.as_str(), version);
+    };
+    assert_choice("0.3.8");
+    install_archives(&profile, &mut sandbox, &archives.join("new"), &UPDATE[2..]).unwrap();
+    assert_choice("0.3.9");
+    drop(sandbox);
+    let mut restarted = Sandbox::new(runtime);
+    restarted.load_libs(&profile).unwrap();
+    assert!(restarted.no_failures());
+    assert_choice("0.3.9");
+}

@@ -53,7 +53,9 @@ pub(super) async fn exercise(
             serde_json::from_slice::<Value>(&data).unwrap()
         }
     };
-    let deps = json!([{"name":"introduction","version":"=1.0.0"}]);
+    // A WAZ v2 range can select a v1 dependency. Its transitive bare 1.0.0
+    // stays exact even though the store also offers profile 1.2.0.
+    let deps = json!([{"name":"introduction","version":"^1.0.0"}]);
     deploy("first", deps.clone(), StatusCode::OK).await;
     let requests_so_far = || std::mem::take(&mut *requests.lock().unwrap());
     let paths = requests_so_far();
