@@ -67,12 +67,9 @@ fn providers<'a>(
     let mut reused = BTreeSet::new();
     while let Some(caller) = pending.pop() {
         for edge in &caller.dependencies {
-            let provider = graph
-                .matching(
-                    &edge.name,
-                    edge.requirement()
-                        .ok_or_else(|| conflict("dependency_version_conflict"))?,
-                )
+            let provider = edge
+                .requirement()
+                .and_then(|req| graph.matching(&edge.name, req))
                 .ok_or_else(|| conflict("dependency_version_conflict"))?;
             if !targets
                 .iter()
@@ -282,13 +279,8 @@ pub(in crate::package) async fn list(
 ) -> Result<Vec<Value>> {
     let input = profile.clone();
     let baseline = Arc::new(tokio::task::spawn_blocking(move || Baseline::read(&input)).await??);
-    let names = baseline
-        .installed
-        .defaults
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>();
-    let rows = futures::stream::iter(names.into_iter().map(|name| {
+    let names = baseline.installed.defaults.keys().cloned();
+    let rows = futures::stream::iter(names.map(|name| {
         latest(
             profile.clone(),
             endpoint.clone(),
