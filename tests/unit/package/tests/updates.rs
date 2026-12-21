@@ -206,7 +206,7 @@ fn dependency_update_switches_direct_and_shared_transitive_dependencies_together
     for package in catalog.as_array().unwrap() {
         assert_eq!(package["version"], "2.0.0");
         for dependency in package["dependencies"].as_array().unwrap() {
-            assert_eq!(dependency["version"], "2.0.0");
+            assert_eq!(dependency["version"], "=2.0.0");
         }
     }
     assert_eq!(sandbox.libs_count(), 2);
@@ -991,4 +991,69 @@ fn independent_cleanup_only_retires_the_unused_confirmed_lib_and_preserves_user_
         );
         assert!(restarted.lib_at(id, version).is_some());
     }
+}
+
+#[test]
+fn signed_v1_dependency_stays_exact_after_install_restart_and_removal_attempt() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let consumer = release("reader", "1.0.0", true, &[("provider", "1.0.0")]);
+    let files = crate::package::read_package(&consumer.1).unwrap();
+    let manifest: Value = serde_json::from_slice(&files["manifest.json"]).unwrap();
+    assert_eq!(manifest["format"], "waz/1");
+    assert_eq!(manifest["dependencies"][0]["version"], "1.0.0");
+    install_packages(
+        &profile,
+        &[release("provider", "1.0.0", false, &[]), consumer],
+        &mut sandbox,
+    )
+    .unwrap();
+    install_packages(
+        &profile,
+        &[release("provider", "1.2.0", false, &[])],
+        &mut sandbox,
+    )
+    .unwrap();
+    let snapshot = crate::package::release_snapshot(&profile).unwrap();
+    let graph = crate::package::ReleaseGraph::installed(snapshot.registrations());
+    let edge = &snapshot.active("reader").unwrap().dependencies[0];
+    let selected = graph.provider(edge).unwrap().version.as_str();
+    assert_eq!(edge.version(), "=1.0.0");
+    assert_eq!(selected, "1.0.0");
+    let mut cold = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    cold.load_libs(&profile).unwrap();
+    assert!(cold.no_failures());
+    let remove = releases::Removal::Scoped(vec![releases::Target {
+        id: "alice.dhttp.net/provider".into(),
+        version: Some("1.0.0".into()),
+    }]);
+    assert!(matches!(
+        install::remove_targets(&profile, remove, &mut cold),
+        Err(Error::PackageInUse(_))
+    ));
+    assert_eq!(
+        crate::package::release_snapshot(&profile).unwrap(),
+        snapshot
+    );
+
+    let empty = IdentityProfile::try_from(root.path().join("other")).unwrap();
+    crate::setup::initialize_config(&empty).unwrap();
+    let mut host = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    install_packages(
+        &empty,
+        &[release("provider", "1.2.0", false, &[])],
+        &mut host,
+    )
+    .unwrap();
+    let consumer = release("reader", "1.0.0", true, &[("provider", "1.0.0")]);
+    assert!(matches!(
+        install_packages(&empty, &[consumer], &mut host),
+        Err(Error::PackagePolicy {
+            code: "dependency_version_conflict",
+            ..
+        })
+    ));
+    assert!(host.app("alice.dhttp.net/reader").is_none());
 }

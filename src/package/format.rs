@@ -172,6 +172,8 @@ fn read_manifest(files: &PackageFiles) -> Result<Manifest> {
     let dependencies = manifest["dependencies"]
         .as_array()
         .ok_or_else(|| invalid("missing dependencies"))?;
+    let format =
+        jade_waz::signing::Format::of(files).map_err(|error| invalid(&error.to_string()))?;
     let mut edges = Vec::with_capacity(dependencies.len());
     for dependency in dependencies {
         let author = dependency
@@ -187,10 +189,11 @@ fn read_manifest(files: &PackageFiles) -> Result<Manifest> {
         {
             return Err(invalid("invalid package dependency identity"));
         }
-        edges.push(DependencyEdge::new(
+        edges.push(DependencyEdge::from_archive(
             dep_name.into(),
             author.map(str::to_owned),
             text(dependency, "version")?.into(),
+            format,
         ));
     }
     let has_lib = manifest.get("wasm").is_some() || manifest.get("backend").is_some();

@@ -306,7 +306,7 @@ anonymous authorization rules. Older named clients that omit OCSP must upgrade.
 
 A Lib exports a standard WASI HTTP backend. Package metadata and exact runtime dependencies belong to one manifest. A package may contain a backend, static pages, or both; its OpenAPI describes business APIs and is embedded in the backend component.
 
-Rust components can use the [Pishoo SDK](wit/README.md) for verified identity and signature interfaces. Run `python3 tools/package-sdk.py` to produce a verified SDK `.crate` and a standalone archive containing SDK source, WIT and documentation. The SDK is not yet published to crates.io.
+Rust components can use the [Pishoo SDK](wit/README.md) for verified identity and signature interfaces. Run `python3 tools/package-sdk.py` to produce a verified SDK `.crate` and a standalone archive containing SDK source, WIT and documentation. The current SDK candidate is 0.2.1. Published SDK 0.2.0 remains usable for packages that need only its existing interfaces.
 
 1. Build the WASI HTTP backend and separate browser frontend, with the required package metadata and exact package dependencies.
 2. Use `jade build` to create an unsigned WAZ locally.
@@ -429,3 +429,19 @@ Multiple ranges and If-Range fall back to full responses in this version.
 See [static file HTTP behavior](docs/static-files.md) for conditions, status codes
 and file publication requirements. Profile avatars are WASM responses and need
 their own caching policy.
+
+## Rehearse a WAZ dependency release
+
+Use a local `.crate` from `cargo package --locked -p jade-waz` in gmutils.
+The verifier stages tracked release inputs in separate temporary trees, checks
+the exact version and builds with the unpacked archive. No live identity,
+test trust root or service installation is required.
+
+```sh
+python3 tools/check-waz-release.py --registry ../pishoo-registry --crate /path/to/jade-waz-0.1.0.crate --build
+```
+
+Once the library has been published, use `--refresh-locks` instead of
+`--crate` to adopt Cargo's registry source and checksum for Pishoo, tests/tools
+and Registry. Review those lockfiles and repeat with only `--registry` and
+`--build` to verify the public build. The command never publishes a crate.

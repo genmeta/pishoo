@@ -35,7 +35,8 @@ def main() -> int:
             sdk.mkdir(parents=True)
             for filename in ["Cargo.toml", "Cargo.lock", "README.md", "pishoo.wit"]:
                 shutil.copy2(repo / "wit" / filename, sdk / filename)
-            shutil.copytree(repo / "wit/src", sdk / "src")
+            for folder in ("src", "deps", "tests"):
+                shutil.copytree(repo / "wit" / folder, sdk / folder)
             shutil.copy2(repo / "LICENSE", sdk / "LICENSE")
 
             # Cargo verifies that the crate builds using only its packaged files.

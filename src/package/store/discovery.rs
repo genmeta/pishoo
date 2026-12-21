@@ -143,7 +143,16 @@ impl Candidate {
     pub(super) fn verify(&self, actual: &Registration) -> Result<()> {
         if actual.author.as_ref() != Some(&self.author)
             || actual.package_sha256.as_ref() != Some(&self.digest)
-            || actual.dependencies != self.dependencies
+            || actual.dependencies.len() != self.dependencies.len()
+            || actual
+                .dependencies
+                .iter()
+                .zip(&self.dependencies)
+                .any(|(actual, advertised)| {
+                    actual.name != advertised.name
+                        || actual.author != advertised.author
+                        || actual.version() != advertised.version()
+                })
         {
             return Err(Error::InvalidComponent(
                 "Registry selection changed before installation".into(),
@@ -296,6 +305,7 @@ pub(super) async fn plan(
     installed: &ReleaseGraph<'_>,
     resources: &[Release],
     mut missing: Vec<DependencyEdge>,
+    verified: &mut BTreeMap<String, Release>,
 ) -> Result<Choices> {
     missing.sort_by(|a, b| a.name.cmp(&b.name));
     let mut solver = Solver {
@@ -310,7 +320,61 @@ pub(super) async fn plan(
     loop {
         let mut choices = Choices::new();
         match solver.search(missing.clone().into(), &mut choices, &mut budget)? {
-            Search::Complete => return Ok(choices),
+            Search::Complete => {
+                // History exposes the signed spelling, not the archive generation.
+                // A bare triple in a legacy WAZ means an exact dependency. Confirm
+                // ambiguous edges from the selected WAZ before scheduling children.
+                verified.retain(|name, r| {
+                    choices.get(name).is_some_and(|candidate| {
+                        r.registration().package_sha256.as_ref() == Some(&candidate.digest)
+                    })
+                });
+                let mut refined = false;
+                for (name, candidate) in &choices {
+                    if verified.contains_key(name)
+                        || !candidate.dependencies.iter().any(|edge| {
+                            package::release_version(edge.version())
+                                && matches!(
+                                    edge.requirement(),
+                                    Some(package::version::Requirement::Range(_))
+                                )
+                        })
+                    {
+                        continue;
+                    }
+                    let (package, proof) = super::download_release(
+                        endpoint,
+                        &candidate.author,
+                        name,
+                        &candidate.version.to_string(),
+                        None,
+                    )
+                    .await?;
+                    let release = Release::new(package, &proof, None);
+                    let actual = release.registration();
+                    candidate.verify(actual)?;
+                    if candidate.dependencies != actual.dependencies {
+                        let selected = solver
+                            .histories
+                            .get_mut(name)
+                            .and_then(|entries| {
+                                entries
+                                    .iter_mut()
+                                    .find(|item| item.version == candidate.version)
+                            })
+                            .ok_or_else(invalid)?;
+                        selected.dependencies.clone_from(&actual.dependencies);
+                        refined = true;
+                    }
+                    verified.insert(name.clone(), release);
+                    if refined {
+                        break;
+                    }
+                }
+                if !refined {
+                    return Ok(choices);
+                }
+            }
             Search::Unsatisfied(code) => return Err(conflict(code)),
             Search::Fetch(name, bound) => {
                 let author = match bound {

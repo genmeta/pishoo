@@ -1,6 +1,6 @@
 [package]
 name = "pishoo-sdk"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Guest bindings and helpers for Pishoo WASM components"
 license = "Apache-2.0"

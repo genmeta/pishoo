@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Keep WAZ v1 dependencies exact across installation and restart. Interpret bare WAZ v2 requirements, including historical releases, using Cargo compatibility rules.
+- Resolve missing installation dependencies on the host and check independent upgrades against retained releases and shared data.
+- Add persistent WAZ deployment and removal with separate named permissions. Development releases can coexist with store versions and restore the saved default.
+- Include WASI interface dependencies in the SDK 0.2.1 package.
+
 - Restore the package catalog and installation endpoints used by released Workspace and genmeta clients. Return a top-level array from `GET /std/sys/pkg/list` and accept both single and atomic batch installations at `POST /std/sys/pkg/install`.
 
 ## [0.9.3] - 2026-12-10

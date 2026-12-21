@@ -42,15 +42,19 @@ async fn call(
         req = req.header("content-type", "application/json");
     }
     let data = body.map(|v| v.to_string()).unwrap_or_default();
-    let response = client
-        .send(
-            req.body(http_body_util::Full::new(Bytes::from(data)))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let (parts, body) = response.into_parts();
-    let bytes = body.collect().await.unwrap().to_bytes();
+    let (parts, bytes) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let response = client
+            .send(
+                req.body(http_body_util::Full::new(Bytes::from(data)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (parts, body) = response.into_parts();
+        (parts, body.collect().await.unwrap().to_bytes())
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Workspace transition timed out at {path}, pin {pin:?}"));
     assert_eq!(parts.version, http::Version::HTTP_3);
     assert_eq!(parts.status, expected, "{path}: {bytes:?}");
     if let Some(version) = pin {

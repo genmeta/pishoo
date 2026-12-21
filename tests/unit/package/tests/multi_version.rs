@@ -625,7 +625,7 @@ fn automatic_dependency_keeps_the_persisted_default_and_its_own_edges() {
         assert!(sandbox.lib(id).unwrap().dependencies.is_empty());
         assert_eq!(
             sandbox.lib_at(id, "1.0.0").unwrap().dependencies["leaf"].1,
-            "1.0.0"
+            "=1.0.0"
         );
         assert_eq!(
             sandbox

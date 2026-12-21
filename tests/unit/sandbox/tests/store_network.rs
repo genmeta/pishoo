@@ -87,7 +87,7 @@ enum StoreScenario {
 fn build_store_fixtures(files: &mut BTreeMap<String, Vec<u8>>, scenario: &StoreScenario) {
     let signer = publisher("alice.dhttp.net", 'a');
     let mut histories = BTreeMap::<String, Vec<Value>>::new();
-    for version in ["3.0.0", "2.0.0", "1.0.0"] {
+    for version in ["3.0.0", "2.0.0", "1.2.0", "1.0.0"] {
         for (name, frontend, dependencies) in [
             ("profile", false, vec![]),
             ("message", false, vec!["group"]),
@@ -101,6 +101,11 @@ fn build_store_fixtures(files: &mut BTreeMap<String, Vec<u8>>, scenario: &StoreS
             ("other", true, vec!["profile"]),
             ("reuse-conflict", true, vec!["group", "workspace"]),
         ] {
+            if version == "1.2.0"
+                && !(matches!(scenario, StoreScenario::Deploy) && name == "profile")
+            {
+                continue;
+            }
             let dependencies = dependencies
                 .into_iter()
                 .map(|dep| {
@@ -358,9 +363,8 @@ async fn exercise_store_install(scenario: StoreScenario) {
                 .contains("pishoo:host/db@9.0.0"),
             "{error}"
         );
-        let mut expected = ["group", "introduction", "profile"]
-            .map(|name| format!("/store/v1/packages/alice.dhttp.net/{name}/versions"))
-            .to_vec();
+        // V1 pins go directly to the exact metadata, without querying history.
+        let mut expected = Vec::new();
         for name in ["workspace", "message", "group", "introduction", "profile"] {
             let prefix = format!("/store/v1/packages/alice.dhttp.net/{name}/versions/2.0.0");
             expected.push(format!("{prefix}/package.waz"));

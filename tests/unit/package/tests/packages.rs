@@ -692,7 +692,7 @@ fn backend_dependencies_are_multiple_pinned_persistent_and_allow_cycles() {
     assert!(sandbox.lib_at("alice.dhttp.net/first", "1.0.0").is_some());
     assert_eq!(
         sandbox.lib("alice.dhttp.net/parent").unwrap().dependencies["first"].1,
-        "1.0.0"
+        "=1.0.0"
     );
     std::fs::write(profile.join(".volume/first/keep.db"), b"keep").unwrap();
     db.execute(

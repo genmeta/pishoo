@@ -81,7 +81,7 @@ pub(super) fn save_dependencies(db: &Connection, metadata: &Registration) -> Res
             name,
             caller,
             edge.name,
-            edge.version(),
+            edge.selector().as_ref(),
             edge.author
         ])? != 1
         {
