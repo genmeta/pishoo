@@ -423,7 +423,7 @@ async fn management_protocol_preserves_body_limits_and_closed_lifecycle() {
         ("/std/sys/pkg/list", Method::POST, "GET,HEAD"),
         ("/std/sys/pkg/install", Method::GET, "POST"),
         ("/std/sys/pkg/install", Method::DELETE, "POST"),
-        ("/std/sys/pkg", Method::POST, "DELETE"),
+        ("/std/sys/pkg", Method::PUT, "GET,HEAD,POST,DELETE"),
         ("/std/sys/pkg/note", Method::PUT, "GET,HEAD,DELETE"),
     ] {
         let response = router
@@ -764,4 +764,85 @@ async fn native_requests_check_the_running_host_before_reading_a_write_body() {
             "host_version_unavailable"
         );
     }
+}
+
+#[tokio::test]
+async fn collection_reads_are_snapshot_only_and_replacement_requires_an_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = profile(root.path());
+    let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
+        WasmRuntime::new().unwrap(),
+    ))));
+    let router = pkg_management_router(profile.clone(), endpoint(), sandbox);
+    let before = registry::release_snapshot(&profile).unwrap();
+    for path in ["/std/sys/pkg", "/std/sys/pkg?upgradable=true"] {
+        let response = router
+            .clone()
+            .oneshot(request(Method::GET, path, AxumBody::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 100)
+                .await
+                .unwrap(),
+            "[]"
+        );
+    }
+    for path in [
+        "/std/sys/pkg?upgradable=true&upgradable=true",
+        "/std/sys/pkg/list?upgradable=true",
+        "/std/sys/pkg/foo?upgradable=true",
+        "/std/sys/pkg?upgradable=false",
+    ] {
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request(Method::GET, path, AxumBody::empty()))
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+    let upgrade = serde_json::json!({"name":"message","version":"2.0.0","from_version":"1.0.0"});
+    let mut unauthorized = request(
+        Method::POST,
+        "/std/sys/pkg",
+        AxumBody::from(upgrade.to_string()),
+    );
+    unauthorized
+        .extensions_mut()
+        .remove::<access_control::Visitor>();
+    assert_eq!(
+        router.clone().oneshot(unauthorized).await.unwrap().status(),
+        403
+    );
+    for (path, invalid) in [
+        ("/std/sys/pkg/install", upgrade.clone()),
+        (
+            "/std/sys/pkg",
+            serde_json::json!({"packages":[upgrade,{"name":"group","version":"2.0.0"}]}),
+        ),
+        (
+            "/std/sys/pkg",
+            serde_json::json!({"name":"group","version":"2.0.0","from_version":null}),
+        ),
+    ] {
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request(
+                    Method::POST,
+                    path,
+                    AxumBody::from(invalid.to_string())
+                ))
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+    assert_eq!(before, registry::release_snapshot(&profile).unwrap());
 }

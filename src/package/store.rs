@@ -22,6 +22,7 @@ use super::{
 use crate::{Error, Result, identity::IdentityProfile};
 
 mod discovery;
+pub(super) mod updates;
 
 // Sandbox pins are a debug-build facility. Fail closed if a release build
 // inherits either override, including an empty value, from its build environment.
@@ -106,6 +107,8 @@ pub(super) struct Release {
     previous: Option<Registration>,
     // Explicit roots keep their request order, even when reached first as dependencies.
     pub(super) request_index: Option<usize>,
+    // Only the explicitly confirmed default can be retired by an upgrade.
+    pub(super) retire_default: bool,
 }
 
 impl Release {
@@ -122,6 +125,7 @@ impl Release {
                 .map(str::to_owned),
             previous: None,
             request_index,
+            retire_default: false,
         }
     }
 
@@ -281,6 +285,26 @@ pub(super) async fn install_store_packages(
     requests: &[(String, String, String)],
     sandbox: &Arc<RwLock<Sandbox>>,
 ) -> Result<Value> {
+    install(profile, endpoint, requests, None, sandbox).await
+}
+
+pub(super) async fn install_collection(
+    profile: &IdentityProfile,
+    endpoint: &dhttp::Endpoint,
+    requests: &[(String, String, String)],
+    expected: &[&str],
+    sandbox: &Arc<RwLock<Sandbox>>,
+) -> Result<Value> {
+    install(profile, endpoint, requests, Some(expected), sandbox).await
+}
+
+async fn install(
+    profile: &IdentityProfile,
+    endpoint: &dhttp::Endpoint,
+    requests: &[(String, String, String)],
+    collection: Option<&[&str]>,
+    sandbox: &Arc<RwLock<Sandbox>>,
+) -> Result<Value> {
     if requests.is_empty() || requests.len() > 100 {
         return Err(Error::BadRequest(
             "installation requires 1 to 100 roots".into(),
@@ -300,7 +324,9 @@ pub(super) async fn install_store_packages(
     }
     // Match the published offline fast path for both forms of a single
     // target. Never promote one root before a larger batch can commit.
-    if let [request] = requests {
+    if let [request] = requests
+        && collection.is_none_or(<[_]>::is_empty)
+    {
         let profile = profile.clone();
         let sandbox = sandbox.clone();
         let request = request.clone();
@@ -317,6 +343,20 @@ pub(super) async fn install_store_packages(
         move || Baseline::read(&profile)
     })
     .await??;
+    // A collection upgrade uses only the selected releases and the installed
+    // snapshot. Never enter first-install discovery or repair another package.
+    if let Some(expected) = collection
+        && (!expected.is_empty()
+            || requests.iter().any(|(_, name, _)| {
+                baseline
+                    .installed
+                    .active(name)
+                    .is_some_and(|old| targets[name].parsed() > old.version.parsed())
+            }))
+    {
+        let resources = updates::prepare(endpoint, &mut baseline, requests, expected).await?;
+        return publish(profile, sandbox, baseline, resources).await;
+    }
     // Check files only for dependencies selected by this request. No file
     // handles or runtime instances survive a store request.
     let reusable = async |entry: &Registration| {
@@ -502,6 +542,15 @@ pub(super) async fn install_store_packages(
         }
     }
     baseline.validate(&resources)?;
+    publish(profile, sandbox, baseline, resources).await
+}
+
+async fn publish(
+    profile: &IdentityProfile,
+    sandbox: &Arc<RwLock<Sandbox>>,
+    baseline: Baseline,
+    mut resources: Vec<Release>,
+) -> Result<Value> {
     let runtime = sandbox.read().unwrap().runtime.clone();
     let profile = profile.clone();
     let sandbox = sandbox.clone();

@@ -181,7 +181,7 @@ pub(crate) fn pkg_management_router(
     endpoint: dhttp::Endpoint,
     sandbox: Arc<RwLock<Sandbox>>,
 ) -> axum::Router {
-    use axum::routing::{delete, get, post};
+    use axum::routing::{get, post};
     let handler = move |request: http::Request<axum::body::Body>| {
         let (profile, endpoint, sandbox) = (profile.clone(), endpoint.clone(), sandbox.clone());
         async move {
@@ -213,7 +213,12 @@ pub(crate) fn pkg_management_router(
     axum::Router::new()
         .route("/std/sys/pkg/list", get(handler.clone()))
         .route("/std/sys/pkg/install", post(handler.clone()))
-        .route("/std/sys/pkg", delete(handler.clone()))
+        .route(
+            "/std/sys/pkg",
+            get(handler.clone())
+                .post(handler.clone())
+                .delete(handler.clone()),
+        )
         .route("/std/sys/pkg/{*name}", get(handler.clone()).delete(handler))
 }
 
@@ -236,11 +241,22 @@ async fn pkg_management_request(
         .filter(|name| !matches!(*name, "list" | "install"))
         .map(str::to_owned);
     let installing = method == Method::POST;
+    let collection = path == "/std/sys/pkg";
+    let visitor = request
+        .extensions()
+        .get::<access_control::Visitor>()
+        .cloned();
+    let from_lib = request
+        .extensions()
+        .get::<Arc<crate::sandbox::Lib>>()
+        .is_some();
+    let updates =
+        collection && method == Method::GET && request.uri().query() == Some("upgradable=true");
     let batch_remove = method == Method::DELETE && id.is_none();
     let reads_json = installing || batch_remove;
     let all_versions =
         method == Method::GET && id.is_some() && request.uri().query() == Some("versions=all");
-    if request.uri().query().is_some() && !all_versions {
+    if request.uri().query().is_some() && !all_versions && !updates {
         return Err(Error::BadRequest("unexpected package query".into()));
     }
     if let Some(id) = &id {
@@ -251,7 +267,7 @@ async fn pkg_management_request(
             ));
         }
     }
-    if installing && sandbox.read().unwrap().tasks.is_closed() {
+    if (installing || updates) && sandbox.read().unwrap().tasks.is_closed() {
         return Err(Error::Denied);
     }
     let expected_id = request.headers().get("expected-package-id").cloned();
@@ -261,11 +277,7 @@ async fn pkg_management_request(
         ));
     }
     if batch_remove {
-        if request
-            .extensions()
-            .get::<Arc<crate::sandbox::Lib>>()
-            .is_some()
-        {
+        if from_lib {
             return Err(Error::Denied);
         }
         crate::routes::require_owner(&endpoint, request.extensions().get())?;
@@ -275,6 +287,10 @@ async fn pkg_management_request(
         Ok(body) => body,
         Err(response) => return Ok(response),
     };
+    if updates {
+        let rows = store::updates::list(&profile, &endpoint, &sandbox).await?;
+        return Ok(axum::Json(rows).into_response());
+    }
     if installing {
         let input: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|_| Error::BadRequest("invalid store installation JSON".into()))?;
@@ -289,12 +305,37 @@ async fn pkg_management_request(
         } else {
             std::slice::from_ref(&input)
         };
+        let upgrade = collection && items.iter().any(|item| item.get("from_version").is_some());
+        let expected = if upgrade {
+            items
+                .iter()
+                .map(|item| {
+                    item["from_version"]
+                        .as_str()
+                        .filter(|v| release_version(v))
+                        .ok_or_else(|| Error::BadRequest("invalid or missing from_version".into()))
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         let roots = items
             .iter()
-            .map(releases::install_target)
+            .map(|value| releases::install_target(value, upgrade))
             .collect::<Result<Vec<_>>>()?;
-        let mut results =
-            store::install_store_packages(&profile, &endpoint, &roots, &sandbox).await?;
+        // Replacing a confirmed default can also remove its old resources.
+        // A delegated installation permission alone cannot authorize removal.
+        if upgrade {
+            if from_lib {
+                return Err(Error::Denied);
+            }
+            crate::routes::require_owner(&endpoint, visitor.as_ref())?;
+        }
+        let mut results = if collection {
+            store::install_collection(&profile, &endpoint, &roots, &expected, &sandbox).await?
+        } else {
+            store::install_store_packages(&profile, &endpoint, &roots, &sandbox).await?
+        };
         let body = if batch {
             serde_json::json!({"packages":results})
         } else {

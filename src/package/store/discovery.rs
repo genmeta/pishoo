@@ -84,7 +84,7 @@ pub(super) struct Candidate {
     pub(super) author: String,
     pub(super) version: Version,
     digest: String,
-    dependencies: Vec<DependencyEdge>,
+    pub(super) dependencies: Vec<DependencyEdge>,
 }
 
 impl Candidate {
@@ -153,12 +153,20 @@ impl Candidate {
     }
 }
 
-async fn history(endpoint: &dhttp::Endpoint, name: &str, author: &str) -> Result<Vec<Candidate>> {
+pub(super) async fn history(
+    endpoint: &dhttp::Endpoint,
+    name: &str,
+    author: &str,
+    newer_than: Option<&Version>,
+) -> Result<Vec<Candidate>> {
     package::valid_id(&format!("{author}/{name}"))?;
     let mut versions = BTreeMap::new();
     for n in 1.. {
         let path = format!("/store/v1/packages/{author}/{name}/versions?page={n}&page_size={PAGE}");
-        let result = page(endpoint, &path, n).await?;
+        let result = match page(endpoint, &path, n).await {
+            Err(Error::RouteNotFound) if n == 1 && newer_than.is_some() => return Ok(vec![]),
+            result => result?,
+        };
         let rows = result["versions"]
             .as_array()
             .filter(|rows| rows.len() <= PAGE)
@@ -166,7 +174,19 @@ async fn history(endpoint: &dhttp::Endpoint, name: &str, author: &str) -> Result
         if (n - 1) * PAGE + rows.len() > MAX_ROWS {
             return Err(invalid());
         }
+        let mut finished = rows.len() < PAGE;
         for row in rows {
+            if let Some(current) = newer_than {
+                let version = package::release(text(row, "version")?).ok_or_else(invalid)?;
+                if version <= *current {
+                    // The Registry orders history by descending numeric version.
+                    finished = true;
+                    continue;
+                }
+                if row.get("signature").is_some_and(Value::is_null) {
+                    continue;
+                }
+            }
             if let Some(candidate) = Candidate::read(row, name, author)?
                 && versions
                     .insert(candidate.version.clone(), candidate)
@@ -175,7 +195,7 @@ async fn history(endpoint: &dhttp::Endpoint, name: &str, author: &str) -> Result
                 return Err(invalid());
             }
         }
-        if rows.len() < PAGE {
+        if finished {
             break;
         }
     }
@@ -299,7 +319,7 @@ pub(super) async fn plan(
                 };
                 let versions = match author {
                     None => vec![],
-                    Some(author) => history(endpoint, &name, &author).await?,
+                    Some(author) => history(endpoint, &name, &author, None).await?,
                 };
                 solver.histories.insert(name, versions);
             }

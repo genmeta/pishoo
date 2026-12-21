@@ -67,7 +67,11 @@ fn retired_wit_requires_a_compatible_release_after_host_upgrade() {
 #[path = "workspace_transition.rs"]
 mod workspace_transition;
 
+#[path = "independent_updates.rs"]
+mod independent_updates;
+
 enum StoreScenario {
+    Independent,
     Update,
     UnsupportedImport,
     RetiredWit,
@@ -183,7 +187,9 @@ async fn exercise_store_install(scenario: StoreScenario) {
         ],
         _ => &[],
     };
-    if archives.is_empty() {
+    if matches!(scenario, StoreScenario::Independent) {
+        independent_updates::fixtures(&mut files);
+    } else if archives.is_empty() {
         build_store_fixtures(&mut files, &scenario);
     } else {
         files = released::store_files(archives);
@@ -216,6 +222,17 @@ async fn exercise_store_install(scenario: StoreScenario) {
         dhttp_identity::identity::extract_dhttp_subject_key_identifier(authority.certificates())
             .unwrap();
     let owner = access_control::SubjectId::parse(ski.owner_hash().as_str()).unwrap();
+    if matches!(scenario, StoreScenario::Independent) {
+        independent_updates::exercise(
+            &profile,
+            &sandbox,
+            management,
+            access_control::Visitor::new(client.name().unwrap(), owner),
+            requests,
+        )
+        .await;
+        return;
+    }
     if matches!(scenario, StoreScenario::RetiredWit) {
         retired_wit_upgrade(
             &profile,
