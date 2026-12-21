@@ -219,7 +219,7 @@ fn endpoint() -> dhttp::Endpoint {
         .unwrap(),
     )
 }
-fn request(method: Method, path: &str, body: AxumBody) -> Request<AxumBody> {
+pub(super) fn request(method: Method, path: &str, body: AxumBody) -> Request<AxumBody> {
     let mut request = Request::builder()
         .method(method)
         .uri(path)
@@ -657,48 +657,65 @@ async fn another_authors_same_name_install_preserves_legacy_data_before_store_re
     );
 }
 
+fn package_router(profile: &IdentityProfile) -> axum::Router {
+    let sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    pkg_management_router(
+        &mut Default::default(),
+        profile.clone(),
+        endpoint(),
+        Arc::new(RwLock::new(sandbox)),
+    )
+}
+
+async fn checked(
+    router: &axum::Router,
+    req: Request<AxumBody>,
+    expected: u16,
+) -> (http::HeaderMap, Value) {
+    let (parts, body) = router.clone().oneshot(req).await.unwrap().into_parts();
+    let data = axum::body::to_bytes(body, 1024).await.unwrap();
+    assert_eq!(parts.status, expected, "{data:?}");
+    (parts.headers, serde_json::from_slice(&data).unwrap())
+}
+
 #[tokio::test]
 async fn package_list_reports_the_host_version_without_a_capability_header() {
     let root = tempfile::tempdir().unwrap();
-    let profile = profile(root.path());
-    let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
-        WasmRuntime::new().unwrap(),
-    ))));
-    let router = pkg_management_router(&mut Default::default(), profile, endpoint(), sandbox);
+    let router = package_router(&profile(root.path()));
+    const HOST: &str = env!("CARGO_PKG_VERSION");
     for (selector, status) in [
         (None, 200),
+        (Some("*"), 200),
+        (Some(HOST), 200),
+        (Some(concat!("=", env!("CARGO_PKG_VERSION"))), 200),
+        (Some(concat!("^", env!("CARGO_PKG_VERSION"))), 200),
+        (Some(concat!("~", env!("CARGO_PKG_VERSION"))), 200),
+        (Some(concat!(">=0, <=", env!("CARGO_PKG_VERSION"))), 200),
+        (Some(concat!(">", env!("CARGO_PKG_VERSION"))), 406),
+        (Some("<0.0.0"), 406),
         (Some("v1"), 400),
         (Some("v2, v1"), 400),
         (Some("v2"), 400),
+        (Some("v1, >=999"), 400),
+        (Some("1 || 2"), 400),
+        (Some(""), 400),
     ] {
         let mut req = request(Method::GET, "/std/sys/pkg/list", AxumBody::empty());
         if let Some(value) = selector {
             req.headers_mut()
                 .insert("accept-version", value.parse().unwrap());
         }
-        let response = router.clone().oneshot(req).await.unwrap();
-        assert_eq!(response.status(), status, "{selector:?}");
-        let headers = response.headers();
-        assert_eq!(
-            headers["server"],
-            concat!("pishoo/", env!("CARGO_PKG_VERSION"))
-        );
-        assert!(!headers.contains_key("pishoo-capabilities"));
-        assert!(!headers.contains_key("version"));
-        assert!(!headers.contains_key("supported-version"));
-        assert!(!headers.contains_key("supported-versions"));
-        assert_eq!(
-            headers.get("pishoo-version").map(|v| v.to_str().unwrap()),
-            (cfg!(feature = "compat-wire") && selector.is_none())
-                .then_some(env!("CARGO_PKG_VERSION"))
-        );
+        let (headers, body) = checked(&router, req, status).await;
+        assert_eq!(headers["server"], format!("pishoo/{HOST}"));
+        for field in ["version", "pishoo-capabilities", "supported-versions"] {
+            assert!(!headers.contains_key(field), "{selector:?} {field}");
+        }
+        let legacy = cfg!(feature = "compat-wire") && selector.is_none();
+        let value = |key: &str| headers.get(key).map(|v| v.to_str().unwrap());
+        assert_eq!(value("pishoo-version"), legacy.then_some(HOST));
+        assert_eq!(value("supported-version"), (status == 406).then_some(HOST));
         if status == 200 {
-            assert_eq!(
-                axum::body::to_bytes(response.into_body(), 16)
-                    .await
-                    .unwrap(),
-                "[]"
-            );
+            assert_eq!(body, serde_json::json!([]));
         }
     }
 }
@@ -706,44 +723,7 @@ async fn package_list_reports_the_host_version_without_a_capability_header() {
 #[tokio::test]
 async fn native_requests_check_the_running_host_before_reading_a_write_body() {
     let root = tempfile::tempdir().unwrap();
-    let profile = profile(root.path());
-    let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
-        WasmRuntime::new().unwrap(),
-    ))));
-    let router = pkg_management_router(&mut Default::default(), profile, endpoint(), sandbox);
-    for (raw, status) in [
-        ("*", 200),
-        (env!("CARGO_PKG_VERSION"), 200),
-        (concat!("=", env!("CARGO_PKG_VERSION")), 200),
-        (concat!("^", env!("CARGO_PKG_VERSION")), 200),
-        (concat!("~", env!("CARGO_PKG_VERSION")), 200),
-        (concat!(">=0, <=", env!("CARGO_PKG_VERSION")), 200),
-        (concat!(">", env!("CARGO_PKG_VERSION")), 406),
-        ("<0.0.0", 406),
-        ("v1, >=999", 400),
-        ("1 || 2", 400),
-        ("", 400),
-    ] {
-        let mut req = request(Method::GET, "/std/sys/pkg/list", AxumBody::empty());
-        req.headers_mut()
-            .insert("accept-version", raw.parse().unwrap());
-        let response = router.clone().oneshot(req).await.unwrap();
-        assert_eq!(response.status(), status, "{raw}");
-        let headers = response.headers();
-        assert_eq!(
-            headers["server"],
-            concat!("pishoo/", env!("CARGO_PKG_VERSION"))
-        );
-        assert!(!headers.contains_key("version"));
-        assert!(!headers.contains_key("pishoo-version"));
-        assert_eq!(
-            headers
-                .get("supported-version")
-                .map(|v| v.to_str().unwrap()),
-            (status == 406).then_some(env!("CARGO_PKG_VERSION"))
-        );
-        assert!(!headers.contains_key("pishoo-capabilities"));
-    }
+    let router = package_router(&profile(root.path()));
     for fields in [
         &[("accept-version", "v1")][..],
         &[("accept-version", "*"), ("accept-version", "<0.0.0")],
@@ -753,13 +733,8 @@ async fn native_requests_check_the_running_host_before_reading_a_write_body() {
         for &(key, value) in fields {
             req.headers_mut().append(key, value.parse().unwrap());
         }
-        let response = router.clone().oneshot(req).await.unwrap();
-        assert_eq!(response.status(), 400);
-        let data = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
         assert_eq!(
-            serde_json::from_slice::<Value>(&data).unwrap()["error"],
+            checked(&router, req, 400).await.1["error"],
             "invalid_host_version"
         );
     }
@@ -770,13 +745,8 @@ async fn native_requests_check_the_running_host_before_reading_a_write_body() {
         let mut req = request(method, path, AxumBody::from("not json"));
         req.headers_mut()
             .insert("accept-version", "<0.0.0".parse().unwrap());
-        let response = router.clone().oneshot(req).await.unwrap();
-        assert_eq!(response.status(), 406);
-        let data = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
         assert_eq!(
-            serde_json::from_slice::<Value>(&data).unwrap()["error"],
+            checked(&router, req, 406).await.1["error"],
             "host_version_unavailable"
         );
     }
@@ -784,32 +754,16 @@ async fn native_requests_check_the_running_host_before_reading_a_write_body() {
 
 #[tokio::test]
 async fn collection_reads_are_snapshot_only_and_replacement_requires_an_owner() {
+    use serde_json::json;
     let root = tempfile::tempdir().unwrap();
     let profile = profile(root.path());
-    let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
-        WasmRuntime::new().unwrap(),
-    ))));
-    let router = pkg_management_router(
-        &mut Default::default(),
-        profile.clone(),
-        endpoint(),
-        sandbox,
-    );
+    let router = package_router(&profile);
     let before = registry::release_snapshot(&profile).unwrap();
+    let get = |path| request(Method::GET, path, AxumBody::empty());
     for path in ["/std/sys/pkg", "/std/sys/pkg?upgradable=true"] {
-        let response = router
-            .clone()
-            .oneshot(request(Method::GET, path, AxumBody::empty()))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        assert_eq!(response.headers()["cache-control"], "no-store");
-        assert_eq!(
-            axum::body::to_bytes(response.into_body(), 100)
-                .await
-                .unwrap(),
-            "[]"
-        );
+        let (headers, body) = checked(&router, get(path), 200).await;
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(body, json!([]));
     }
     for path in [
         "/std/sys/pkg?upgradable=true&upgradable=true",
@@ -817,53 +771,27 @@ async fn collection_reads_are_snapshot_only_and_replacement_requires_an_owner() 
         "/std/sys/pkg/foo?upgradable=true",
         "/std/sys/pkg?upgradable=false",
     ] {
-        assert_eq!(
-            router
-                .clone()
-                .oneshot(request(Method::GET, path, AxumBody::empty()))
-                .await
-                .unwrap()
-                .status(),
-            400
-        );
+        checked(&router, get(path), 400).await;
     }
-    let upgrade = serde_json::json!({"name":"message","version":"2.0.0","from_version":"1.0.0"});
-    let mut unauthorized = request(
-        Method::POST,
-        "/std/sys/pkg",
-        AxumBody::from(upgrade.to_string()),
-    );
+    let upgrade = json!({"name":"message","version":"2.0.0","from_version":"1.0.0"});
+    let post = |path, body: &Value| request(Method::POST, path, body.to_string().into());
+    let mut unauthorized = post("/std/sys/pkg", &upgrade);
     unauthorized
         .extensions_mut()
         .remove::<access_control::Visitor>();
-    assert_eq!(
-        router.clone().oneshot(unauthorized).await.unwrap().status(),
-        403
-    );
+    checked(&router, unauthorized, 403).await;
     for (path, invalid) in [
         ("/std/sys/pkg/install", upgrade.clone()),
         (
             "/std/sys/pkg",
-            serde_json::json!({"packages":[upgrade,{"name":"group","version":"2.0.0"}]}),
+            json!({"packages":[upgrade,{"name":"group","version":"2.0.0"}]}),
         ),
         (
             "/std/sys/pkg",
-            serde_json::json!({"name":"group","version":"2.0.0","from_version":null}),
+            json!({"name":"group","version":"2.0.0","from_version":null}),
         ),
     ] {
-        assert_eq!(
-            router
-                .clone()
-                .oneshot(request(
-                    Method::POST,
-                    path,
-                    AxumBody::from(invalid.to_string())
-                ))
-                .await
-                .unwrap()
-                .status(),
-            400
-        );
+        checked(&router, post(path, &invalid), 400).await;
     }
     assert_eq!(before, registry::release_snapshot(&profile).unwrap());
 }

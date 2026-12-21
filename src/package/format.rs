@@ -43,7 +43,7 @@ pub(super) struct VerifiedPackage {
 
 pub(super) fn read_package_at(bytes: &[u8], at: i64) -> Result<VerifiedPackage> {
     let files = waz_read(bytes).map_err(|error| invalid(&error.to_string()))?;
-    let (mut manifest, openapi) = validate_contents(&files)?;
+    let (mut manifest, openapi) = validate_contents(&files, false)?;
     let author = manifest
         .release
         .author
@@ -63,8 +63,9 @@ pub(super) fn read_package_at(bytes: &[u8], at: i64) -> Result<VerifiedPackage> 
 
 pub(super) fn validate_contents(
     files: &PackageFiles,
+    unsigned_only: bool,
 ) -> Result<(Manifest, Option<oas3::OpenApiV3Spec>)> {
-    let mut manifest = read_manifest(files)?;
+    let mut manifest = read_manifest(files, unsigned_only)?;
     let metadata = &manifest.release;
     let name = metadata.name.as_str();
     if name == "std" {
@@ -151,11 +152,17 @@ fn verify_signature(files: &PackageFiles, publisher: &str) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) fn package_metadata(files: &PackageFiles) -> Result<Value> {
-    Ok(read_manifest(files)?.document())
+    Ok(read_manifest(files, false)?.document())
 }
 
-fn read_manifest(files: &PackageFiles) -> Result<Manifest> {
+fn read_manifest(files: &PackageFiles, unsigned_only: bool) -> Result<Manifest> {
     let manifest = waz_manifest(files).map_err(|error| invalid(&error.to_string()))?;
+    if unsigned_only && manifest.get("signature").is_some() {
+        return Err(super::signing::policy(
+            "unsigned_build_required",
+            http::StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
     waz_layout(files, &manifest).map_err(|error| invalid(&error.to_string()))?;
     archive::validate_manifest(&manifest).map_err(|error| invalid(&error.to_string()))?;
     let package = &manifest["package"];

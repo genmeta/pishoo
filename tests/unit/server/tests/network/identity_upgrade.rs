@@ -14,7 +14,7 @@ use super::*;
 use crate::package::tests::released;
 
 #[path = "identity_upgrade/message_transition.rs"]
-pub(super) mod message_transition;
+mod message_transition;
 #[path = "identity_upgrade/receipts.rs"]
 mod receipts;
 use receipts::{Deliveries, Loss};

@@ -29,9 +29,8 @@ pub(super) fn compile_releases(
 ) -> Result<Prepared> {
     let mut compiled = HashMap::new();
     for release in packages.iter_mut() {
-        if let Some(api) = release.package.openapi.take() {
-            let wasm =
-                super::format::waz_backend(&release.package.files).ok_or_else(expanded_error)?;
+        if let Some(api) = release.openapi.take() {
+            let wasm = super::format::waz_backend(&release.files).ok_or_else(expanded_error)?;
             let id = &release.registration().id;
             compiled.insert(id.clone(), runtime.compile_validated_lib(id, wasm, api)?);
         }
@@ -126,7 +125,7 @@ fn commit(
     }
     for candidate in packages.iter().filter(|r| !r.is_development()) {
         if let Err(error) = signing::check_revocations(
-            &candidate.package.files,
+            &candidate.files,
             &tx,
             candidate.revocation_list.as_deref(),
             chrono::Utc::now().timestamp(),
@@ -197,7 +196,7 @@ fn commit(
             register_routes(&mut routes, id, &component.openapi)?;
         }
 
-        stage.add_archive(metadata, &candidate.package.files)?;
+        stage.add_archive(metadata, &candidate.files)?;
     }
 
     for lib in sandbox.all_libs().filter(|lib| {
@@ -653,7 +652,12 @@ impl<'a> InstallStage<'a> {
                 slot.app = Some(Arc::new(directory));
                 slot.app_description = metadata.display.description.clone();
             }
-            next.put(id, version, &definitions.defaults[package_name(id)], slot);
+            next.put(
+                id,
+                version,
+                definitions.default_version(package_name(id)),
+                slot,
+            );
         }
         Ok(next)
     }

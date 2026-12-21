@@ -165,19 +165,7 @@ pub(crate) fn move_identity_resource(
 
 pub(crate) fn valid_id(id: &str) -> Result<()> {
     let name = package_name(id);
-    if matches!(name, "list" | "install")
-        || name.len() > 63
-        || !name.split('/').all(|segment| {
-            segment.len() <= 63
-                && segment
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_lowercase)
-                && segment
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-    {
+    if matches!(name, "list" | "install") || !jade_waz::valid_package_name(name) {
         return Err(Error::BadRequest("invalid Lib id".into()));
     }
     Ok(())

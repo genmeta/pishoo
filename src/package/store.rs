@@ -1,6 +1,7 @@
 //! Pinned online publishing proof and per-request trusted Lib installation.
 
 use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -56,7 +57,7 @@ async fn resolve_author(
     endpoint: &dhttp::Endpoint,
     name: &str,
     version: &str,
-    resolved: &mut std::collections::HashMap<(String, String), Resolution>,
+    resolved: &mut HashMap<(String, String), Resolution>,
 ) -> Result<String> {
     let key = (name.to_owned(), version.to_owned());
     if let Some(resolution) = resolved.get(&key) {
@@ -100,17 +101,12 @@ async fn resolve_author(
     Ok(author)
 }
 
-// Keep the trust decision separate from manifest fields. Only a verified
-// store package can enter the store constructor; deploy admits unsigned inputs.
-pub(super) struct Archive {
+// The store constructor requires a verified package. Only the verifier
+// populates the registration's publisher subject and signer fingerprint.
+pub(super) struct Release {
     pub(super) files: super::PackageFiles,
     pub(super) manifest: super::format::Manifest,
     pub(super) openapi: Option<oas3::OpenApiV3Spec>,
-}
-
-pub(super) struct Release {
-    pub(super) package: Archive,
-    development: bool,
     pub(super) revocation_list: Option<String>,
     previous: Option<Registration>,
     // Explicit roots keep their request order, even when reached first as dependencies.
@@ -126,12 +122,9 @@ impl Release {
         request_index: Option<usize>,
     ) -> Self {
         Self {
-            package: Archive {
-                files: package.files,
-                manifest: package.manifest,
-                openapi: package.openapi,
-            },
-            development: false,
+            files: package.files,
+            manifest: package.manifest,
+            openapi: package.openapi,
             revocation_list: proof
                 .get("revocation_list")
                 .and_then(Value::as_str)
@@ -142,10 +135,16 @@ impl Release {
         }
     }
 
-    pub(super) fn development(package: Archive, root: bool) -> Self {
+    pub(super) fn development(
+        files: super::PackageFiles,
+        manifest: super::format::Manifest,
+        openapi: Option<oas3::OpenApiV3Spec>,
+        root: bool,
+    ) -> Self {
         Self {
-            package,
-            development: true,
+            files,
+            manifest,
+            openapi,
             revocation_list: None,
             previous: None,
             request_index: root.then_some(0),
@@ -154,11 +153,11 @@ impl Release {
     }
 
     pub(super) fn is_development(&self) -> bool {
-        self.development
+        self.registration().is_development()
     }
 
     pub(super) fn registration(&self) -> &Registration {
-        &self.package.manifest.release
+        &self.manifest.release
     }
 
     pub(super) fn bind_previous(
@@ -251,7 +250,7 @@ pub(crate) async fn install_store_package(
     sandbox: &Arc<RwLock<Sandbox>>,
 ) -> Result<Value> {
     let request = (publisher.to_owned(), name.to_owned(), version.to_owned());
-    let result = install_store_packages(profile, endpoint, &[request], sandbox).await?;
+    let result = install_store_packages(profile, endpoint, &[request], None, sandbox).await?;
     Ok(result[0].clone())
 }
 
@@ -313,27 +312,10 @@ pub(super) async fn install_store_packages(
     profile: &IdentityProfile,
     endpoint: &dhttp::Endpoint,
     requests: &[(String, String, String)],
+    collection: Option<&[&str]>,
     sandbox: &Arc<RwLock<Sandbox>>,
 ) -> Result<Value> {
-    install(profile, endpoint, requests, None, sandbox, Vec::new()).await
-}
-
-pub(super) async fn install_collection(
-    profile: &IdentityProfile,
-    endpoint: &dhttp::Endpoint,
-    requests: &[(String, String, String)],
-    expected: &[&str],
-    sandbox: &Arc<RwLock<Sandbox>>,
-) -> Result<Value> {
-    install(
-        profile,
-        endpoint,
-        requests,
-        Some(expected),
-        sandbox,
-        Vec::new(),
-    )
-    .await
+    install(profile, endpoint, requests, collection, sandbox, Vec::new()).await
 }
 
 pub(super) async fn deploy(
@@ -342,24 +324,29 @@ pub(super) async fn deploy(
     sandbox: &Arc<RwLock<Sandbox>>,
     local: Vec<Release>,
 ) -> Result<()> {
-    let requests = local
-        .iter()
-        .map(|input| {
-            let row = input.registration();
-            (
-                row.author.clone().expect("validated WAZ author"),
-                row.name.clone(),
-                row.version.as_str().to_owned(),
-            )
-        })
-        .collect::<Vec<_>>();
-    install(profile, endpoint, &requests, None, sandbox, local)
+    install(profile, endpoint, &[], None, sandbox, local)
         .await
         .map(|_| ())
         .map_err(|error| match error {
             Error::RouteNotFound => super::conflict("dependency_unavailable"),
             other => other,
         })
+}
+
+// A repair and a newly resolved dependency share a single download per name.
+fn select_download(
+    selected: &mut HashMap<String, String>,
+    name: &str,
+    version: &str,
+) -> Result<()> {
+    if selected
+        .entry(name.into())
+        .or_insert_with(|| version.to_owned())
+        != version
+    {
+        return Err(super::conflict("dependency_version_conflict"));
+    }
+    Ok(())
 }
 
 async fn install(
@@ -371,12 +358,12 @@ async fn install(
     mut resources: Vec<Release>,
 ) -> Result<Value> {
     let deploying = !resources.is_empty();
-    if requests.is_empty() || requests.len() > 100 {
+    if !(1..=jade_waz::deploy::MAX_PACKAGES).contains(&(requests.len() + resources.len())) {
         return Err(Error::BadRequest(
             "installation requires 1 to 100 roots".into(),
         ));
     }
-    let mut targets = std::collections::BTreeMap::new();
+    let mut targets = BTreeMap::new();
     for (_, name, version) in requests {
         super::valid_id(name)?;
         if targets.contains_key(name.as_str()) {
@@ -390,8 +377,7 @@ async fn install(
     }
     // Match the published offline fast path for both forms of a single
     // target. Never promote one root before a larger batch can commit.
-    if !deploying
-        && let [request] = requests
+    if let [request] = requests
         && collection.is_none_or(<[_]>::is_empty)
     {
         let profile = profile.clone();
@@ -442,13 +428,17 @@ async fn install(
     let installed = &baseline.installed;
     // A supplied local project replaces its previous development version.
     // Resolve all edges against the supplied version, even in cycles.
-    let local = resources
-        .iter()
-        .enumerate()
-        .map(|(index, input)| (input.registration().name.clone(), index))
-        .collect::<std::collections::HashMap<_, _>>();
-    for index in local.values() {
-        installed.check_deploy(resources[*index].registration())?;
+    let mut local = HashMap::new();
+    let mut pending = Vec::with_capacity(requests.len() + resources.len());
+    for (index, package) in resources.iter().enumerate() {
+        let row = package.registration();
+        installed.check_deploy(row)?;
+        local.insert(row.name.clone(), index);
+        let author = row
+            .author
+            .clone()
+            .ok_or_else(|| Error::InvalidComponent("missing author".into()))?;
+        pending.push((author, row.name.clone(), row.version.as_str().to_owned()));
     }
     let graph = super::ReleaseGraph::installed(
         installed
@@ -464,9 +454,9 @@ async fn install(
             return Err(other_publisher(name));
         }
     }
-    let mut resolved = std::collections::HashMap::new();
-    let mut roots = std::collections::HashMap::new();
-    let mut pending = Vec::with_capacity(requests.len());
+    let mut resolved = HashMap::new();
+    let mut roots = HashMap::new();
+    let mut selected_versions = HashMap::new();
     for (index, (author, name, version)) in requests.iter().enumerate() {
         let author = if author.is_empty() {
             resolve_author(endpoint, name, version, &mut resolved).await?
@@ -476,17 +466,14 @@ async fn install(
         let id = format!("{author}/{name}");
         super::valid_id(&id)?;
         roots.insert((id, version.clone()), index);
+        selected_versions.insert(name.clone(), version.clone());
         pending.push((author, name.clone(), version.clone()));
     }
     pending.reverse();
-    let mut selected_versions = requests
-        .iter()
-        .map(|(_, name, version)| (name.clone(), version.clone()))
-        .collect::<std::collections::HashMap<_, _>>();
-    let mut visited = std::collections::BTreeSet::new();
+    let mut visited = BTreeSet::new();
     let mut missing = Vec::new();
-    let mut planned = std::collections::BTreeMap::new();
-    let mut verified = std::collections::BTreeMap::new();
+    let mut planned = BTreeMap::new();
+    let mut verified = BTreeMap::new();
     while !pending.is_empty() || !missing.is_empty() {
         if pending.is_empty() {
             // Collect constraints from every explicit root before choosing new releases.
@@ -515,14 +502,8 @@ async fn install(
             continue;
         }
         let dependencies = if let Some(index) = local.get(&name) {
-            let supplied = resources[*index].registration();
-            if supplied.id != id {
-                return Err(other_publisher(&name));
-            }
-            if supplied.version.as_str() != version {
-                return Err(super::conflict("dependency_version_conflict"));
-            }
-            &supplied.dependencies
+            // Local packages were validated and queued directly from their manifests.
+            &resources[*index].registration().dependencies
         } else if request_index.is_none()
             && let Some(entry) = installed
                 .get(&name, &version)
@@ -545,13 +526,7 @@ async fn install(
                     return Err(super::conflict("dependency_version_conflict"));
                 }
             }
-            if selected_versions
-                .entry(name.clone())
-                .or_insert_with(|| version.clone())
-                != &version
-            {
-                return Err(super::conflict("dependency_version_conflict"));
-            }
+            select_download(&mut selected_versions, &name, &version)?;
             if installed
                 .get(&name, &version)
                 .is_some_and(Registration::is_deployed_waz)
@@ -646,14 +621,8 @@ async fn install(
                 continue;
             }
             let version = resolve_requirement(dep, targets.get(name), installed)?;
-            if !installed.is_some_and(|v| v.as_str() == version)
-                && selected_versions
-                    .entry(name.to_owned())
-                    .or_insert_with(|| version.to_owned())
-                    .as_str()
-                    != version
-            {
-                return Err(super::conflict("dependency_version_conflict"));
+            if installed.is_none_or(|v| v.as_str() != version) {
+                select_download(&mut selected_versions, name, &version)?;
             }
             let known = dep
                 .author
@@ -693,7 +662,7 @@ async fn publish(
     tokio::task::spawn_blocking(move || {
         let compiled = super::install::compile_releases(&runtime, &profile, &mut resources)?;
         // Build the complete response before switching durable/runtime state.
-        let mut result = std::collections::BTreeMap::new();
+        let mut result = BTreeMap::new();
         for release in &resources {
             if !release.is_development()
                 && let Some(index) = release.request_index
@@ -704,7 +673,7 @@ async fn publish(
                     .map(|lib| &lib.openapi);
                 result.insert(
                     index,
-                    super::release_response(release.package.manifest.document(), api)?,
+                    super::release_response(release.manifest.document(), api)?,
                 );
             }
         }

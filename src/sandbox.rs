@@ -411,7 +411,12 @@ impl Sandbox {
             if slot.errors.contains_key("lib") && standard_author(id) {
                 slot.standard_paths = self.standard_paths(&root, id, version);
             }
-            next.put(id, version, &registrations.defaults[package_name(id)], slot);
+            next.put(
+                id,
+                version,
+                registrations.default_version(package_name(id)),
+                slot,
+            );
         }
         Ok(next)
     }

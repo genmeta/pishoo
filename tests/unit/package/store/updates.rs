@@ -21,11 +21,10 @@ fn lib(name: &str, version: &str, dependencies: &[(&str, &str)]) -> Registration
 fn installed(mut releases: Vec<Registration>) -> Catalog {
     let defaults = releases
         .iter()
-        .map(|r| (r.name.clone(), r.version.as_str().to_string()))
+        .map(|r| (r.name.clone(), (r.version.as_str().to_string(), None)))
         .collect();
     releases.sort_by(|a, b| (&a.name, a.version.as_str()).cmp(&(&b.name, b.version.as_str())));
     Catalog {
-        overridden: BTreeMap::new(),
         defaults,
         releases: releases
             .into_iter()
@@ -73,7 +72,7 @@ fn a_bridge_release_unlocks_both_callers_without_changing_them() {
     assert!(plan(&second, &[&g]).is_ok());
     assert!(plan(&second, &[&w]).is_ok());
     assert!(plan(&second, &[&next]).is_err());
-    assert_eq!(second.defaults["group"], "0.1.5");
+    assert_eq!(second.default_version("group"), "0.1.5");
 }
 
 #[test]

@@ -134,7 +134,7 @@ fn real_signed_zip_packages_use_the_native_reader() {
     for path in std::env::split_paths(&paths) {
         let bytes = std::fs::read(&path).unwrap();
         let files = waz_read(&bytes).unwrap();
-        let (manifest, api) = validate_contents(&files).unwrap();
+        let (manifest, api) = validate_contents(&files, false).unwrap();
         let metadata = manifest.document();
         crate::package::signing::test_support::verify_published_chain(
             &files,

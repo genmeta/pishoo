@@ -2,19 +2,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use serde_json::{Value, json};
 
+use super::install_fixture_packages as install_packages;
 use super::*;
-pub(crate) fn install_packages(
-    profile: &IdentityProfile,
-    packages: &[(String, Vec<u8>)],
-    sandbox: &mut Sandbox,
-) -> crate::Result<()> {
-    let verified = packages
-        .iter()
-        .cloned()
-        .map(super::packages::with_proof)
-        .collect::<Vec<_>>();
-    crate::package::install::install_packages(profile, &verified, sandbox)
-}
 
 pub(super) fn release(
     name: &str,
@@ -565,7 +554,7 @@ async fn same_version_promotes_only_after_a_confirmed_write_and_skips_repeated_w
     .unwrap();
     assert_eq!(request().await.unwrap(), promoted);
     let single = [(String::new(), "workspace".into(), "1.0.0".into())];
-    let batch = store::install_store_packages(&profile, &endpoint, &single, &sandbox)
+    let batch = store::install_store_packages(&profile, &endpoint, &single, None, &sandbox)
         .await
         .unwrap();
     assert_eq!(batch, json!([promoted]));
@@ -605,16 +594,7 @@ fn late_download_cannot_restore_a_removed_package_or_overwrite_a_newer_install()
         let error =
             install::install_precompiled(&profile, &pending, compiled, &mut sandbox, &baseline)
                 .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                Error::PackagePolicy {
-                    code: "package_version_conflict",
-                    ..
-                }
-            ),
-            "{error}"
-        );
+        assert_policy(error, "package_version_conflict");
         assert_eq!(facts(&profile), committed);
         assert!(!profile.join("app/workspace.2.0.0").exists());
         match before {
@@ -626,7 +606,7 @@ fn late_download_cannot_restore_a_removed_package_or_overwrite_a_newer_install()
                     b"3.0.0"
                 );
             }
-            None => assert!(!sandbox.app(id).is_some()),
+            None => assert!(sandbox.app(id).is_none()),
         }
     }
 }
@@ -645,19 +625,10 @@ fn reused_dependency_must_still_match_registration_and_runtime_at_commit() {
     std::fs::write(profile.join("lib/profile.wasm.1.0.0"), b"broken").unwrap();
     let error = install::install_precompiled(&profile, &pending, compiled, &mut sandbox, &baseline)
         .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            Error::PackagePolicy {
-                code: "package_load_failed",
-                ..
-            }
-        ),
-        "{error}"
-    );
+    assert_policy(error, "package_load_failed");
     assert_eq!(facts(&profile), current);
     assert!(!profile.join("app/next.1.0.0").exists());
-    assert!(!sandbox.app("alice.dhttp.net/next").is_some());
+    assert!(sandbox.app("alice.dhttp.net/next").is_none());
 }
 
 fn managed_release(name: &str, version: &str) -> store::Release {
@@ -701,28 +672,16 @@ fn unsigned_candidate(candidate: &store::Release) -> store::Release {
         ),
         (
             path,
-            format::waz_backend(&candidate.package.files)
-                .unwrap()
-                .to_vec(),
+            format::waz_backend(&candidate.files).unwrap().to_vec(),
         ),
     ]);
-    let (manifest, openapi) = format::validate_contents(&files).unwrap();
-    store::Release::development(
-        store::Archive {
-            files,
-            manifest,
-            openapi,
-        },
-        true,
-    )
+    let (manifest, openapi) = format::validate_contents(&files, true).unwrap();
+    store::Release::development(files, manifest, openapi, true)
 }
 
 #[test]
 fn unsupported_wit_import_prevents_store_and_development_updates_before_any_migration() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-    crate::setup::initialize_config(&profile).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let (_root, profile, mut sandbox) = test_host();
     let baseline = plan::Baseline::read(&profile).unwrap();
     let mut original = [managed_release("notes", "1.0.0")];
     let compiled = install::compile_releases(&sandbox.runtime, &profile, &mut original).unwrap();
@@ -777,10 +736,7 @@ fn unsupported_wit_import_prevents_store_and_development_updates_before_any_migr
 
 #[test]
 fn managed_preflight_observes_schema_without_creating_a_volume_or_running_the_guest() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-    crate::setup::initialize_config(&profile).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let (_root, profile, mut sandbox) = test_host();
     let mut pending = [managed_release("notes", "1.0.0")];
     let volume = profile.join(".volume/notes");
     let baseline = plan::Baseline::read(&profile).unwrap();
@@ -804,10 +760,7 @@ fn managed_preflight_observes_schema_without_creating_a_volume_or_running_the_gu
 
 #[test]
 fn a_moved_live_database_cannot_be_mistaken_for_an_empty_first_install() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-    crate::setup::initialize_config(&profile).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let (_root, profile, mut sandbox) = test_host();
     let mut batch = [managed_release("notes", "1.0.0")];
     let baseline = plan::Baseline::read(&profile).unwrap();
     let first = install::compile_releases(&sandbox.runtime, &profile, &mut batch).unwrap();
@@ -848,10 +801,7 @@ fn a_moved_live_database_cannot_be_mistaken_for_an_empty_first_install() {
 
 #[test]
 fn managed_preflight_rechecks_schema_and_file_identity_but_tolerates_row_writes() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-    crate::setup::initialize_config(&profile).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let (_root, profile, mut sandbox) = test_host();
     let volume = profile.join(".volume/notes");
     std::fs::create_dir(&volume).unwrap();
     let path = volume.join("database");
@@ -863,24 +813,21 @@ fn managed_preflight_rechecks_schema_and_file_identity_but_tolerates_row_writes(
         let baseline = plan::Baseline::read(&profile).unwrap();
         let mut pending = [managed_release("notes", "1.0.0")];
         let compiled = install::compile_releases(&sandbox.runtime, &profile, &mut pending).unwrap();
+        let execute = |sql| {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap()
+        };
         match action {
-            "version" => rusqlite::Connection::open(&path)
-                .unwrap()
-                .execute_batch("PRAGMA user_version=2;")
-                .unwrap(),
-            "schema" => rusqlite::Connection::open(&path)
-                .unwrap()
-                .execute_batch("ALTER TABLE kept ADD COLUMN extra TEXT;")
-                .unwrap(),
+            "version" => execute("PRAGMA user_version=2;"),
+            "schema" => execute("ALTER TABLE kept ADD COLUMN extra TEXT;"),
             "replace" => {
                 let new = volume.join("copy");
                 std::fs::copy(&path, &new).unwrap();
                 std::fs::rename(new, &path).unwrap();
             }
-            _ => rusqlite::Connection::open(&path)
-                .unwrap()
-                .execute_batch("INSERT INTO kept(v) VALUES(5);")
-                .unwrap(),
+            _ => execute("INSERT INTO kept(v) VALUES(5);"),
         }
         let actual = std::fs::read(&path).unwrap();
         let result =
@@ -904,10 +851,7 @@ fn managed_preflight_rechecks_schema_and_file_identity_but_tolerates_row_writes(
 
 #[test]
 fn corrupt_managed_volume_blocks_both_store_and_development_installation() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-    crate::setup::initialize_config(&profile).unwrap();
-    let sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let (_root, profile, sandbox) = test_host();
     let volume = profile.join(".volume/notes");
     std::fs::create_dir(&volume).unwrap();
     let path = volume.join("database");
@@ -969,7 +913,7 @@ fn independent_cleanup_only_retires_the_unused_confirmed_lib_and_preserves_user_
             .unwrap();
         drop(handle);
         let after = registry::release_snapshot(&profile).unwrap();
-        assert_eq!(after.defaults["notes"], version);
+        assert_eq!(after.default_version("notes"), version);
         assert!(after.get("notes", "0.9.0").is_some());
         assert_eq!(
             after.get("notes", "1.0.0").is_some(),
@@ -995,10 +939,7 @@ fn independent_cleanup_only_retires_the_unused_confirmed_lib_and_preserves_user_
 
 #[test]
 fn signed_v1_dependency_stays_exact_after_install_restart_and_removal_attempt() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-    crate::setup::initialize_config(&profile).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let (root, profile, mut sandbox) = test_host();
     let consumer = release("reader", "1.0.0", true, &[("provider", "1.0.0")]);
     let files = crate::package::read_package(&consumer.1).unwrap();
     let manifest: Value = serde_json::from_slice(&files["manifest.json"]).unwrap();

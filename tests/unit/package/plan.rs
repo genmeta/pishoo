@@ -132,9 +132,8 @@ fn recheck_distinguishes_rebound_publishers_and_dependencies_from_root_promotion
     let catalog = |mut releases: Vec<InstalledRelease>| {
         releases.sort_by(|a, b| a.release.name.cmp(&b.release.name));
         Catalog {
-            overridden: BTreeMap::new(),
             releases,
-            defaults: BTreeMap::from([("provider".into(), "0.3.9".into())]),
+            defaults: BTreeMap::from([("provider".into(), ("0.3.9".into(), None))]),
         }
     };
     let original = installed(package("provider", "0.3.9", &[]));
@@ -175,8 +174,7 @@ fn recheck_distinguishes_rebound_publishers_and_dependencies_from_root_promotion
 fn recheck_detects_a_default_change_even_without_any_row_change() {
     let entries = [package("b", "0.3.10", &[]), package("b", "0.3.9", &[])];
     let snapshot = |v: &str| Catalog {
-        overridden: BTreeMap::new(),
-        defaults: BTreeMap::from([("b".into(), v.into())]),
+        defaults: BTreeMap::from([("b".into(), (v.into(), None))]),
         releases: entries.iter().cloned().map(installed).collect(),
     };
     let baseline = Baseline {

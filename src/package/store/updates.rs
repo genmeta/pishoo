@@ -13,13 +13,13 @@ use crate::{
     package::{self, ReleaseGraph, Sandbox, conflict, install, registry::Catalog},
 };
 
-fn check_target(
-    catalog: &Catalog,
+fn check_target<'a>(
+    catalog: &'a Catalog,
     author: &str,
     name: &str,
     version: &str,
     expected: Option<&str>,
-) -> Result<()> {
+) -> Result<&'a Registration> {
     let old = catalog
         .active(name)
         .ok_or_else(|| conflict("package_version_conflict"))?;
@@ -33,7 +33,7 @@ fn check_target(
     {
         return Err(conflict("package_version_conflict"));
     }
-    Ok(())
+    Ok(old)
 }
 
 async fn fetch(
@@ -128,14 +128,14 @@ pub(super) async fn prepare(
     expected: &[&str],
 ) -> Result<Vec<Release>> {
     let catalog = &baseline.installed;
-    for (index, (author, name, version)) in requests.iter().enumerate() {
-        check_target(catalog, author, name, version, expected.get(index).copied())?;
+    // Validate the entire batch before the first network request.
+    let mut targets = Vec::with_capacity(requests.len());
+    for (i, (author, name, version)) in requests.iter().enumerate() {
+        let old = check_target(catalog, author, name, version, expected.get(i).copied())?;
+        targets.push((old, version));
     }
-    let mut releases = Vec::new();
-    for (index, (_, name, version)) in requests.iter().enumerate() {
-        let old = catalog
-            .active(name)
-            .ok_or_else(|| conflict("package_version_conflict"))?;
+    let mut releases = Vec::with_capacity(targets.len());
+    for (index, (old, version)) in targets.into_iter().enumerate() {
         let mut release = fetch(endpoint, catalog, old, version, index).await?;
         release.retire_default = !expected.is_empty();
         // A batch cannot make an otherwise blocked single upgrade eligible.
@@ -179,7 +179,7 @@ fn inspect(
     let target = release.registration();
     let db = crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     package::signing::inspect_revocations(
-        &release.package.files,
+        &release.files,
         &db,
         release.revocation_list.as_deref(),
         chrono::Utc::now().timestamp(),
@@ -196,7 +196,7 @@ fn inspect(
             }
         }
         let mut routes = BTreeMap::new();
-        if let Some(api) = release.package.openapi.as_ref() {
+        if let Some(api) = release.openapi.as_ref() {
             for lib in guard.all_libs().filter(|lib| lib.id != target.id) {
                 install::register_routes(&mut routes, &lib.id, &lib.openapi)?;
             }

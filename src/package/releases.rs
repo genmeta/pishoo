@@ -150,15 +150,10 @@ pub(super) fn install_target(value: &Value, upgrade: bool) -> Result<(String, St
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Batch {
-    packages: Targets,
-}
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Targets {
-    Whole(Vec<String>),
-    Scoped(Vec<Target>),
+#[serde(untagged, deny_unknown_fields)]
+enum Batch {
+    Whole { packages: Vec<String> },
+    Scoped { packages: Vec<Target> },
 }
 
 #[derive(Clone, Deserialize)]
@@ -184,14 +179,15 @@ pub(super) enum Removal {
 pub(super) fn parse(bytes: &[u8]) -> Result<Removal> {
     let invalid = || Error::BadRequest("invalid package removal targets".into());
     let batch: Batch = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    let (targets, scoped) = match batch.packages {
-        Targets::Whole(ids) => (
-            ids.into_iter()
+    let (targets, scoped) = match batch {
+        Batch::Whole { packages } => (
+            packages
+                .into_iter()
                 .map(|id| Target { id, version: None })
                 .collect(),
             false,
         ),
-        Targets::Scoped(items) => (items, true),
+        Batch::Scoped { packages } => (packages, true),
     };
     if !(1..=100).contains(&targets.len()) {
         return Err(invalid());

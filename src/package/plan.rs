@@ -33,10 +33,16 @@ impl Baseline {
         &'a self,
         releases: &'a [super::store::Release],
     ) -> Result<ReleaseGraph<'a>> {
+        let mut proven = BTreeMap::new();
+        let mut replaced = BTreeSet::new();
         for release in releases {
             let new = release.registration();
+            if let Some(old) = release.previous() {
+                proven.insert(old.name.as_str(), old);
+            }
             if release.is_development() {
                 self.installed.check_deploy(new)?;
+                replaced.insert(new.name.as_str());
             } else if self
                 .installed
                 .get(&new.name, new.version.as_str())
@@ -45,16 +51,7 @@ impl Baseline {
                 return Err(super::conflict("package_version_conflict"));
             }
         }
-        let proven = releases
-            .iter()
-            .filter_map(super::store::Release::previous)
-            .map(|r| (r.name.as_str(), r))
-            .collect::<BTreeMap<_, _>>();
-        let replaced = releases
-            .iter()
-            .filter(|r| r.is_development())
-            .map(|r| r.registration().name.as_str())
-            .collect::<BTreeSet<_>>();
+
         validate(
             self.installed
                 .registrations()
@@ -72,8 +69,9 @@ impl Baseline {
         current: &Catalog,
         changes: impl Iterator<Item = &'a str>,
     ) -> Result<()> {
-        let reused = self.reused.iter().map(|(key, _)| key.as_str());
-        for key in changes.chain(reused).collect::<BTreeSet<_>>() {
+        let mut affected: BTreeMap<_, _> = changes.map(|name| (name, false)).collect();
+        affected.extend(self.reused.iter().map(|(name, _)| (name.as_str(), true)));
+        for (key, reused) in affected {
             let before = self.installed.versions(key);
             let after = current.versions(key);
             if let (Some(old), Some(now)) = (before.first(), after.first())
@@ -87,13 +85,10 @@ impl Baseline {
                     .iter()
                     .zip(after)
                     .all(|(old, now)| same_registration(old, now));
-            if !same && !self.reused.iter().any(|(name, _)| name == key) {
+            if !same && !reused {
                 return Err(super::conflict("package_version_conflict"));
             }
-            if !same
-                || self.installed.defaults.get(key) != current.defaults.get(key)
-                || self.installed.overridden.get(key) != current.overridden.get(key)
-            {
+            if !same || self.installed.defaults.get(key) != current.defaults.get(key) {
                 return Err(conflict());
             }
         }

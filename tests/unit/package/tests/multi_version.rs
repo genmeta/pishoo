@@ -1,22 +1,34 @@
+use super::install_fixture_packages as install;
+use super::updates::release;
 use super::*;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::OpenFlags;
 use std::{fs, sync::Arc};
 use tower::ServiceExt;
 
-const NAME: &str = "std/version-probe";
-const ID: &str = "dev.genmeta.tech.dhttp.net/std/version-probe";
+fn target(id: &str, version: &str) -> releases::Target {
+    releases::Target {
+        id: id.into(),
+        version: Some(version.into()),
+    }
+}
 
-fn copy_dir(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).unwrap();
-    for item in fs::read_dir(src).unwrap() {
-        let f = item.unwrap();
-        let target = dst.join(f.file_name());
-        if f.file_type().unwrap().is_dir() {
-            copy_dir(&f.path(), &target);
-        } else {
-            assert!(f.file_type().unwrap().is_file());
-            fs::copy(f.path(), target).unwrap();
-        }
+fn remove(
+    profile: &IdentityProfile,
+    sandbox: &mut Sandbox,
+    targets: Vec<releases::Target>,
+) -> crate::Result<()> {
+    install::remove_targets(profile, releases::Removal::Scoped(targets), sandbox)
+}
+
+fn install_versions(
+    profile: &IdentityProfile,
+    sandbox: &mut Sandbox,
+    name: &str,
+    app: bool,
+    versions: &[&str],
+) {
+    for version in versions {
+        install(profile, &[release(name, version, app, &[])], sandbox).unwrap();
     }
 }
 
@@ -29,19 +41,16 @@ fn v4_queries_preserve_the_database_and_activation_rolls_back_invalid_input() {
         db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap()
     };
-    assert_eq!(
-        crate::configure(&profile, None, true).unwrap()["listen"],
-        "off"
-    );
-    assert_eq!(
-        crate::configure(&profile, None, false).unwrap()["listen"],
-        "off"
-    );
-    assert!(
+    for read_only in [true, false] {
+        let config = crate::configure(&profile, None, read_only).unwrap();
+        assert_eq!(config["listen"], "off");
+    }
+    let enabled = || {
         crate::setup::load_enabled_config(&profile)
             .unwrap()
-            .is_none()
-    );
+            .is_some()
+    };
+    assert!(!enabled());
     assert_eq!(schema(), 4);
     db.execute_batch("CREATE VIEW extra AS SELECT * FROM package;")
         .unwrap();
@@ -66,14 +75,9 @@ fn v4_queries_preserve_the_database_and_activation_rolls_back_invalid_input() {
             })
         ));
         assert_eq!(schema(), 4);
-        assert_eq!(
-            db.query_row("SELECT version FROM package_dependency", [], |row| row
-                .get::<_, String>(
-                0
-            ))
-            .unwrap(),
-            selector
-        );
+        let sql = "SELECT version FROM package_dependency";
+        let stored: String = db.query_row(sql, [], |row| row.get(0)).unwrap();
+        assert_eq!(stored, selector);
     }
     db.execute_batch("UPDATE package_dependency SET version='1.2.3'")
         .unwrap();
@@ -84,11 +88,7 @@ fn v4_queries_preserve_the_database_and_activation_rolls_back_invalid_input() {
         "all"
     );
     assert_eq!(schema(), 4);
-    assert!(
-        crate::setup::load_enabled_config(&profile)
-            .unwrap()
-            .is_some()
-    );
+    assert!(enabled());
     assert_eq!(schema(), 5);
     assert_eq!(
         db.query_row(
@@ -108,18 +108,13 @@ fn v4_queries_preserve_the_database_and_activation_rolls_back_invalid_input() {
 
 #[test]
 fn upgrades_keep_every_series_and_patch_until_explicit_removal() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    let (_root, profile, mut sandbox) = test_host();
     crate::configure(&profile, None, true).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     let id = "alice.dhttp.net/provider";
     let versions = [
         "0.3.8", "0.3.9", "0.3.10", "0.4.0", "0.5.0", "0.6.0", "0.7.0",
     ];
-    for version in versions {
-        let release = updates::release("provider", version, false, &[]);
-        updates::install_packages(&profile, &[release], &mut sandbox).unwrap();
-    }
+    install_versions(&profile, &mut sandbox, "provider", false, &versions);
 
     // No session or dependent pins the oldest versions.
     let check = |sandbox: &Sandbox, removed: Option<&str>| {
@@ -146,47 +141,28 @@ fn upgrades_keep_every_series_and_patch_until_explicit_removal() {
     sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     sandbox.load_libs(&profile).unwrap();
     check(&sandbox, None);
-    let target = releases::Target {
-        id: id.into(),
-        version: Some("0.3.9".into()),
-    };
-    install::remove_targets(
-        &profile,
-        releases::Removal::Scoped(vec![target]),
-        &mut sandbox,
-    )
-    .unwrap();
+    let target = target(id, "0.3.9");
+    remove(&profile, &mut sandbox, vec![target]).unwrap();
     sandbox.load_libs(&profile).unwrap();
     check(&sandbox, Some("0.3.9"));
 }
 
 #[test]
 fn removing_default_uses_highest_survivor_and_removing_last_clears_registration() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-    crate::setup::initialize_config(&profile).unwrap();
+    let (_root, profile, mut sandbox) = test_host();
     crate::configure(&profile, None, true).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     let id = "alice.dhttp.net/calendar";
-    let target = |v: &str| releases::Target {
-        id: id.into(),
-        version: Some(v.into()),
-    };
-    for version in ["1.0.9", "1.0.10", "1.1.0", "1.0.1"] {
-        updates::install_packages(
-            &profile,
-            &[updates::release("calendar", version, true, &[])],
-            &mut sandbox,
-        )
-        .unwrap();
-    }
+    let target = |v| target(id, v);
+    install_versions(
+        &profile,
+        &mut sandbox,
+        "calendar",
+        true,
+        &["1.0.9", "1.0.10", "1.1.0", "1.0.1"],
+    );
     let busy = sandbox.app(id).unwrap().1.clone();
     assert!(matches!(
-        install::remove_targets(
-            &profile,
-            releases::Removal::Scoped(vec![target("1.0.1")]),
-            &mut sandbox
-        ),
+        remove(&profile, &mut sandbox, vec![target("1.0.1")]),
         Err(Error::PackagePolicy {
             code: "package_busy",
             ..
@@ -199,10 +175,10 @@ fn removing_default_uses_highest_survivor_and_removing_last_clears_registration(
     );
 
     // Exclude all targeted releases before selecting a new default, regardless of order.
-    install::remove_targets(
+    remove(
         &profile,
-        releases::Removal::Scoped(vec![target("1.0.1"), target("1.1.0")]),
         &mut sandbox,
+        vec![target("1.0.1"), target("1.1.0")],
     )
     .unwrap();
     assert_eq!(
@@ -218,20 +194,10 @@ fn removing_default_uses_highest_survivor_and_removing_last_clears_registration(
     assert_eq!(sandbox.app(id).unwrap().0, "1.0.10");
     assert!(!profile.join("app/calendar.1.0.1").exists());
     assert!(profile.join("app/calendar.1.0.9/index.html").is_file());
-    install::remove_targets(
-        &profile,
-        releases::Removal::Scoped(vec![target("1.0.9")]),
-        &mut sandbox,
-    )
-    .unwrap();
+    remove(&profile, &mut sandbox, vec![target("1.0.9")]).unwrap();
     assert_eq!(sandbox.app(id).unwrap().0, "1.0.10");
-    install::remove_targets(
-        &profile,
-        releases::Removal::Scoped(vec![target("1.0.10")]),
-        &mut sandbox,
-    )
-    .unwrap();
-    assert!(!sandbox.app(id).is_some());
+    remove(&profile, &mut sandbox, vec![target("1.0.10")]).unwrap();
+    assert!(sandbox.app(id).is_none());
     assert_eq!(
         installed_packages(&profile, None).unwrap(),
         serde_json::json!([])
@@ -242,357 +208,77 @@ fn removing_default_uses_highest_survivor_and_removing_last_clears_registration(
 
 #[test]
 fn removing_required_default_preserves_every_release_until_the_caller_is_removed() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
-    crate::setup::initialize_config(&profile).unwrap();
+    let (_root, profile, mut sandbox) = test_host();
     crate::configure(&profile, None, true).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     let id = "alice.dhttp.net/provider";
-    updates::install_packages(
+    install(
         &profile,
-        &[updates::release("provider", "1.0.0", false, &[])],
+        &[release("provider", "1.0.0", false, &[])],
         &mut sandbox,
     )
     .unwrap();
-    updates::install_packages(
+    install(
         &profile,
         &[
-            updates::release("provider", "2.0.0", false, &[]),
-            updates::release("client", "1.0.0", true, &[("provider", "2.0.0")]),
+            release("provider", "2.0.0", false, &[]),
+            release("client", "1.0.0", true, &[("provider", "2.0.0")]),
         ],
         &mut sandbox,
     )
     .unwrap();
-    let provider = releases::Target {
-        id: id.into(),
-        version: Some("2.0.0".into()),
-    };
-    let client = releases::Target {
-        id: "alice.dhttp.net/client".into(),
-        version: Some("1.0.0".into()),
-    };
+    let provider = target(id, "2.0.0");
+    let client = target("alice.dhttp.net/client", "1.0.0");
     let before = release_snapshot(&profile).unwrap();
     assert!(matches!(
-        install::remove_targets(
-            &profile,
-            releases::Removal::Scoped(vec![provider.clone()]),
-            &mut sandbox
-        ),
+        remove(&profile, &mut sandbox, vec![provider.clone()]),
         Err(Error::PackageInUse(_))
     ));
     assert_eq!(release_snapshot(&profile).unwrap(), before);
     assert_eq!(sandbox.lib(id).unwrap().openapi.info.version, "2.0.0");
     let retained = sandbox.lib_at(id, "1.0.0").unwrap().clone();
-    install::remove_targets(
-        &profile,
-        releases::Removal::Scoped(vec![provider, client]),
-        &mut sandbox,
-    )
-    .unwrap();
+    remove(&profile, &mut sandbox, vec![provider, client]).unwrap();
     assert!(Arc::ptr_eq(&retained, sandbox.lib(id).unwrap()));
     assert!(sandbox.lib_at(id, "2.0.0").is_none());
     sandbox.load_libs(&profile).unwrap();
     assert_eq!(sandbox.lib(id).unwrap().openapi.info.version, "1.0.0");
 }
 
-async fn exercise(sandbox: &Sandbox) {
-    let endpoint = crate::test_support::identity::endpoint("alice");
-    let router = api_router(sandbox, endpoint.clone());
-    for (accept, pin, code, expected) in [
-        ("", "", 200, "0.9.0"),
-        ("0.7", "", 200, "0.7.0"),
-        ("0.8.0", "", 200, "0.8.0"),
-        ("0.9, 0.7", "", 406, ""),
-        (">=0.7, <0.9", "", 200, "0.8.0"),
-        ("", "0.7.0", 200, "0.7.0"),
-        (">=0.8, <0.9", "0.8.0", 200, "0.8.0"),
-        ("0.8", "0.9.0", 409, ""),
-        ("0.6", "", 406, ""),
-        ("0.7.1", "", 406, ""),
-        ("0.7,,0.8", "", 400, ""),
-        ("0.8;q=1", "", 400, ""),
-        ("*", "", 200, "0.9.0"),
-        ("0.7 || 0.8", "", 400, ""),
-        ("0.8", "", 422, "0.8.0"),
-        ("0.7", "", 405, ""),
-    ] {
-        let (code, expected) = if !cfg!(feature = "compat-wire") && !pin.is_empty() {
-            (400, "")
-        } else {
-            (code, expected)
-        };
-        let path = if code == 422 {
-            "/std/version-probe/reject"
-        } else {
-            "/std/version-probe"
-        };
-        let mut builder = Request::builder()
-            .uri(format!("https://alice.dhttp.net{path}"))
-            .method(if code == 405 { "POST" } else { "GET" });
-        if !accept.is_empty() {
-            builder = builder.header("Accept-Version", accept);
-        }
-        if !pin.is_empty() {
-            builder = builder.header("Pishoo-Package-Version", pin);
-        }
-        let mut request = builder.body(axum::body::Body::empty()).unwrap();
-        request
-            .extensions_mut()
-            .insert(endpoint.local_authority().unwrap().unwrap());
-        let response = router.clone().oneshot(request).await.unwrap();
-        let (parts, body) = response.into_parts();
-        let bytes = body.collect().await.unwrap().to_bytes();
-        assert_eq!(parts.status.as_u16(), code, "{accept} {pin} {bytes:?}");
-        assert_eq!(
-            parts
-                .headers
-                .get("supported-version")
-                .map(|v| v.to_str().unwrap()),
-            (code == 406).then_some("0.9.0, 0.8.0, 0.7.0")
-        );
-        for key in ["version", "pishoo-package-version"] {
-            assert_eq!(
-                parts
-                    .headers
-                    .get(key)
-                    .map(|v| v.to_str().unwrap())
-                    .unwrap_or(""),
-                if key == "version" || cfg!(feature = "compat-wire") {
-                    expected
-                } else {
-                    ""
-                }
-            );
-        }
-        if !expected.is_empty() {
-            let vary = parts
-                .headers
-                .get_all("vary")
-                .iter()
-                .map(|v| v.to_str().unwrap())
-                .collect::<Vec<_>>()
-                .join(",")
-                .to_lowercase();
-            for field in ["origin", "accept-version", "pishoo-package-version"] {
-                assert_eq!(
-                    vary.contains(field),
-                    field != "pishoo-package-version" || cfg!(feature = "compat-wire")
-                );
-            }
-            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(value["wasm"], expected);
-            assert_eq!(value["path"], path.strip_prefix("/std").unwrap());
-        }
-        println!("probe Accept-Version={accept:?} pin={pin:?} status={code} Wasm={expected}");
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires v4 program and registration snapshot and three signed local store WAZs"]
-async fn v5_real_signed_routes_and_cold_restart() {
-    let input = std::path::PathBuf::from(std::env::var_os("PISHOO_PROBE_DIR").unwrap());
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("sky.lee")).unwrap();
-    let snapshot = input.join("sky.lee");
-    for kind in ["app", "lib"] {
-        copy_dir(&snapshot.join(kind), &profile.join(kind));
-    }
-    fs::create_dir_all(profile.join(".volume/sys")).unwrap();
-    let database = profile.join(".volume/sys/database");
-    fs::copy(snapshot.join(".volume/sys/database"), &database).unwrap();
-    let previous =
-        Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let old_versions = previous
-        .prepare("SELECT name, version FROM package ORDER BY name")
-        .unwrap()
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    drop(previous);
-    crate::setup::initialize_config(&profile).unwrap();
-    let old = installed_packages(&profile, None).unwrap();
-    assert_eq!(old.as_array().unwrap().len(), old_versions.len());
-    for (row, (name, version)) in old.as_array().unwrap().iter().zip(old_versions) {
-        assert_eq!(row["name"], name);
-        assert_eq!(row["version"], version);
-    }
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    sandbox.load_libs(&profile).unwrap();
-    for version in ["0.7.0", "0.8.0", "0.9.0"] {
-        released::install_archives(&profile, &mut sandbox, &input, &[(version, NAME, version)])
-            .unwrap();
-        assert_eq!(
-            installed_packages(&profile, Some(ID)).unwrap()["version"],
-            version
-        );
-    }
-    exercise(&sandbox).await;
-    drop(sandbox);
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    sandbox.load_libs(&profile).unwrap();
-    let db = Connection::open(&database).unwrap();
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM package_release WHERE name=?1",
-            [NAME],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        3
-    );
-    assert_eq!(
-        db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
-            .unwrap(),
-        "ok"
-    );
-    assert!(
-        !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
-            [],
-            |r| r.get::<_, bool>(0)
-        )
-        .unwrap()
-    );
-    exercise(&sandbox).await;
+#[test]
+fn scoped_removal_rejects_malformed_or_ambiguous_targets() {
     use serde_json::json;
-    let endpoint = crate::test_support::identity::endpoint("alice");
-    let shared = Arc::new(std::sync::RwLock::new(sandbox));
-    let router = pkg_management_router(
-        &mut Default::default(),
-        profile.clone(),
-        endpoint.clone(),
-        shared.clone(),
-    );
-    let query = |method: &str, path: &str, body: String| {
-        let mut req = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-        req.extensions_mut().insert(access_control::Visitor::new(
-            "alice.dhttp.net",
-            access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
-        ));
-        router.clone().oneshot(req)
-    };
-    let detail = "/std/sys/pkg/std/version-probe?versions=all";
-    let response = query("GET", detail, String::new()).await.unwrap();
-    assert_eq!(response.status(), 200);
-    let data: serde_json::Value =
-        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(data["id"], ID);
-    assert_eq!(data["default_version"], "0.9.0");
-    for (n, version) in ["0.9.0", "0.8.0", "0.7.0"].iter().enumerate() {
-        assert_eq!(data["versions"][n]["version"], *version);
-        assert_eq!(data["versions"][n]["openapi"]["info"]["version"], *version);
-    }
-    let delete = |targets: serde_json::Value| {
-        query(
-            "DELETE",
-            "/std/sys/pkg",
-            json!({"packages":targets}).to_string(),
-        )
-    };
-    let target = json!({"id":ID,"version":"0.8.0"});
-    for (targets, code) in [
-        (json!([{"id":ID,"version":null}]), 400),
-        (json!([{"id":ID,"version":"^0.8.0"}]), 400),
-        (json!([{"id":ID,"version":"0.8.0","extra":1}]), 400),
-        (json!([ID, target]), 400),
-        (json!([target, target]), 400),
-        (json!([{"id":ID},target]), 400),
-        (json!([target,{"id":ID,"version":"0.6.0"}]), 404),
-        (
-            json!([{"id":"other.dhttp.net/std/version-probe","version":"0.8.0"}]),
-            409,
-        ),
-        (json!([{"id":ID,"version":"0.6.0"}]), 404),
+    let id = "alice.dhttp.net/provider";
+    let target = json!({"id":id,"version":"0.8.0"});
+    for items in [
+        json!([{"id":id,"version":null}]),
+        json!([{"id":id,"version":"^0.8.0"}]),
+        json!([{"id":id,"version":"0.8.0","extra":1}]),
+        json!([id, target]),
+        json!([target, target]),
+        json!([{"id":id},target]),
     ] {
-        assert_eq!(delete(targets).await.unwrap().status(), code);
+        let bytes = serde_json::to_vec(&json!({"packages":items})).unwrap();
+        assert!(
+            matches!(releases::parse(&bytes), Err(Error::BadRequest(_))),
+            "{items}"
+        );
     }
-    let busy = shared.read().unwrap().lib_at(ID, "0.8.0").unwrap().clone();
-    assert_eq!(delete(json!([target])).await.unwrap().status(), 409);
-    drop(busy);
-    db.execute(
-        "INSERT INTO package_dependency VALUES('local-store-demo','1.0.1',?1,'0.8.0',NULL)",
-        [NAME],
-    )
-    .unwrap();
-    assert_eq!(delete(json!([target])).await.unwrap().status(), 409);
-    db.execute(
-        "DELETE FROM package_dependency WHERE dependency_name=?1",
-        [NAME],
-    )
-    .unwrap();
-    assert_eq!(delete(json!([target])).await.unwrap().status(), 204);
-    assert!(!profile.join("lib/std/version-probe.wasm.0.8.0").exists());
-    let sandbox = shared.read().unwrap().clone();
-    assert!(sandbox.lib_at(ID, "0.8.0").is_none());
-    assert!(sandbox.lib_at(ID, "0.7.0").is_some());
-    let mut query = Request::builder()
-        .uri("https://alice.dhttp.net/std/version-probe")
-        .header("accept-version", "0.8")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    query
-        .extensions_mut()
-        .insert(endpoint.local_authority().unwrap().unwrap());
-    let response = api_router(&sandbox, endpoint).oneshot(query).await.unwrap();
-    assert_eq!(response.status(), 406);
-    assert_eq!(response.headers()["supported-version"], "0.9.0, 0.7.0");
-    assert_eq!(
-        delete(json!([{"id":ID,"version":"0.9.0"}]))
-            .await
-            .unwrap()
-            .status(),
-        204
-    );
-    assert_eq!(
-        shared.read().unwrap().lib(ID).unwrap().openapi.info.version,
-        "0.7.0"
-    );
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    sandbox.load_libs(&profile).unwrap();
-    assert_eq!(sandbox.lib(ID).unwrap().openapi.info.version, "0.7.0");
-    assert!(sandbox.lib_at(ID, "0.8.0").is_none());
-    released::install_archives(&profile, &mut sandbox, &input, &[("0.8.0", NAME, "0.8.0")])
-        .unwrap();
-    assert_eq!(
-        installed_packages(&profile, Some(ID)).unwrap()["version"],
-        "0.8.0"
-    );
-    assert!(sandbox.lib_at(ID, "0.7.0").is_some());
-    install::remove_targets(
-        &profile,
-        releases::Removal::Whole(vec![releases::Target {
-            id: ID.into(),
-            version: None,
-        }]),
-        &mut sandbox,
-    )
-    .unwrap();
-    assert_eq!(installed_packages(&profile, None).unwrap(), old);
 }
 
 #[test]
 fn automatic_dependency_keeps_the_persisted_default_and_its_own_edges() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    let (_root, profile, mut sandbox) = test_host();
     crate::configure(&profile, None, true).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     let id = "alice.dhttp.net/provider";
-    updates::install_packages(
+    install(
         &profile,
-        &[updates::release("provider", "2.0.0", false, &[])],
+        &[release("provider", "2.0.0", false, &[])],
         &mut sandbox,
     )
     .unwrap();
     let old = sandbox.lib(id).unwrap().clone();
     let baseline = plan::Baseline::read(&profile).unwrap();
     let prepare = |name, deps: &[(&str, &str)], requested: bool| {
-        let (_, bytes, proof) = packages::with_proof(updates::release(name, "1.0.0", false, deps));
+        let (_, bytes, proof) = packages::with_proof(release(name, "1.0.0", false, deps));
         let package =
             store::verify_release(&bytes, &proof, "alice.dhttp.net", name, "1.0.0").unwrap();
         store::Release::new(package, &proof, requested.then_some(0))
@@ -642,39 +328,28 @@ fn automatic_dependency_keeps_the_persisted_default_and_its_own_edges() {
 #[test]
 fn removal_rejects_a_broken_successor_but_allows_removing_the_broken_release() {
     for change_default in [true, false] {
-        let root = tempfile::tempdir().unwrap();
-        let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+        let (_root, profile, mut sandbox) = test_host();
         crate::configure(&profile, None, true).unwrap();
-        let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
         let id = "alice.dhttp.net/provider";
-        let target = |v: &str| releases::Target {
-            id: id.into(),
-            version: Some(v.into()),
-        };
-        for version in ["1.0.0", "1.0.1"] {
-            updates::install_packages(
-                &profile,
-                &[updates::release("provider", version, false, &[])],
-                &mut sandbox,
-            )
-            .unwrap();
-        }
-        if !change_default {
-            updates::install_packages(
-                &profile,
-                &[updates::release("provider", "2.0.0", false, &[])],
-                &mut sandbox,
-            )
-            .unwrap();
-        }
-        updates::install_packages(
+        let target = |v| target(id, v);
+        install_versions(
             &profile,
-            &[updates::release(
-                "client",
-                "1.0.0",
-                true,
-                &[("provider", "1.0.1")],
-            )],
+            &mut sandbox,
+            "provider",
+            false,
+            &["1.0.0", "1.0.1"],
+        );
+        if !change_default {
+            install(
+                &profile,
+                &[release("provider", "2.0.0", false, &[])],
+                &mut sandbox,
+            )
+            .unwrap();
+        }
+        install(
+            &profile,
+            &[release("client", "1.0.0", true, &[("provider", "1.0.1")])],
             &mut sandbox,
         )
         .unwrap();
@@ -696,11 +371,7 @@ fn removal_rejects_a_broken_successor_but_allows_removing_the_broken_release() {
             let before = release_snapshot(&profile).unwrap();
             let bytes = fs::read(profile.join("lib/provider.wasm.1.0.1")).unwrap();
             assert!(matches!(
-                install::remove_targets(
-                    &profile,
-                    releases::Removal::Scoped(vec![target("1.0.1")]),
-                    &mut sandbox
-                ),
+                remove(&profile, &mut sandbox, vec![target("1.0.1")]),
                 Err(Error::PackagePolicy {
                     code: "package_load_failed",
                     ..
@@ -713,12 +384,7 @@ fn removal_rejects_a_broken_successor_but_allows_removing_the_broken_release() {
             );
             assert!(sandbox.lib_at(id, "1.0.1").is_some());
         }
-        install::remove_targets(
-            &profile,
-            releases::Removal::Scoped(vec![target("1.0.0")]),
-            &mut sandbox,
-        )
-        .unwrap();
+        remove(&profile, &mut sandbox, vec![target("1.0.0")]).unwrap();
         sandbox.load_libs(&profile).unwrap();
         assert!(sandbox.lib_at(id, "1.0.1").is_some());
     }
@@ -726,19 +392,16 @@ fn removal_rejects_a_broken_successor_but_allows_removing_the_broken_release() {
 
 #[tokio::test]
 async fn every_whole_package_delete_checks_retained_handles() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    let (_root, profile, mut sandbox) = test_host();
     crate::configure(&profile, None, true).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     let id = "alice.dhttp.net/calendar";
-    for v in ["1.0.0", "1.1.0"] {
-        updates::install_packages(
-            &profile,
-            &[updates::release("calendar", v, true, &[])],
-            &mut sandbox,
-        )
-        .unwrap();
-    }
+    install_versions(
+        &profile,
+        &mut sandbox,
+        "calendar",
+        true,
+        &["1.0.0", "1.1.0"],
+    );
     let held = sandbox.app(id).unwrap().1.clone();
     let endpoint = crate::test_support::identity::endpoint("alice");
     let router = pkg_management_router(
@@ -759,16 +422,7 @@ async fn every_whole_package_delete_checks_retained_handles() {
             serde_json::json!({"packages":[{"id":id}]}).to_string(),
         ),
     ] {
-        let req = Request::builder()
-            .method("DELETE")
-            .uri(path)
-            .header("content-type", "application/json")
-            .extension(access_control::Visitor::new(
-                "alice.dhttp.net",
-                access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
-            ))
-            .body(axum::body::Body::from(body))
-            .unwrap();
+        let req = management::request(http::Method::DELETE, path, body.into());
         let response = router.clone().oneshot(req).await.unwrap();
         assert_eq!(response.status(), 409, "{path}");
         let json: serde_json::Value =
@@ -782,10 +436,8 @@ async fn every_whole_package_delete_checks_retained_handles() {
 
 #[test]
 fn retained_app_directory_cannot_be_replaced_by_a_different_package() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    let (_root, profile, mut sandbox) = test_host();
     crate::configure(&profile, None, true).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     let signer = publisher("std.dhttp.net", 'b');
     let id = "std.dhttp.net/std/notes";
     for (version, kind) in [("1.0.0", "app"), ("2.0.0", "lib")] {
@@ -806,26 +458,17 @@ fn retained_app_directory_cannot_be_replaced_by_a_different_package() {
             public,
             &signer,
         );
-        updates::install_packages(&profile, &[(id.into(), bytes)], &mut sandbox).unwrap();
+        install(&profile, &[(id.into(), bytes)], &mut sandbox).unwrap();
     }
     assert!(sandbox.app(id).is_none());
     let before = registry::release_snapshot(&profile).unwrap();
-    let error = updates::install_packages(
+    let error = install(
         &profile,
-        &[updates::release("notes", "1.0.0", true, &[])],
+        &[release("notes", "1.0.0", true, &[])],
         &mut sandbox,
     )
     .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            Error::PackagePolicy {
-                code: "app_mount_conflict",
-                ..
-            }
-        ),
-        "{error}"
-    );
+    assert_policy(error, "app_mount_conflict");
     assert_eq!(registry::release_snapshot(&profile).unwrap(), before);
     assert_eq!(
         fs::read(profile.join("app/notes.1.0.0/index.html")).unwrap(),
@@ -837,17 +480,12 @@ fn retained_app_directory_cannot_be_replaced_by_a_different_package() {
 
 #[test]
 fn reinstalling_a_retained_release_retires_only_its_obsolete_resources() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    let (_root, profile, mut sandbox) = test_host();
     crate::configure(&profile, None, true).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    let lib = updates::release("provider", "1.0.0", false, &[]);
-    let deploy = |sb: &mut Sandbox, r| updates::install_packages(&profile, &[r], sb).unwrap();
+    let lib = release("provider", "1.0.0", false, &[]);
+    let deploy = |sb: &mut Sandbox, r| install(&profile, &[r], sb).unwrap();
     deploy(&mut sandbox, lib.clone());
-    deploy(
-        &mut sandbox,
-        updates::release("provider", "2.0.0", true, &[]),
-    );
+    deploy(&mut sandbox, release("provider", "2.0.0", true, &[]));
     // Simulate a stale registration. Keep both the signed bytes and their digest.
     let db = crate::setup::open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     db.execute(
@@ -875,43 +513,27 @@ fn reinstalling_a_retained_release_retires_only_its_obsolete_resources() {
 
 #[test]
 fn recovery_of_two_failed_releases_requires_an_explicit_removal_set() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    let (_root, profile, mut sandbox) = test_host();
     crate::configure(&profile, None, true).unwrap();
-    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     let id = "alice.dhttp.net/provider";
-    for v in ["1.0.0", "1.1.0", "1.2.0"] {
-        updates::install_packages(
-            &profile,
-            &[updates::release("provider", v, false, &[])],
-            &mut sandbox,
-        )
-        .unwrap();
-    }
+    install_versions(
+        &profile,
+        &mut sandbox,
+        "provider",
+        false,
+        &["1.0.0", "1.1.0", "1.2.0"],
+    );
     for v in ["1.1.0", "1.2.0"] {
         fs::remove_file(profile.join(format!("lib/provider.wasm.{v}"))).unwrap();
     }
     sandbox.load_libs(&profile).unwrap();
-    let target = |v: &str| releases::Target {
-        id: id.into(),
-        version: Some(v.into()),
-    };
+    let target = |v| target(id, v);
     let targets = ["1.2.0", "1.1.0"].map(target);
     let before = release_snapshot(&profile).unwrap();
-    let err = install::remove_targets(
-        &profile,
-        releases::Removal::Scoped(vec![target("1.2.0")]),
-        &mut sandbox,
-    )
-    .unwrap_err();
+    let err = remove(&profile, &mut sandbox, vec![target("1.2.0")]).unwrap_err();
     assert_eq!(err.status(), 503);
     assert_eq!(release_snapshot(&profile).unwrap(), before);
-    install::remove_targets(
-        &profile,
-        releases::Removal::Scoped(targets.into()),
-        &mut sandbox,
-    )
-    .unwrap();
+    remove(&profile, &mut sandbox, targets.into()).unwrap();
     sandbox.load_libs(&profile).unwrap();
     assert_eq!(sandbox.lib(id).unwrap().openapi.info.version, "1.0.0");
 }
