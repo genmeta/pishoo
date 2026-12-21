@@ -1,23 +1,24 @@
-//! Permission groups from the OpenAPI documents cached by loaded Libs.
+//! Host permission groups and groups declared by the active Libs.
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::{Router, response::IntoResponse};
 use serde_json::Value;
 
 pub(crate) fn capabilities_router(
+    apis: &mut crate::routes::api::Catalog,
     sandbox: std::sync::Arc<std::sync::RwLock<crate::sandbox::Sandbox>>,
 ) -> Router {
-    Router::new().route(
-        "/std/acl/permission/list",
-        axum::routing::get(move || async move {
-            let snapshot = sandbox.read().unwrap().clone();
-            let response = match permission_catalog(&snapshot) {
-                Ok(catalog) => axum::Json(catalog).into_response(),
-                Err(reason) => crate::error::status_failure(http::StatusCode::CONFLICT, reason),
-            };
-            ([(http::header::CACHE_CONTROL, "no-store")], response)
-        }),
-    )
+    let list = move || async move {
+        let snapshot = sandbox.read().unwrap().clone();
+        let response = match permission_catalog(&snapshot) {
+            Ok(catalog) => axum::Json(catalog).into_response(),
+            Err(reason) => crate::error::status_failure(http::StatusCode::CONFLICT, reason),
+        };
+        ([(http::header::CACHE_CONTROL, "no-store")], response)
+    };
+    super::api::native_routes! { apis;
+        "/std/acl/permission/list" => get(list, Acl, "List permission groups");
+    }
 }
 
 struct Group<'a> {
@@ -83,6 +84,13 @@ fn declared_groups(sandbox: &crate::sandbox::Sandbox) -> BTreeMap<(&str, &str), 
 
 fn permission_catalog(sandbox: &crate::sandbox::Sandbox) -> Result<Value, &'static str> {
     let mut entries = serde_json::Map::new();
+    entries.insert(
+        "pishoo · 应用部署 / Application deployment".into(),
+        serde_json::json!({
+            "title": {"zh-CN":"应用部署", "en":"Application deployment"},
+            "endpoints": {(crate::package::DEPLOY_PATH): ["POST", "DELETE"]}
+        }),
+    );
     for ((id, _), group) in declared_groups(sandbox) {
         let title = group.title;
         let label = match (

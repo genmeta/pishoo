@@ -70,7 +70,11 @@ mod workspace_transition;
 #[path = "independent_updates.rs"]
 mod independent_updates;
 
+#[path = "deploy_dependencies.rs"]
+mod deploy_dependencies;
+
 enum StoreScenario {
+    Deploy,
     Independent,
     Update,
     UnsupportedImport,
@@ -82,7 +86,8 @@ enum StoreScenario {
 
 fn build_store_fixtures(files: &mut BTreeMap<String, Vec<u8>>, scenario: &StoreScenario) {
     let signer = publisher("alice.dhttp.net", 'a');
-    for version in ["1.0.0", "2.0.0", "3.0.0"] {
+    let mut histories = BTreeMap::<String, Vec<Value>>::new();
+    for version in ["3.0.0", "2.0.0", "1.0.0"] {
         for (name, frontend, dependencies) in [
             ("profile", false, vec![]),
             ("message", false, vec!["group"]),
@@ -137,10 +142,34 @@ fn build_store_fixtures(files: &mut BTreeMap<String, Vec<u8>>, scenario: &StoreS
             proof["download_path"] = download.clone().into();
             proof["status"] = "published".into();
             proof["_requested"] = (name != "workspace").into();
-            files.insert(prefix, serde_json::to_vec(&proof).unwrap());
+            let metadata = serde_json::to_vec(&proof).unwrap();
+            files.insert(
+                format!("/store/v1/packages/{name}/versions/{version}"),
+                metadata.clone(),
+            );
+            files.insert(prefix, metadata);
             files.insert(download, bytes);
+            histories.entry(name.to_owned()).or_default().push(proof);
         }
     }
+    // Bare versions are Cargo ranges. The resolver reads the publisher's
+    // release history before requesting a concrete version and its WAZ.
+    let mut catalog = Vec::new();
+    for (name, versions) in histories {
+        catalog.push(versions[0].clone());
+        files.insert(
+            format!("/store/v1/packages/alice.dhttp.net/{name}/versions"),
+            serde_json::to_vec(&serde_json::json!({"versions":versions,"page":1,"page_size":40}))
+                .unwrap(),
+        );
+    }
+    files.insert(
+        "/store/v1/packages".into(),
+        serde_json::to_vec(
+            &serde_json::json!({"page":1,"page_size":40,"total":catalog.len(),"packages":catalog}),
+        )
+        .unwrap(),
+    );
 }
 
 async fn exercise_store_install(scenario: StoreScenario) {
@@ -194,6 +223,12 @@ async fn exercise_store_install(scenario: StoreScenario) {
     } else {
         files = released::store_files(archives);
     }
+    if matches!(scenario, StoreScenario::Deploy) {
+        // Preserve the signed metadata, corrupt only the downloaded snapshot.
+        files
+            .get_mut("/store/v1/packages/alice.dhttp.net/introduction/versions/3.0.0/package.waz")
+            .unwrap()[0] ^= 1;
+    }
     let files = Arc::new(files);
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let app = released::store_router(files.clone(), requests.clone());
@@ -211,8 +246,12 @@ async fn exercise_store_install(scenario: StoreScenario) {
     crate::setup::load_server_config(&profile).unwrap();
     let runtime = Arc::new(WasmRuntime::new().unwrap());
     let sandbox = Arc::new(RwLock::new(Sandbox::new(runtime)));
-    let management =
-        crate::package::pkg_management_router(profile.clone(), client.clone(), sandbox.clone());
+    let management = crate::package::pkg_management_router(
+        &mut Default::default(),
+        profile.clone(),
+        client.clone(),
+        sandbox.clone(),
+    );
     if matches!(scenario, StoreScenario::WorkspaceTransition) {
         workspace_transition::exercise(&profile, &client, &sandbox, management, requests).await;
         return;
@@ -222,6 +261,16 @@ async fn exercise_store_install(scenario: StoreScenario) {
         dhttp_identity::identity::extract_dhttp_subject_key_identifier(authority.certificates())
             .unwrap();
     let owner = access_control::SubjectId::parse(ski.owner_hash().as_str()).unwrap();
+    if matches!(scenario, StoreScenario::Deploy) {
+        deploy_dependencies::exercise(
+            &profile,
+            management,
+            requests,
+            access_control::Visitor::new(client.name().unwrap(), owner),
+        )
+        .await;
+        return;
+    }
     if matches!(scenario, StoreScenario::Independent) {
         independent_updates::exercise(
             &profile,
@@ -309,7 +358,9 @@ async fn exercise_store_install(scenario: StoreScenario) {
                 .contains("pishoo:host/db@9.0.0"),
             "{error}"
         );
-        let mut expected = Vec::new();
+        let mut expected = ["group", "introduction", "profile"]
+            .map(|name| format!("/store/v1/packages/alice.dhttp.net/{name}/versions"))
+            .to_vec();
         for name in ["workspace", "message", "group", "introduction", "profile"] {
             let prefix = format!("/store/v1/packages/alice.dhttp.net/{name}/versions/2.0.0");
             expected.push(format!("{prefix}/package.waz"));

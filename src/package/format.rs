@@ -63,7 +63,9 @@ pub(super) fn read_package_at(bytes: &[u8], at: i64) -> Result<VerifiedPackage> 
     })
 }
 
-fn validate_contents(files: &PackageFiles) -> Result<(Manifest, Option<oas3::OpenApiV3Spec>)> {
+pub(super) fn validate_contents(
+    files: &PackageFiles,
+) -> Result<(Manifest, Option<oas3::OpenApiV3Spec>)> {
     let mut manifest = read_manifest(files)?;
     let metadata = &manifest.release;
     let name = metadata.name.as_str();

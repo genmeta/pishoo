@@ -132,6 +132,7 @@ fn recheck_distinguishes_rebound_publishers_and_dependencies_from_root_promotion
     let catalog = |mut releases: Vec<InstalledRelease>| {
         releases.sort_by(|a, b| a.release.name.cmp(&b.release.name));
         Catalog {
+            overridden: BTreeMap::new(),
             releases,
             defaults: BTreeMap::from([("provider".into(), "0.3.9".into())]),
         }
@@ -174,6 +175,7 @@ fn recheck_distinguishes_rebound_publishers_and_dependencies_from_root_promotion
 fn recheck_detects_a_default_change_even_without_any_row_change() {
     let entries = [package("b", "0.3.10", &[]), package("b", "0.3.9", &[])];
     let snapshot = |v: &str| Catalog {
+        overridden: BTreeMap::new(),
         defaults: BTreeMap::from([("b".into(), v.into())]),
         releases: entries.iter().cloned().map(installed).collect(),
     };
@@ -241,4 +243,24 @@ fn recheck_ignores_root_promotion_but_detects_registration_changes() {
     next = original.clone();
     next.release.display.pishoo_version = Some("0.9.0".into());
     assert!(!same_registration(&original, &next));
+}
+
+#[test]
+fn coexist_runtime_ranges_can_pick_development_but_store_validation_requires_its_own_provider() {
+    let stable = package("service", "1.0.0", &[]);
+    let mut dev = package("service", "1.2.0", &[]);
+    dev.author_owner_hash = None;
+    dev.package_sha256 = Some("c".repeat(64));
+    let edge = DependencyEdge::new("service".into(), stable.author.clone(), "^1".into());
+    let exact = DependencyEdge::new("service".into(), stable.author.clone(), "=1.0.0".into());
+    let graph = check_set([&stable, &dev]).unwrap();
+    assert_eq!(graph.provider(&edge), Some(&dev));
+    assert_eq!(graph.provider(&exact), Some(&stable));
+    assert_eq!(graph.without_deployments().provider(&edge), Some(&stable));
+    let mut other = dev.clone();
+    other.version = super::super::model::ReleaseVersion::new("1.3.0".into());
+    assert!(check_set([&dev, &other, &stable]).is_err());
+    let mut forged = package("service", "1.4.0", &[]);
+    forged.author_owner_hash = Some("b".repeat(64));
+    assert!(check_set([&dev, &stable, &forged]).is_err());
 }

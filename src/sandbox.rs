@@ -64,6 +64,7 @@ struct PackageRuntime {
 pub(crate) struct ReleaseSlot {
     pub(crate) lib: Option<Arc<Lib>>,
     pub(crate) app: Option<Arc<std::fs::File>>,
+    pub(crate) app_description: Option<String>,
     errors: BTreeMap<&'static str, String>,
     standard_paths: Vec<String>,
 }
@@ -86,10 +87,14 @@ impl std::ops::DerefMut for Sandbox {
 }
 
 impl RuntimePackages {
+    pub(crate) fn default_releases(&self) -> impl Iterator<Item = (&str, &str, &ReleaseSlot)> {
+        self.by_id.iter().filter_map(|(id, p)| {
+            Some((id.as_str(), p.default.as_str(), p.releases.get(&p.default)?))
+        })
+    }
+
     fn defaults(&self) -> impl Iterator<Item = (&str, &ReleaseSlot)> {
-        self.by_id
-            .iter()
-            .filter_map(|(id, p)| Some((id.as_str(), p.releases.get(&p.default)?)))
+        self.default_releases().map(|(id, _, slot)| (id, slot))
     }
 
     pub(crate) fn active(&self, id: &str) -> Option<&ReleaseSlot> {
@@ -395,7 +400,10 @@ impl Sandbox {
                             "app",
                             &Error::InvalidConfig(format!("duplicate App mount /app/{mount}")),
                         ),
-                        Ok(dir) => slot.app = Some(dir),
+                        Ok(dir) => {
+                            slot.app = Some(dir);
+                            slot.app_description = entry.display.description.clone();
+                        }
                         Err(error) => fail("app", &error),
                     }
                 }

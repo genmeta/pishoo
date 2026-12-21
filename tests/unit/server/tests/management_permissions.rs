@@ -226,3 +226,127 @@ async fn mount_and_listen_remain_owner_only_under_explicit_path_acl() {
         json!([])
     );
 }
+
+#[path = "deploy.rs"]
+mod deploy;
+
+#[tokio::test]
+async fn api_list_uses_its_own_acl_and_reports_live_routes() {
+    const URL: &str = "/std/acl/api/list";
+    let root = tempfile::tempdir().unwrap();
+    let server = server(root.path()).await;
+    let local = server.endpoint.local_authority().unwrap().unwrap();
+    let delegate = crate::test_support::identity::endpoint("catalog.reader")
+        .local_authority()
+        .unwrap()
+        .unwrap();
+    let get = |who, path| {
+        server
+            .router
+            .clone()
+            .oneshot(request(&local, who, Method::GET, path, ""))
+    };
+    assert_eq!(
+        get(None, URL).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get(Some(&delegate), URL).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    server
+        .access
+        .set_subject(delegate.name(), SubjectId::parse(&"a".repeat(64)).unwrap())
+        .await
+        .unwrap();
+    server
+        .access
+        .set_rule(
+            AccessMethod::Specified(Method::GET),
+            URL,
+            Effect::Allow,
+            Grantee::One(delegate.name().into()),
+        )
+        .await
+        .unwrap();
+    let response = get(Some(&delegate), URL).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let items = body["items"].as_array().unwrap();
+    let path_method = |item: &serde_json::Value| {
+        (
+            item["path"].as_str().unwrap().to_owned(),
+            item["method"].as_str().unwrap().to_owned(),
+        )
+    };
+    assert!(
+        items
+            .windows(2)
+            .all(|w| path_method(&w[0]) < path_method(&w[1]))
+    );
+    let find = |path: &str, method: &str| {
+        items
+            .iter()
+            .find(|op| op["path"] == path && op["method"] == method)
+            .unwrap()
+    };
+    let deploy = find("/std/sys/deploy", "POST");
+    assert_eq!(deploy["source"], "native");
+    assert_eq!(deploy["package"], "pishoo");
+    assert_eq!(deploy["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(deploy["authorization"], "named");
+    let undeploy = find("/std/sys/deploy", "DELETE");
+    assert_eq!(undeploy["authorization"], "named");
+    assert_eq!(undeploy["source"], "native");
+    assert_eq!(find(URL, "GET")["authorization"], "acl");
+    assert_eq!(find("/std/sys/listen", "PATCH")["authorization"], "owner");
+    assert_eq!(find("/std/forward/{*path}", "*")["source"], "native");
+    let upload = find("/echo/upload", "POST");
+    assert_eq!(upload["source"], "lib");
+    assert_eq!(upload["package"], "alice.dhttp.net/echo");
+    assert_eq!(upload["version"], "1.0.0");
+    assert!(upload["description"].is_string());
+    assert!(!items.iter().any(|item| {
+        let p = item["path"].as_str().unwrap();
+        p.starts_with("/sys/") || p.starts_with("/std/file") || p == "/std/acl/permissions"
+    }));
+    assert_eq!(
+        get(Some(&delegate), "/std/sys/pkg/list")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get(Some(&local), "/std/acl/api/list?details=1")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut stale = request(&local, Some(&local), Method::GET, URL, "");
+    stale
+        .headers_mut()
+        .insert("accept-version", "=99.0.0".parse().unwrap());
+    assert_eq!(
+        server.router.clone().oneshot(stale).await.unwrap().status(),
+        StatusCode::NOT_ACCEPTABLE
+    );
+    let bad = request(&local, Some(&local), Method::GET, URL, "{}");
+    assert_eq!(
+        server.router.clone().oneshot(bad).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let old = get(Some(&local), "/std/acl/permission/list?details=1")
+        .await
+        .unwrap();
+    assert_eq!(old.status(), StatusCode::OK);
+    let old: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(old.into_body(), 65536).await.unwrap())
+            .unwrap();
+    assert!(old.get("items").is_none());
+}

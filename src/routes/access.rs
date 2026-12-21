@@ -135,6 +135,38 @@ pub(crate) async fn authorize(
         })
     };
     let service = request.extensions().get::<Arc<crate::sandbox::Lib>>();
+    // Existing broad grants must not silently acquire unsigned deployment.
+    // Still run normal authorization below, including the contact subject check.
+    if request.uri().path() == crate::package::DEPLOY_PATH
+        && matches!(*request.method(), Method::POST | Method::DELETE)
+    {
+        let Some(caller) = visitor.as_ref() else {
+            return reject(Error::Denied);
+        };
+        let Some(endpoint) = request.extensions().get::<dhttp::Endpoint>() else {
+            return reject(Error::MissingHandshake);
+        };
+        if service.is_some() {
+            return reject(Error::Denied);
+        }
+        if endpoint.name() == Some(caller.name()) {
+            if let Err(error) = super::require_owner(endpoint, Some(caller)) {
+                return reject(error);
+            }
+        } else {
+            let rules = match access.list_rules_for_api(crate::package::DEPLOY_PATH).await {
+                Ok(rules) => rules,
+                Err(error) => return reject(error.into()),
+            };
+            if !rules.iter().any(|rule| {
+                rule.grantee == caller.name()
+                    && rule.method == access_control::Method::Specified(request.method().clone())
+                    && rule.effect == access_control::Effect::Allow
+            }) {
+                return reject(Error::Denied);
+            }
+        }
+    }
     let probe = request.headers().get("pishoo-check-access").is_some();
     if probe
         && !(request
@@ -524,6 +556,9 @@ pub(crate) async fn authorize(
     response
 }
 
-pub(crate) fn access_router(access: Arc<AccessService>) -> Router {
-    super::management::router(access)
+pub(crate) fn access_router(
+    apis: &mut crate::routes::api::Catalog,
+    access: Arc<AccessService>,
+) -> Router {
+    super::management::router(apis, access)
 }

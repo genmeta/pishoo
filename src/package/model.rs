@@ -71,7 +71,7 @@ fn full_id(author: Option<&str>, name: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DisplayMetadata {
     pub(super) title: Option<String>,
-    pub(super) description: Option<String>,
+    pub(crate) description: Option<String>,
     pub(super) license: Option<String>,
     pub(super) repository: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,6 +117,16 @@ impl Registration {
             dependencies: Vec::new(),
             display: DisplayMetadata::default(),
         }
+    }
+
+    pub(super) fn is_development(&self) -> bool {
+        self.author_owner_hash.is_none() && self.signer_leaf_fingerprint_sha256.is_none()
+    }
+
+    // Earlier, standalone development installs have no digest. They can be
+    // rebuilt in place, but do not establish publisher continuity for a store install.
+    pub(super) fn is_deployed_waz(&self) -> bool {
+        self.is_development() && self.package_sha256.is_some()
     }
 
     pub(crate) fn has_bound_publisher(&self) -> bool {

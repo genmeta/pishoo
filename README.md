@@ -145,6 +145,51 @@ reject the update, and failures restore the previous installation. Same-author A
 and capability changes preserve existing ACL rules and private data. See the
 [preview.5 release notes](CHANGELOG.md#090-preview5---2026-10-23).
 
+### Deploy a development build directly
+
+Use a running development identity for unsigned builds. In a Jade project,
+`jade deploy` builds a WAZ and installs it persistently on the local development
+identity. To let a different machine deploy, the target owner first binds the
+caller's contact and grants access to the required operations. In Workspace,
+the **Application deployment** permission set groups POST and DELETE on
+`/std/sys/deploy`. You can grant either method independently.
+
+```sh
+# On the target owner's machine
+genmeta access --id dev.alex.chen /std/sys/deploy allow bob.lee.dhttp.net --method POST
+# Optional permission to remove development releases
+genmeta access --id dev.alex.chen /std/sys/deploy allow bob.lee.dhttp.net --method DELETE
+
+# In the project on Bob's machine
+jade deploy dev.alex.chen --id bob.lee
+```
+
+Grant these permissions only to trusted developers. POST installs or replaces
+unsigned builds that can use existing application data and ACLs. DELETE removes
+one exact development release. Each method requires its own named grant on
+this path. Wildcards, parent paths and store installation grants do not qualify.
+To revoke one grant, use `remove` in place of `allow` with the same method.
+
+Jade sends the unsigned WAZ v2 build and any local `path` dependencies together.
+Pishoo reuses compatible installed versions and fetches missing dependencies
+from its authenticated store. Downloaded releases undergo the usual publisher,
+receipt and signature checks. The caller only needs deployment permission.
+A standard Lib in the upload requires its standard publisher as the caller.
+
+Pishoo checks the full graph, host requirements and routes before committing
+the installation. Failure keeps the previous applications and dependencies.
+Installed packages and data persist after Jade exits and Pishoo restarts.
+A single development build can coexist with store releases under the same
+author and a distinct version. It takes precedence for unversioned requests.
+Every version shares the same data, so grant deployment only to developers
+trusted with that data. Removing the build restores the saved store default.
+The upload supports up to 100 packages and 64 MiB of compressed or expanded
+content. The full installation can include up to 100 new or replaced packages.
+
+Use `jade undeploy dev.alex.chen --id bob.lee` from the same project to
+remove that exact development release. Pishoo retains data and dependencies.
+See [development deployments](docs/jade-deploy.md) for the wire format and checks.
+
 ### Configuration
 
 Database SQL stays with its owning module: related runtime statements use named constants in `sql.rs`; schemas and migrations stay under `sql/` (enforced by `tests/repo_layout.rs`). Test-only historical schemas remain in `tests/fixtures/`.
@@ -157,7 +202,7 @@ Listen and mount management require the verified identity owner. HTTP writes
 commit the desired settings and trigger reconciliation. Use `genmeta mount`
 and `genmeta unmount` to manage proxy destinations from the CLI.
 
-ACL management uses `/std/acl/rule/list` and resources under `/std/acl/rule/{grantee}`. Rules address a grantee, method and resource path. Reviews use `/std/acl/review/list` and `/std/acl/review/{id}`, with decisions submitted by PATCH to the review resource. `GET /std/acl/permission/list` exposes permission groups declared by loaded Libs.
+ACL management uses `/std/acl/rule/list` and resources under `/std/acl/rule/{grantee}`. Rules address a grantee, method and resource path. Reviews use `/std/acl/review/list` and `/std/acl/review/{id}`, with decisions submitted by PATCH to the review resource. `GET /std/acl/permission/list` exposes host permission groups and groups declared by loaded Libs.
 
 Startup creates `.volume/sys/{setting,pkg,access,contact}/`, `lib/std/`, `app/`, `log/`, and `repo/`. New configuration stays stopped until listening is explicitly configured. Install Workspace and configure access as the verified owner. Publishing an App does not publish its backend APIs. Existing authorization decisions are preserved. No business package or templates directory is created automatically. Package registration and the capability catalog are initialized before runtime loading, and Libs load before Apps. Legacy archive layouts require explicit reinstallation.
 
@@ -264,8 +309,8 @@ A Lib exports a standard WASI HTTP backend. Package metadata and exact runtime d
 Rust components can use the [Pishoo SDK](wit/README.md) for verified identity and signature interfaces. Run `python3 tools/package-sdk.py` to produce a verified SDK `.crate` and a standalone archive containing SDK source, WIT and documentation. The SDK is not yet published to crates.io.
 
 1. Build the WASI HTTP backend and separate browser frontend, with the required package metadata and exact package dependencies.
-2. Use `jade build` to create a signed .waz release locally.
-3. Publish the signed source package to a compatible store, then install its exact release with `genmeta install`. Workspace uses the same store-only installation path; local .waz upload and `--file` installation are not supported.
+2. Use `jade build` to create an unsigned WAZ locally.
+3. Use `jade publish` to sign and upload the build to a compatible store, then install its exact release with `genmeta install`. Workspace uses the same store-only installation path; local .waz upload and `--file` installation are not supported.
 
 Online installation/update/removal publishes runtime changes immediately. `pishoo reload` is for identity/configuration reconciliation and is not an extra package activation step.
 
@@ -384,11 +429,3 @@ Multiple ranges and If-Range fall back to full responses in this version.
 See [static file HTTP behavior](docs/static-files.md) for conditions, status codes
 and file publication requirements. Profile avatars are WASM responses and need
 their own caching policy.
-
-## Local development with Jade
-
-Run an unpublished project with `jade run --id dev.zero.ai` using an already
-running local Pishoo process and the selected development identity. Local
-development requires no developer certificate or subscription. It provides isolated test data, file watching, atomic reloads and
-cleanup when the command exits. Formal publication and installation continue to
-require signed releases. See [the local development guide](docs/jade-run.md).

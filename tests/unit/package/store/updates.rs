@@ -25,6 +25,7 @@ fn installed(mut releases: Vec<Registration>) -> Catalog {
         .collect();
     releases.sort_by(|a, b| (&a.name, a.version.as_str()).cmp(&(&b.name, b.version.as_str())));
     Catalog {
+        overridden: BTreeMap::new(),
         defaults,
         releases: releases
             .into_iter()

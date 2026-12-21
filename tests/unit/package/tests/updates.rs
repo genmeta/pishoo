@@ -397,7 +397,12 @@ async fn batch_removal_of_a_cycle_checks_external_dependents_and_rolls_back_reso
     let group = sandbox.lib(&packages[1].0).unwrap().stream_retired.clone();
     let sandbox = Arc::new(std::sync::RwLock::new(sandbox));
     let endpoint = crate::test_support::identity::endpoint("alice");
-    let router = crate::package::pkg_management_router(profile.clone(), endpoint, sandbox.clone());
+    let router = crate::package::pkg_management_router(
+        &mut Default::default(),
+        profile.clone(),
+        endpoint,
+        sandbox.clone(),
+    );
     let delete = |suffix: &str, body: Body| {
         let mut request = Request::builder()
             .method(Method::DELETE)
@@ -681,6 +686,37 @@ fn managed_release_with_backend(name: &str, version: &str, backend: &[u8]) -> st
     store::Release::new(package, &proof, Some(0))
 }
 
+fn unsigned_candidate(candidate: &store::Release) -> store::Release {
+    let release = candidate.registration();
+    let path = format!("wasm/{}.wasm", release.name);
+    let metadata = json!({
+        "format":"waz/2", "dependencies":[], "wasm":path,
+        "package":{"name":release.name, "author":"alice", "version":release.version.as_str(),
+           "title":"Notes","description":"Database preflight","license":"MIT","release-notes":"Candidate"}
+    });
+    let files = BTreeMap::from([
+        (
+            "manifest.toml".into(),
+            toml::to_string(&metadata).unwrap().into_bytes(),
+        ),
+        (
+            path,
+            format::waz_backend(&candidate.package.files)
+                .unwrap()
+                .to_vec(),
+        ),
+    ]);
+    let (manifest, openapi) = format::validate_contents(&files).unwrap();
+    store::Release::development(
+        store::Archive {
+            files,
+            manifest,
+            openapi,
+        },
+        true,
+    )
+}
+
 #[test]
 fn unsupported_wit_import_prevents_store_and_development_updates_before_any_migration() {
     let root = tempfile::tempdir().unwrap();
@@ -709,26 +745,13 @@ fn unsupported_wit_import_prevents_store_and_development_updates_before_any_migr
         "2.0.0",
         &incompatible_db_client(),
     )];
-    let source = root.path().join("candidate.wasm");
-    std::fs::write(
-        &source,
-        format::waz_backend(&next[0].package.files).unwrap(),
-    )
-    .unwrap();
+    let mut deployment = [unsigned_candidate(&next[0])];
     let store_error = install::compile_releases(&sandbox.runtime, &profile, &mut next)
         .err()
         .unwrap();
-    let dev_error = crate::dev_install(crate::DevInstall {
-        pishoo_version: None,
-        profile: &profile,
-        author: "alice.dhttp.net",
-        name: "notes",
-        version: "2.0.0",
-        wasm: Some(&source),
-        app: None,
-        dependencies: &[],
-    })
-    .unwrap_err();
+    let dev_error = install::compile_releases(&sandbox.runtime, &profile, &mut deployment)
+        .err()
+        .unwrap();
     for err in [store_error, dev_error] {
         assert!(
             err.to_string().contains("alice.dhttp.net/notes 2.0.0"),
@@ -890,30 +913,13 @@ fn corrupt_managed_volume_blocks_both_store_and_development_installation() {
     let path = volume.join("database");
     std::fs::write(&path, b"not a SQLite database").unwrap();
     let mut pending = [managed_release("notes", "1.0.0")];
-    let wasm = root.path().join("source.wasm");
-    std::fs::write(
-        &wasm,
-        format::waz_backend(&pending[0].package.files).unwrap(),
-    )
-    .unwrap();
-    assert!(matches!(
-        install::compile_releases(&sandbox.runtime, &profile, &mut pending),
-        Err(Error::ConfigDatabase(_))
-    ));
-    let result = crate::dev_install(crate::DevInstall {
-        pishoo_version: None,
-        profile: &profile,
-        author: "alice.dhttp.net",
-        name: "notes",
-        version: "1.0.0",
-        wasm: Some(&wasm),
-        app: None,
-        dependencies: &[],
-    });
-    assert!(
-        matches!(result, Err(Error::ConfigDatabase(_))),
-        "{result:?}"
-    );
+    let mut deployment = [unsigned_candidate(&pending[0])];
+    for releases in [&mut pending, &mut deployment] {
+        assert!(matches!(
+            install::compile_releases(&sandbox.runtime, &profile, releases),
+            Err(Error::ConfigDatabase(_))
+        ));
+    }
     assert_eq!(std::fs::read(&path).unwrap(), b"not a SQLite database");
     assert!(facts(&profile).as_array().unwrap().is_empty());
     assert!(!profile.join("lib/notes.wasm.1.0.0").exists());

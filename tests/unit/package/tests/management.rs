@@ -251,7 +251,12 @@ async fn installed_catalog_and_delete_preserve_complete_identity_and_data() {
     .unwrap();
     sandbox.load_libs(&profile).unwrap();
     let sandbox = Arc::new(RwLock::new(sandbox));
-    let router = pkg_management_router(profile.clone(), endpoint(), sandbox.clone());
+    let router = pkg_management_router(
+        &mut Default::default(),
+        profile.clone(),
+        endpoint(),
+        sandbox.clone(),
+    );
     let path = "/std/sys/pkg/note";
     let head = router
         .clone()
@@ -418,7 +423,12 @@ async fn management_protocol_preserves_body_limits_and_closed_lifecycle() {
     let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
         WasmRuntime::new().unwrap(),
     ))));
-    let router = pkg_management_router(profile.clone(), endpoint(), sandbox.clone());
+    let router = pkg_management_router(
+        &mut Default::default(),
+        profile.clone(),
+        endpoint(),
+        sandbox.clone(),
+    );
     for (path, method, allow) in [
         ("/std/sys/pkg/list", Method::POST, "GET,HEAD"),
         ("/std/sys/pkg/install", Method::GET, "POST"),
@@ -541,6 +551,7 @@ async fn package_management_rejects_reserved_package_names() {
     let profile = profile(root.path());
     let runtime = Arc::new(WasmRuntime::new().unwrap());
     let router = pkg_management_router(
+        &mut Default::default(),
         profile,
         endpoint(),
         Arc::new(RwLock::new(Sandbox::new(runtime))),
@@ -594,7 +605,12 @@ async fn another_authors_same_name_install_preserves_legacy_data_before_store_re
     let original = loaded.lib(id).unwrap().clone();
     assert!(!profile.join("db/note").exists());
     let sandbox = Arc::new(RwLock::new(loaded));
-    let router = pkg_management_router(profile.clone(), endpoint(), sandbox.clone());
+    let router = pkg_management_router(
+        &mut Default::default(),
+        profile.clone(),
+        endpoint(),
+        sandbox.clone(),
+    );
     // No store network is initialized by this fixture. The installed-name
     // conflict must be recognized before resolving or downloading bob/note,
     // and before preparing a candidate's new db/note directory.
@@ -648,7 +664,7 @@ async fn package_list_reports_the_host_version_without_a_capability_header() {
     let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
         WasmRuntime::new().unwrap(),
     ))));
-    let router = pkg_management_router(profile, endpoint(), sandbox);
+    let router = pkg_management_router(&mut Default::default(), profile, endpoint(), sandbox);
     for (selector, status) in [
         (None, 200),
         (Some("v1"), 400),
@@ -694,7 +710,7 @@ async fn native_requests_check_the_running_host_before_reading_a_write_body() {
     let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
         WasmRuntime::new().unwrap(),
     ))));
-    let router = pkg_management_router(profile, endpoint(), sandbox);
+    let router = pkg_management_router(&mut Default::default(), profile, endpoint(), sandbox);
     for (raw, status) in [
         ("*", 200),
         (env!("CARGO_PKG_VERSION"), 200),
@@ -773,7 +789,12 @@ async fn collection_reads_are_snapshot_only_and_replacement_requires_an_owner() 
     let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
         WasmRuntime::new().unwrap(),
     ))));
-    let router = pkg_management_router(profile.clone(), endpoint(), sandbox);
+    let router = pkg_management_router(
+        &mut Default::default(),
+        profile.clone(),
+        endpoint(),
+        sandbox,
+    );
     let before = registry::release_snapshot(&profile).unwrap();
     for path in ["/std/sys/pkg", "/std/sys/pkg?upgradable=true"] {
         let response = router

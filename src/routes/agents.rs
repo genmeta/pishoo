@@ -60,7 +60,11 @@ fn conflict(code: &'static str) -> Error {
     }
 }
 
-pub(crate) fn router(profile: IdentityProfile, endpoint: dhttp::Endpoint) -> Router {
+pub(crate) fn router(
+    apis: &mut crate::routes::api::Catalog,
+    profile: IdentityProfile,
+    endpoint: dhttp::Endpoint,
+) -> Router {
     let handler = move |request: Request<Body>| {
         let profile = profile.clone();
         let endpoint = endpoint.clone();
@@ -73,15 +77,11 @@ pub(crate) fn router(profile: IdentityProfile, endpoint: dhttp::Endpoint) -> Rou
             response
         }
     };
-    Router::new()
-        .route(
-            "/std/sys/identity/agent/list",
-            axum::routing::get(handler.clone()),
-        )
-        .route(
-            "/std/sys/identity/agent/{name}",
-            axum::routing::put(handler.clone()).delete(handler),
-        )
+    super::api::native_routes! { apis;
+        "/std/sys/identity/agent/list" => get(handler.clone(), Owner, "List appointed agents");
+        "/std/sys/identity/agent/{name}" => put(handler.clone(), Owner, "Appoint an agent"),
+            delete(handler, Owner, "Revoke an appointment");
+    }
 }
 
 async fn handle(

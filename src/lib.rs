@@ -20,10 +20,7 @@ mod system;
 mod test_support;
 
 pub use error::Error;
-pub use package::{
-    install::{DevInstall, dev_install, dev_install_packages},
-    validate_lib, validate_openapi,
-};
+pub use package::{validate_lib, validate_openapi};
 pub use sandbox::WasmRuntime;
 pub use server::run;
 

@@ -537,11 +537,14 @@ async fn server(root: &std::path::Path) -> Server {
 }
 
 async fn server_with_name(root: &std::path::Path, name: &str) -> Server {
+    server_fixture(root, name, true).await
+}
+
+async fn server_fixture(root: &std::path::Path, name: &str, include_echo: bool) -> Server {
     let profile = IdentityProfile::try_from(root.join(name)).unwrap();
     std::fs::create_dir_all(profile.join(".volume/sys/setting")).unwrap();
     std::fs::create_dir_all(profile.join("ssl")).unwrap();
     std::fs::create_dir_all(profile.join("log")).unwrap();
-    std::fs::create_dir_all(profile.join("lib/echo")).unwrap();
     initialize_directories(&profile).unwrap();
     crate::setup::load_server_config(&profile).unwrap();
     let db =
@@ -550,13 +553,16 @@ async fn server_with_name(root: &std::path::Path, name: &str) -> Server {
         .unwrap();
     let runtime = Arc::new(WasmRuntime::new().unwrap());
     crate::setup::load_server_config(&profile).unwrap();
-    crate::package::install_lib(
-        &profile,
-        "echo",
-        &crate::package::tests::package_component(&component("1")),
-        &runtime,
-    )
-    .unwrap();
+    if include_echo {
+        std::fs::create_dir_all(profile.join("lib/echo")).unwrap();
+        crate::package::install_lib(
+            &profile,
+            "echo",
+            &crate::package::tests::package_component(&component("1")),
+            &runtime,
+        )
+        .unwrap();
+    }
     let (endpoint, ocsp_key) = crate::test_support::identity::endpoint_with_key(profile.name());
     let certificates = endpoint.local_authority().unwrap().unwrap();
     let pem = certificates
@@ -1168,12 +1174,14 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
         .await
         .unwrap();
     let values: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        values,
-        json!({"alice.dhttp.net/message · 1v1聊天":{"title":"1v1聊天","endpoints":{"/message/message":["POST"]}}})
-    );
-    // Builtin ACL, Contact and Package do not become WASM capabilities.
-    assert_eq!(values.as_object().unwrap().len(), 1);
+    let native = json!({"pishoo · 应用部署 / Application deployment":{
+        "title":{"zh-CN":"应用部署","en":"Application deployment"},
+        "endpoints":{"/std/sys/deploy":["POST","DELETE"]}
+    }});
+    let mut expected = native.clone();
+    expected["alice.dhttp.net/message · 1v1聊天"] =
+        json!({"title":"1v1聊天","endpoints":{"/message/message":["POST"]}});
+    assert_eq!(values, expected);
     #[cfg(feature = "compat-wire")]
     {
         let alias = server
@@ -1203,11 +1211,12 @@ async fn native_capability_catalog_is_installed_business_metadata_and_uses_dacce
         .oneshot(request("/std/acl/permission/list"))
         .await
         .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
     assert_eq!(
-        axum::body::to_bytes(response.into_body(), 65536)
-            .await
-            .unwrap(),
-        "{}"
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        native
     );
 }
 

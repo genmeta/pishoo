@@ -112,13 +112,11 @@ The active developer leaf and issuer carry serverAuth, clientAuth and codeSignin
 
 New uploads require the authenticated TLS peer leaf and issuer to declare all three developer usages. Browsing and downloading do not require a developer identity. TLS and package certificates bind to the same canonical name and owner_hash; they need not be byte-identical after renewal. Historic codeSigning-only certificates remain usable for historic package verification, but cannot be used as TLS credentials.
 
+## Development deployments
 
-## Local development identities
-
-`jade run` uses the separate ordinary development identity described in
-[jade-run.md](jade-run.md). It publishes local files and needs no developer
-certificate, subscription, publication receipt or signing CRL for those files.
-Dependencies without a local `path` still use the formal store-install path,
-including every signature and publication-evidence check. Development data stays
-on the development identity after local code is removed. There is no shared
-skip-verification flag or development control session.
+[Deployment](jade-deploy.md) uses ordinary caller credentials and a named
+grant on the target identity. Jade sends unsigned WAZs directly to the host.
+A separate DELETE grant allows removal of an exact development release. Pishoo
+preserves its data. Missing store dependencies still require normal signatures
+and publication evidence. Development commands cannot replace or remove a
+signed release.
