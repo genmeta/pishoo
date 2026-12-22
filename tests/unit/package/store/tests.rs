@@ -89,7 +89,8 @@ fn authenticated_release_rejects_tampered_bytes_metadata_signers_and_identity() 
         .unwrap()
         .by_name("manifest.json")
         .unwrap()
-        .data_start() as usize;
+        .data_start()
+        .unwrap() as usize;
     tampered[index] ^= 0x80;
     let mut forged = metadata.clone();
     forged["package_sha256"] = format!("{:x}", Sha256::digest(&tampered)).into();

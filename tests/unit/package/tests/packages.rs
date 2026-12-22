@@ -179,7 +179,7 @@ pub(crate) fn zip_files(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
     (0..archive.len())
         .map(|index| {
             let mut file = archive.by_index(index).unwrap();
-            let name = file.name().to_owned();
+            let name = file.name().unwrap().into_owned();
             let mut data = Vec::new();
             file.read_to_end(&mut data).unwrap();
             (name, data)
@@ -452,7 +452,8 @@ fn package_routes_files_and_identity_are_bound_to_publisher_signature() {
         .unwrap()
         .by_name("public/index.html")
         .unwrap()
-        .data_start() as usize;
+        .data_start()
+        .unwrap() as usize;
     changed[position] ^= 0x80;
     assert!(read_package(&changed).is_err());
     // App routes are derived from files and do not use any API declaration.

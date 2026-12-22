@@ -578,7 +578,7 @@ pub(super) fn waz_read(bytes: &[u8]) -> WazResult<std::collections::BTreeMap<Str
             return Err(format!("ZIP entry exceeds its decompressed size limit: {name}").into());
         }
         let start = usize::try_from(entry.header_start())?;
-        let data = usize::try_from(entry.data_start())?;
+        let data = usize::try_from(entry.data_start().ok_or("missing ZIP data offset")?)?;
         let stop = data
             .checked_add(usize::try_from(entry.compressed_size())?)
             .ok_or("ZIP span overflow")?;
