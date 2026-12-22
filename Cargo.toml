@@ -86,6 +86,10 @@ resolver = "2"
 members = ["."]
 exclude = ["xtask", "wit", "tests/tools"]
 
+# Remove this patch and refresh the lockfile once jade-waz 0.1.0 is published.
+[patch.crates-io]
+jade-waz = { git = "https://github.com/genmeta/gmutils.git", rev = "dd3ca0f3815c3819aaae4551e96c0e7c2ac47578" }
+
 # Lib installation compiles WASM inside the host. Optimize the compiler hot
 # paths even in development builds, while keeping Pishoo itself debuggable.
 [profile.dev.package.cranelift-codegen]

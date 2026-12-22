@@ -43,10 +43,9 @@ def verify_lock(original, candidate, version, local):
     before, old = read(original)
     after, new = read(candidate)
     if local:
-        if original != candidate:
-            raise SystemExit("Local rehearsal changed a lockfile")
-        return
-    if new.get("source") != CRATES_IO or len(new.get("checksum", "")) != 64:
+        if "source" in new or "checksum" in new:
+            raise SystemExit("Expected the unpacked local jade-waz crate")
+    elif new.get("source") != CRATES_IO or len(new.get("checksum", "")) != 64:
         raise SystemExit("Expected the actual published jade-waz and its registry checksum")
     for package in [old, new]:
         package.pop("source", None)
@@ -96,7 +95,9 @@ def main():
             lock = directory / "Cargo.lock"
             original = lock.read_bytes()
             print("Checking", repo.name, child, flush=True)
-            if args.refresh_locks:
+            # Resolve a source change only in the staged copy. verify_lock
+            # rejects any other dependency change before we build or write back.
+            if args.refresh_locks or args.crate:
                 subprocess.run(["cargo", "tree", "--depth", "0", *config], check=True, cwd=directory, env=env)
             tree = subprocess.check_output(
                 ["cargo", "tree", "--locked", "--color", "never", "-i", "jade-waz",
