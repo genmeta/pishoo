@@ -34,7 +34,9 @@ impl Resolve for Peer {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// Drive the store and host on one event loop for this ordered install sequence.
+// The transport suite exercises multi-threaded HTTP/3 independently.
+#[tokio::test]
 #[ignore = "run alone; owns temporary TLS/DNS, needs OpenSSL 3 and loopback UDP"]
 async fn store_app_updates_exact_dependencies_through_the_management_api() {
     exercise_store_install(StoreScenario::Update).await;
@@ -512,10 +514,16 @@ async fn exercise_store_install(scenario: StoreScenario) {
             *req.body_mut() =
                 axum::body::Body::from(serde_json::json!({"packages":packages}).to_string());
             let response = management.clone().oneshot(req).await.unwrap();
-            assert_eq!(response.status(), http::StatusCode::OK);
+            let status = response.status();
             let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
                 .await
                 .unwrap();
+            assert_eq!(
+                status,
+                http::StatusCode::OK,
+                "install batch {names:?}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
             let response: Value = serde_json::from_slice(&bytes).unwrap();
             let installed = response["packages"].as_array().unwrap();
             assert_eq!(installed.len(), names.len());
