@@ -63,3 +63,29 @@ pub(crate) fn v4_database(profile: &crate::identity::IdentityProfile) -> rusqlit
     .unwrap();
     db
 }
+
+pub(crate) fn old_db(
+    profile: &crate::identity::IdentityProfile,
+    name: &str,
+    sql: &str,
+) -> rusqlite::Connection {
+    let path = profile.join(format!(".volume/sys/{name}"));
+    std::fs::create_dir_all(&path).unwrap();
+    let db = rusqlite::Connection::open(path.join("database")).unwrap();
+    db.execute_batch(sql).unwrap();
+    db
+}
+
+/// Released 0.9.2 stores settings and catalog grants in separate databases.
+pub(crate) fn legacy_catalog(profile: &crate::identity::IdentityProfile) -> rusqlite::Connection {
+    old_db(
+        profile,
+        "setting",
+        "CREATE TABLE setting(key,value); CREATE TABLE proxy_location(location,proxy_pass);",
+    );
+    old_db(profile, "access",
+        "CREATE TABLE contacts(id INTEGER PRIMARY KEY,name,subject_id,alias,description,status,requests,offers,expired_after,created_at,updated_at);
+         CREATE TABLE access_rules(id,grantee,method,api,effect,created_at,updated_at);
+         CREATE TABLE access_reviews(id,visitor,visitor_sid,method,api,stage,reason,expired_after,created_at,updated_at,remember,decided_at,grant_expires_at,consumed_at,invalidated_at);",
+    )
+}
