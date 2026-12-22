@@ -2204,6 +2204,7 @@ dependencies = [
 [[package]]
 name = "jade-waz"
 version = "0.1.0"
+source = "git+https://github.com/genmeta/gmutils.git?rev=dd3ca0f3815c3819aaae4551e96c0e7c2ac47578#dd3ca0f3815c3819aaae4551e96c0e7c2ac47578"
 dependencies = [
  "base64 0.22.1",
  "dhttp-identity",
