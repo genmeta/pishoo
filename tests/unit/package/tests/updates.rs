@@ -553,10 +553,20 @@ async fn same_version_promotes_only_after_a_confirmed_write_and_skips_repeated_w
     )
     .unwrap();
     assert_eq!(request().await.unwrap(), promoted);
-    let single = [(String::new(), "workspace".into(), "1.0.0".into())];
-    let batch = store::install_store_packages(&profile, &endpoint, &single, None, &sandbox)
-        .await
-        .unwrap();
+    let single =
+        [
+            releases::InstallTarget::parse(&json!({"name":"workspace","version":"1.0.0"}), false)
+                .unwrap(),
+        ];
+    let batch = store::install_store_packages(
+        &profile,
+        &endpoint,
+        &single,
+        store::Intent::Legacy(None),
+        &sandbox,
+    )
+    .await
+    .unwrap();
     assert_eq!(batch, json!([promoted]));
 }
 

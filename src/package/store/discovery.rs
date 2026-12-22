@@ -7,7 +7,7 @@ use jade_waz::signing::Format;
 use semver::Version;
 use serde_json::Value;
 
-use super::{DependencyEdge, Error, Registration, Release, Result, store_get};
+use super::{DependencyEdge, Error, Registration, Release, Resolutions, Result, store_get};
 use crate::package::{self, ReleaseGraph, conflict};
 
 const PAGE: usize = 40;
@@ -44,10 +44,13 @@ async fn page(endpoint: &dhttp::Endpoint, path: &str, index: usize) -> Result<Va
     Ok(result)
 }
 
-// The catalog search is fuzzy. Require exactly one canonical match over all
-// pages and use the authenticated publisher's history, never a display alias.
-async fn find_author(endpoint: &dhttp::Endpoint, name: &str) -> Result<Option<String>> {
-    let mut author = None;
+// Search only supplies a concrete version. The name lookup checks ownership
+// across *all* history, including publishers hidden by host/status filtering.
+async fn find_author(
+    endpoint: &dhttp::Endpoint,
+    name: &str,
+    resolved: &mut Resolutions,
+) -> Result<Option<String>> {
     let mut total = None;
     let query = name.replace('/', "%2F");
     for n in 1.. {
@@ -69,15 +72,26 @@ async fn find_author(endpoint: &dhttp::Endpoint, name: &str) -> Result<Option<St
             return Err(invalid());
         }
         for row in rows {
-            if text(row, "name")? == name && author.replace(publisher(row, name)?).is_some() {
-                return Err(conflict("package_name_conflict"));
+            if text(row, "name")? == name {
+                let listed = publisher(row, name)?;
+                let author =
+                    match super::resolve_author(endpoint, name, text(row, "version")?, resolved)
+                        .await
+                    {
+                        Err(Error::RouteNotFound) => return Ok(None),
+                        result => result?,
+                    };
+                if author != listed {
+                    return Err(conflict("package_name_conflict"));
+                }
+                return Ok(Some(author));
             }
         }
         if n * PAGE >= count {
             break;
         }
     }
-    Ok(author)
+    Ok(None)
 }
 
 #[derive(Clone)]
@@ -98,6 +112,9 @@ impl Candidate {
             "published" => {}
             "yanked" => return Ok(None),
             _ => return Err(invalid()),
+        }
+        if row.get("signature").is_some_and(Value::is_null) {
+            return Ok(None);
         }
         let version = package::release(text(row, "version")?).ok_or_else(invalid)?;
         if row.get("pishoo_version").is_some() {
@@ -145,6 +162,8 @@ impl Candidate {
             edge.requirement().ok_or_else(invalid)?;
             dependencies.push(edge);
         }
+        #[cfg(feature = "compat-wire")]
+        DependencyEdge::bind_client_pins(&mut dependencies, digest);
         Ok(Some(Self {
             author: author.into(),
             version,
@@ -210,9 +229,6 @@ pub(super) async fn history(
                     finished = true;
                     continue;
                 }
-                if row.get("signature").is_some_and(Value::is_null) {
-                    continue;
-                }
             }
             if let Some(candidate) = Candidate::read(row, name, author)?
                 && versions
@@ -255,13 +271,13 @@ impl Solver<'_> {
             let req = edge.requirement().ok_or_else(invalid)?;
             if let Some(row) = self.installed.matching(name, req) {
                 if edge.author.is_some() && edge.author != row.author {
-                    return Err(super::other_publisher(name));
+                    return Err(conflict("publisher_ownership_conflict"));
                 }
                 continue;
             }
             if let Some(row) = self.fixed.get(name.as_str()) {
                 if edge.author.is_some() && edge.author != row.author {
-                    return Err(super::other_publisher(name));
+                    return Err(conflict("publisher_ownership_conflict"));
                 }
                 if !req.matches(row.version.as_str()) {
                     return Ok(Search::Unsatisfied("dependency_version_conflict"));
@@ -270,7 +286,7 @@ impl Solver<'_> {
             }
             if let Some(candidate) = chosen.get(name) {
                 if edge.author.as_ref().is_some_and(|a| a != &candidate.author) {
-                    return Err(super::other_publisher(name));
+                    return Err(conflict("publisher_ownership_conflict"));
                 }
                 if !req.accepts(&candidate.version) {
                     return Ok(Search::Unsatisfied("dependency_version_conflict"));
@@ -288,14 +304,14 @@ impl Solver<'_> {
                     .highest(name)
                     .and_then(|row| row.author.clone());
                 if bound.is_some() && edge.author.is_some() && edge.author != bound {
-                    return Err(super::other_publisher(name));
+                    return Err(conflict("publisher_ownership_conflict"));
                 }
                 return Ok(Search::Fetch(name.clone(), bound.or(edge.author)));
             };
             let mut reason = "dependency_unavailable";
             for candidate in history {
                 if edge.author.as_ref().is_some_and(|a| a != &candidate.author) {
-                    return Err(super::other_publisher(name));
+                    return Err(conflict("publisher_ownership_conflict"));
                 }
                 if !req.accepts(&candidate.version) {
                     continue;
@@ -324,6 +340,7 @@ pub(super) async fn plan(
     resources: &[Release],
     mut missing: Vec<DependencyEdge>,
     verified: &mut BTreeMap<String, Release>,
+    resolved: &mut Resolutions,
 ) -> Result<Choices> {
     missing.sort_by(|a, b| a.name.cmp(&b.name));
     let mut solver = Solver {
@@ -360,12 +377,13 @@ pub(super) async fn plan(
                     {
                         continue;
                     }
+                    let version = candidate.version.to_string();
                     let (package, proof) = super::download_release(
                         endpoint,
                         &candidate.author,
                         name,
-                        &candidate.version.to_string(),
-                        None,
+                        &version,
+                        super::take_proof(resolved, &candidate.author, name, &version)?,
                     )
                     .await?;
                     let release = Release::new(package, &proof, None);
@@ -397,7 +415,7 @@ pub(super) async fn plan(
             Search::Fetch(name, bound) => {
                 let author = match bound {
                     Some(author) => Some(author),
-                    None => find_author(endpoint, &name).await?,
+                    None => find_author(endpoint, &name, resolved).await?,
                 };
                 let versions = match author {
                     None => vec![],

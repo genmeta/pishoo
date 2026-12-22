@@ -292,33 +292,19 @@ async fn pkg_management_request(
             std::slice::from_ref(&input)
         };
         let upgrade = collection && items.iter().any(|item| item.get("from_version").is_some());
-        let expected = if upgrade {
-            items
-                .iter()
-                .map(|item| {
-                    item["from_version"]
-                        .as_str()
-                        .filter(|v| release_version(v))
-                        .ok_or_else(|| Error::BadRequest("invalid or missing from_version".into()))
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
         let roots = items
             .iter()
-            .map(|value| releases::install_target(value, upgrade))
+            .map(|value| releases::InstallTarget::parse(value, upgrade))
             .collect::<Result<Vec<_>>>()?;
-        // Confirmed upgrades require the owner even with a delegated install grant.
-        if upgrade {
-            if from_lib {
-                return Err(Error::Denied);
-            }
-            crate::routes::require_owner(&endpoint, visitor.as_ref())?;
-        }
-        let expected = collection.then_some(expected.as_slice());
+        // An ACL grant permits installation. Only a direct owner can upgrade.
+        let direct = visitor.as_ref().filter(|_| !from_lib);
+        let intent = if collection {
+            store::Intent::Collection(direct)
+        } else {
+            store::Intent::Legacy(direct)
+        };
         let mut results =
-            store::install_store_packages(&profile, &endpoint, &roots, expected, &sandbox).await?;
+            store::install_store_packages(&profile, &endpoint, &roots, intent, &sandbox).await?;
         let body = if batch {
             serde_json::json!({"packages":results})
         } else {

@@ -111,11 +111,23 @@ impl Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::PackagePolicy { code, .. } => f.write_str(code),
-            Self::PackageInUse(dependents) => write!(
-                f,
-                "package is required by installed versions: {dependents:?}"
+            Self::PackagePolicy {
+                code: "publisher_ownership_conflict",
+                ..
+            } => f.write_str(
+                "package belongs to another author or its publisher could not be verified",
             ),
+            Self::PackagePolicy { code, .. } => f.write_str(code),
+            Self::PackageInUse(dependents) => {
+                f.write_str("Package is required by ")?;
+                for (i, (id, version)) in dependents.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{id}@{version}")?;
+                }
+                Ok(())
+            }
             Self::SigningStatusUnavailable => f.write_str("signing_status_unavailable"),
             Self::BadRequest(s)
             | Self::DatabaseLibConflict(s)

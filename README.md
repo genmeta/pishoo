@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.9.3-1f6feb?style=flat-square" alt="Version 0.9.3">
+  <img src="https://img.shields.io/badge/version-0.9.5--dev-1f6feb?style=flat-square" alt="Development version 0.9.5">
   <img src="https://img.shields.io/badge/Rust-2024-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4c956c?style=flat-square" alt="Apache-2.0 license"></a>
 </p>
@@ -28,7 +28,7 @@ Pishoo takes its name from Pixiu (貔貅), an auspicious creature in ancient Chi
 Pishoo 0.9 uses per-identity SQLite configuration, name-based access control,
 and WASM components. See the [Pishoo documentation](https://docs.dhttp.net/en/docs/core-components/pishoo) for configuration and usage.
 
-Pishoo **0.9.3** adds signed forwarding, identity appointments and upgradeable communication permissions. The upgrade baseline is Pishoo 0.9.2. [Release notes](CHANGELOG.md#093---2026-12-10)
+This development branch supports independent package upgrades and retains previous store versions. See the [release notes](CHANGELOG.md#unreleased) and [package format](WAZ.md).
 
 ### Local development build
 
@@ -124,7 +124,9 @@ account that owns the identity**, replacing `alice.smith` with its name:
 genmeta install workspace --id alice.smith
 ```
 
-The command calls the running identity's Pishoo installation API. Pishoo downloads and verifies the Workspace package and its declared dependencies. The page is available at `https://<identity>/app/workspace/` after installation. Selected versions must already be published to the store. Installation and updates use `POST /std/sys/pkg/install` with an exact `name` and `version` and an optional `author`. A `packages` array in the request installs or updates the requested releases in one transaction. The installed catalog is a JSON array at `GET /std/sys/pkg/list`. From 0.9.5, Workspace uses the package collection for independent upgrades. Discovery reports candidates using Registry history and installed requirements. Installation verifies each archive, all retained dependencies and the [shared database requirements](WAZ.md#shared-database-compatibility). Upgrades leave the other packages at their current versions.
+The running identity's host downloads and verifies Workspace and its required dependencies. Open `https://<identity>/app/workspace/` after installation. Update discovery uses Registry history and installed constraints. The host checks the signed archive, retained dependencies and [shared database requirements](WAZ.md#shared-database-compatibility) at installation. Independent upgrades retain older store releases and leave other packages unchanged.
+
+Installing a newer version of an existing store package requires a direct request from the identity owner, including through the legacy installation route. Omitting `from_version` does not grant upgrade authority. A batch checks the same condition for every selected package before downloading.
 
 Pishoo package installation and startup initialize native services and databases
 without downloading business Apps or invoking gmutils. Store unavailability does

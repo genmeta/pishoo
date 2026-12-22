@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 // Keep failed releases in the selection set so an explicit match still
 // returns 503. Only advertise healthy releases on a negotiation miss.
-fn candidates<'a>(
+pub(super) fn candidates<'a>(
     package: &'a PackageRuntime,
     bound: Option<&Requirement>,
 ) -> impl Iterator<Item = (Version, &'a ReleaseSlot)> {
@@ -27,20 +27,18 @@ pub(super) fn supported(
     id: &str,
     bound: Option<&Requirement>,
     serves: impl Fn(&Lib) -> bool,
-) -> Vec<Version> {
-    let Some(package) = sandbox.by_id.get(id) else {
-        return Vec::new();
-    };
-    if sandbox.tasks.is_closed() {
-        return Vec::new();
-    }
-    candidates(package, bound)
-        .filter_map(|(version, slot)| {
+) -> impl Iterator<Item = Version> {
+    sandbox
+        .by_id
+        .get(id)
+        .filter(|_| !sandbox.tasks.is_closed())
+        .into_iter()
+        .flat_map(move |package| candidates(package, bound))
+        .filter_map(move |(version, slot)| {
             let lib = slot.lib.as_ref()?;
             (!slot.errors.contains_key("lib") && !lib.database.is_paused() && serves(lib))
                 .then_some(version)
         })
-        .collect()
 }
 
 pub(super) fn select<'a>(

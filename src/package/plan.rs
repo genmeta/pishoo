@@ -230,28 +230,40 @@ impl<'a> ReleaseGraph<'a> {
 
     pub(super) fn provider(&self, edge: &DependencyEdge) -> Option<&'a Registration> {
         let row = self.matching(&edge.name, edge.requirement()?)?;
-        (row.author == edge.author).then_some(row)
+        // An unqualified signed dependency acquires its publisher when saved.
+        // A stored or explicitly named publisher must continue to match.
+        (edge.author.is_none() || row.author == edge.author).then_some(row)
     }
 
-    /// Select before checking readiness. A broken highest match must not
-    /// redirect a caller to another release.
+    /// Resolve a cycle once per release, including non-default providers.
+    pub(super) fn closure(
+        &self,
+        roots: impl IntoIterator<Item = &'a Registration>,
+    ) -> Result<BTreeMap<(&'a str, &'a str), &'a Registration>> {
+        let mut pending = roots.into_iter().collect::<Vec<_>>();
+        let mut selected = BTreeMap::new();
+        while let Some(row) = pending.pop() {
+            let key = (row.name.as_str(), row.version.as_str());
+            if selected.insert(key, row).is_some() {
+                continue;
+            }
+            for edge in &row.dependencies {
+                pending.push(self.provider(edge).ok_or_else(conflict)?);
+            }
+        }
+        Ok(selected)
+    }
+
+    /// A broken highest match must not redirect a caller to another release.
     pub(super) fn ready(
         &self,
         roots: impl IntoIterator<Item = &'a Registration>,
         root: &std::fs::File,
         sandbox: &super::Sandbox,
     ) -> Result<bool> {
-        let mut pending = roots.into_iter().collect::<Vec<_>>();
-        let mut visited = BTreeSet::new();
         let mut ready = true;
-        while let Some(row) = pending.pop() {
-            if !visited.insert((row.id.as_str(), row.version.as_str())) {
-                continue;
-            }
+        for row in self.closure(roots)?.into_values() {
             ready &= sandbox.release_ready(root, row)?;
-            for edge in &row.dependencies {
-                pending.push(self.provider(edge).ok_or_else(conflict)?);
-            }
         }
         Ok(ready)
     }
@@ -299,11 +311,7 @@ pub(super) fn check_set<'a>(
             if !graph.0.contains_key(edge.name.as_str()) {
                 return Err(super::conflict("dependency_unavailable"));
             }
-            let req = edge.requirement().ok_or_else(conflict)?;
-            let row = graph.matching(&edge.name, req).ok_or_else(conflict)?;
-            if edge.author.is_some() && row.author != edge.author {
-                return Err(conflict());
-            }
+            graph.provider(edge).ok_or_else(conflict)?;
         }
     }
     Ok(graph)

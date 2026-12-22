@@ -515,3 +515,98 @@ fn declared_failed_lib_distinguishes_a_missing_version_from_a_failed_selection()
     );
     assert_eq!(code(&sandbox, None), 404);
 }
+
+#[tokio::test]
+async fn app_pins_do_not_downgrade_or_disappear_during_a_pause() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let id = "dev.genmeta.tech.dhttp.net/std/comm/message";
+    let current = library(&sandbox, directory.path(), id, "0.4.0");
+    sandbox.insert_lib(id.into(), current.clone());
+    let app = sandbox.fixture_slot("client".into(), "1.0.0");
+    app.app_dependencies
+        .insert("bad".into(), (id.into(), "invalid".into()));
+    assert!(sandbox.app_versions("client").is_none());
+    sandbox
+        .fixture_slot("client".into(), "1.0.0")
+        .app_dependencies
+        .insert("std/comm/message".into(), (id.into(), "^0.4".into()));
+    {
+        let _paused = current.database.pause().unwrap();
+        assert_eq!(
+            sandbox.app_versions("client").unwrap(),
+            r#"{"std/comm/message":"0.4.0"}"#
+        );
+    }
+    sandbox.put(
+        id,
+        "0.4.1",
+        "0.4.0",
+        ReleaseSlot {
+            errors: BTreeMap::from([("lib", "cannot load".into())]),
+            standard_paths: vec!["/comm/message".into()],
+            ..ReleaseSlot::default()
+        },
+    );
+    assert_eq!(
+        sandbox.app_versions("client").unwrap(),
+        r#"{"std/comm/message":"0.4.1"}"#
+    );
+    let mut req = request(None);
+    req.headers_mut()
+        .insert("accept-version", "=0.4.1".parse().unwrap());
+    let Err(rejection) = select_library(&sandbox, &req) else {
+        panic!("routed a failed release")
+    };
+    assert_eq!(
+        rejection.into_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn app_entry_head_keeps_pins_on_revalidation_but_omits_them_on_redirect() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("index.html"), b"hello").unwrap();
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let provider = "dev.genmeta.tech.dhttp.net/std/comm/message";
+    let lib = library(&sandbox, directory.path(), provider, "0.4.1");
+    sandbox.insert_lib(provider.into(), lib);
+    let client = "alice.dhttp.net/client";
+    sandbox.insert_app(
+        client.into(),
+        (
+            "1.0.0".into(),
+            Arc::new(std::fs::File::open(directory.path()).unwrap()),
+        ),
+    );
+    sandbox
+        .fixture_slot(client.into(), "1.0.0")
+        .app_dependencies
+        .insert("std/comm/message".into(), (provider.into(), "^0.4".into()));
+    let endpoint = crate::test_support::identity::endpoint("alice");
+    let router = super::api_router(&sandbox, endpoint.clone());
+    let head = |path: &str| {
+        Request::head(path)
+            .extension(endpoint.local_authority().unwrap().unwrap())
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    let redirect = router.clone().oneshot(head("/app/client")).await.unwrap();
+    assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert!(!redirect.headers().contains_key("pishoo-app-versions"));
+    let first = router.clone().oneshot(head("/app/client/")).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let mut conditional = head("/app/client/");
+    conditional
+        .headers_mut()
+        .insert("if-none-match", first.headers()["etag"].clone());
+    let cached = router.oneshot(conditional).await.unwrap();
+    assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+    for response in [first, cached] {
+        assert_eq!(
+            response.headers()["pishoo-app-versions"],
+            r#"{"std/comm/message":"0.4.1"}"#
+        );
+    }
+}

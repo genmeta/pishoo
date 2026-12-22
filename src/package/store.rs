@@ -18,6 +18,7 @@ use super::{
     format::VerifiedPackage,
     model::{DependencyEdge, InstalledRelease, Registration, ReleaseVersion},
     plan::Baseline,
+    releases::InstallTarget,
     version::Requirement,
 };
 use crate::{Error, Result, identity::IdentityProfile};
@@ -52,12 +53,27 @@ struct Resolution {
     proof: Option<Value>,
 }
 
+type Resolutions = HashMap<(String, String), Resolution>;
+
+fn take_proof(
+    resolved: &mut Resolutions,
+    author: &str,
+    name: &str,
+    version: &str,
+) -> Result<Option<Value>> {
+    match resolved.get_mut(&(name.to_owned(), version.to_owned())) {
+        Some(row) if row.author != author => Err(super::conflict("package_name_conflict")),
+        Some(row) => Ok(row.proof.take()),
+        None => Ok(None),
+    }
+}
+
 // Resolve only through the authenticated, pinned store, then verify the canonical release normally.
 async fn resolve_author(
     endpoint: &dhttp::Endpoint,
     name: &str,
     version: &str,
-    resolved: &mut HashMap<(String, String), Resolution>,
+    resolved: &mut Resolutions,
 ) -> Result<String> {
     let key = (name.to_owned(), version.to_owned());
     if let Some(resolution) = resolved.get(&key) {
@@ -180,6 +196,35 @@ impl Release {
         Ok(())
     }
 
+    // Both installation paths require proof before assigning an owner to an
+    // older unbound registration. A development build is never publisher proof.
+    async fn bind_publisher(
+        &mut self,
+        endpoint: &dhttp::Endpoint,
+        catalog: &super::registry::Catalog,
+    ) -> Result<()> {
+        let target = self.registration();
+        let Some(old) = catalog.persisted_default(&target.name) else {
+            return Ok(());
+        };
+        if old.is_deployed_waz() || old.author_owner_hash.is_some() {
+            return Ok(());
+        }
+        let author = old
+            .author
+            .as_deref()
+            .filter(|_| old.id == target.id)
+            .ok_or_else(|| super::conflict("publisher_ownership_conflict"))?;
+        let (previous, _) =
+            download_release(endpoint, author, &old.name, old.version.as_str(), None)
+                .await
+                .map_err(|error| match error {
+                    Error::RouteNotFound => super::conflict("publisher_ownership_conflict"),
+                    other => other,
+                })?;
+        self.bind_previous(catalog.versions(&old.name), previous)
+    }
+
     pub(super) fn previous(&self) -> Option<&Registration> {
         self.previous.as_ref()
     }
@@ -210,12 +255,20 @@ async fn download_release(
         || metadata["author"] != publisher
         || metadata["name"] != name
         || metadata["version"] != version
-        || metadata["status"] != "published"
         || metadata["download_path"] != download
     {
         return Err(Error::InvalidComponent(
             "store release identity, status or download path changed".into(),
         ));
+    }
+    match metadata["status"].as_str() {
+        Some("published") => {}
+        Some("yanked") => return Err(super::signing::policy("yanked", http::StatusCode::GONE)),
+        _ => {
+            return Err(Error::InvalidComponent(
+                "invalid store release status".into(),
+            ));
+        }
     }
     // Legacy metadata remains auditable, but its bytes are no longer eligible
     // for new installation. Classify this before Registry rejects the download.
@@ -245,15 +298,27 @@ pub(crate) async fn install_store_package(
     version: &str,
     sandbox: &Arc<RwLock<Sandbox>>,
 ) -> Result<Value> {
-    let request = (publisher.to_owned(), name.to_owned(), version.to_owned());
-    let result = install_store_packages(profile, endpoint, &[request], None, sandbox).await?;
+    let request = InstallTarget {
+        author: (!publisher.is_empty()).then(|| publisher.to_owned()),
+        name: name.to_owned(),
+        version: version.to_owned(),
+        from_version: None,
+    };
+    let result =
+        install_store_packages(profile, endpoint, &[request], Intent::Legacy(None), sandbox)
+            .await?;
     Ok(result[0].clone())
 }
 
 fn reuse_installed(
     profile: &IdentityProfile,
     sandbox: &Sandbox,
-    (publisher, name, version): &(String, String, String),
+    InstallTarget {
+        author: publisher,
+        name,
+        version,
+        ..
+    }: &InstallTarget,
 ) -> Result<Option<Value>> {
     if sandbox.tasks.is_closed() {
         return Err(Error::Denied);
@@ -271,7 +336,7 @@ fn reuse_installed(
         || !entry
             .author
             .as_deref()
-            .is_some_and(|author| publisher.is_empty() || author == publisher)
+            .is_some_and(|author| publisher.as_deref().is_none_or(|p| author == p))
         || entry.is_development()
         || entry.package_sha256.is_none()
         || !super::ReleaseGraph::installed(
@@ -297,21 +362,9 @@ fn reuse_installed(
     Ok(Some(document))
 }
 
-fn other_publisher(name: &str) -> Error {
-    Error::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        format!("package {name} is already installed by another author"),
-    ))
-}
-
-pub(super) async fn install_store_packages(
-    profile: &IdentityProfile,
-    endpoint: &dhttp::Endpoint,
-    requests: &[(String, String, String)],
-    collection: Option<&[&str]>,
-    sandbox: &Arc<RwLock<Sandbox>>,
-) -> Result<Value> {
-    install(profile, endpoint, requests, collection, sandbox, Vec::new()).await
+pub(super) enum Intent<'a> {
+    Legacy(Option<&'a access_control::Visitor>),
+    Collection(Option<&'a access_control::Visitor>),
 }
 
 pub(super) async fn deploy(
@@ -320,24 +373,33 @@ pub(super) async fn deploy(
     sandbox: &Arc<RwLock<Sandbox>>,
     local: Vec<Release>,
 ) -> Result<()> {
-    install(profile, endpoint, &[], None, sandbox, local)
-        .await
-        .map(|_| ())
-        .map_err(|error| match error {
-            Error::RouteNotFound => super::conflict("dependency_unavailable"),
-            other => other,
-        })
+    acquire(
+        profile,
+        endpoint,
+        sandbox,
+        snapshot(profile).await?,
+        &[],
+        BTreeMap::new(),
+        local,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| match error {
+        Error::RouteNotFound => super::conflict("dependency_unavailable"),
+        other => other,
+    })
 }
 
 // A repair and a newly resolved dependency share a single download per name.
 fn select_download(
-    selected: &mut HashMap<String, String>,
+    selected: &mut BTreeMap<String, ReleaseVersion>,
     name: &str,
     version: &str,
 ) -> Result<()> {
     if selected
         .entry(name.into())
-        .or_insert_with(|| version.to_owned())
+        .or_insert_with(|| ReleaseVersion::new(version.to_owned()))
+        .as_str()
         != version
     {
         return Err(super::conflict("dependency_version_conflict"));
@@ -345,22 +407,25 @@ fn select_download(
     Ok(())
 }
 
-async fn install(
+async fn snapshot(profile: &IdentityProfile) -> Result<Baseline> {
+    let profile = profile.clone();
+    tokio::task::spawn_blocking(move || Baseline::read(&profile)).await?
+}
+
+pub(super) async fn install_store_packages(
     profile: &IdentityProfile,
     endpoint: &dhttp::Endpoint,
-    requests: &[(String, String, String)],
-    collection: Option<&[&str]>,
+    requests: &[InstallTarget],
+    intent: Intent<'_>,
     sandbox: &Arc<RwLock<Sandbox>>,
-    mut resources: Vec<Release>,
 ) -> Result<Value> {
-    let deploying = !resources.is_empty();
-    if !(1..=jade_waz::deploy::MAX_PACKAGES).contains(&(requests.len() + resources.len())) {
+    if !(1..=jade_waz::deploy::MAX_PACKAGES).contains(&requests.len()) {
         return Err(Error::BadRequest(
             "installation requires 1 to 100 roots".into(),
         ));
     }
     let mut targets = BTreeMap::new();
-    for (_, name, version) in requests {
+    for InstallTarget { name, version, .. } in requests {
         super::valid_id(name)?;
         if targets.contains_key(name.as_str()) {
             return Err(Error::BadRequest("duplicate installation root".into()));
@@ -374,7 +439,7 @@ async fn install(
     // Match the published offline fast path for both forms of a single
     // target. Never promote one root before a larger batch can commit.
     if let [request] = requests
-        && collection.is_none_or(<[_]>::is_empty)
+        && request.from_version.is_none()
     {
         let profile = profile.clone();
         let sandbox = sandbox.clone();
@@ -387,24 +452,49 @@ async fn install(
             return Ok(Value::Array(vec![package]));
         }
     }
-    let mut baseline = tokio::task::spawn_blocking({
-        let profile = profile.clone();
-        move || Baseline::read(&profile)
-    })
-    .await??;
-    // A collection upgrade uses only the selected releases and the installed
-    // snapshot. Never enter first-install discovery or repair another package.
-    if let Some(expected) = collection
-        && (!expected.is_empty()
-            || requests.iter().any(|(_, name, _)| {
-                baseline.installed.active(name).is_some_and(|old| {
-                    !old.is_development() && targets[name].parsed() > old.version.parsed()
+    let mut baseline = snapshot(profile).await?;
+    // Derive the operation from the same snapshot rechecked before commit.
+    // Omitting the optimistic precondition cannot turn an upgrade into a fresh install.
+    let upgrade = requests.iter().any(|target| {
+        target.from_version.is_some()
+            || baseline
+                .installed
+                .persisted_default(&target.name)
+                .is_some_and(|old| {
+                    !old.is_development() && targets[&target.name].parsed() > old.version.parsed()
                 })
-            }))
-    {
-        let resources = updates::prepare(endpoint, &mut baseline, requests, expected).await?;
+    });
+    if upgrade {
+        let (Intent::Legacy(visitor) | Intent::Collection(visitor)) = intent;
+        crate::routes::require_owner(endpoint, visitor)?;
+    }
+    if upgrade && matches!(intent, Intent::Collection(_)) {
+        let resources = updates::prepare(endpoint, &mut baseline, requests).await?;
         return publish(profile, sandbox, baseline, resources).await;
     }
+    acquire(
+        profile,
+        endpoint,
+        sandbox,
+        baseline,
+        requests,
+        targets,
+        Vec::new(),
+    )
+    .await
+}
+
+// Only a first install, legacy install or deployment can acquire dependencies.
+async fn acquire(
+    profile: &IdentityProfile,
+    endpoint: &dhttp::Endpoint,
+    sandbox: &Arc<RwLock<Sandbox>>,
+    mut baseline: Baseline,
+    requests: &[InstallTarget],
+    mut targets: BTreeMap<String, ReleaseVersion>,
+    mut resources: Vec<Release>,
+) -> Result<Value> {
+    let deploying = !resources.is_empty();
     // Check files only for dependencies selected by this request. No file
     // handles or runtime instances survive a store request.
     let reusable = async |entry: &Registration| {
@@ -441,28 +531,23 @@ async fn install(
             .registrations()
             .filter(|row| !row.is_development() || (deploying && !local.contains_key(&row.name))),
     );
-    for (author, name, _) in requests {
-        if !author.is_empty()
-            && installed
-                .active(name)
-                .is_some_and(|p| p.author.as_ref() != Some(author))
-        {
-            return Err(other_publisher(name));
+    for InstallTarget { author, name, .. } in requests {
+        if author.is_some() && installed.active(name).is_some_and(|p| p.author != *author) {
+            return Err(super::conflict("publisher_ownership_conflict"));
         }
     }
     let mut resolved = HashMap::new();
     let mut roots = HashMap::new();
-    let mut selected_versions = HashMap::new();
-    for (index, (author, name, version)) in requests.iter().enumerate() {
-        let author = if author.is_empty() {
-            resolve_author(endpoint, name, version, &mut resolved).await?
-        } else {
-            author.clone()
+    for (index, target) in requests.iter().enumerate() {
+        let name = &target.name;
+        let version = &target.version;
+        let author = match &target.author {
+            Some(author) => author.clone(),
+            None => resolve_author(endpoint, name, version, &mut resolved).await?,
         };
         let id = format!("{author}/{name}");
         super::valid_id(&id)?;
         roots.insert((id, version.clone()), index);
-        selected_versions.insert(name.clone(), version.clone());
         pending.push((author, name.clone(), version.clone()));
     }
     pending.reverse();
@@ -479,11 +564,12 @@ async fn install(
                 &resources,
                 std::mem::take(&mut missing),
                 &mut verified,
+                &mut resolved,
             )
             .await?;
             for (name, candidate) in choices {
                 let version = candidate.version.to_string();
-                targets.insert(name.clone(), ReleaseVersion::new(version.clone()));
+                select_download(&mut targets, &name, &version)?;
                 pending.push((candidate.author.clone(), name.clone(), version));
                 planned.insert(name, candidate);
             }
@@ -516,13 +602,13 @@ async fn install(
             // discovery starts. Do not fetch a repair that cannot be committed.
             for edge in missing.iter().filter(|edge| edge.name == name) {
                 if edge.author.as_ref().is_some_and(|a| a != &publisher) {
-                    return Err(other_publisher(&name));
+                    return Err(super::conflict("publisher_ownership_conflict"));
                 }
                 if !edge.requirement().is_some_and(|req| req.matches(&version)) {
                     return Err(super::conflict("dependency_version_conflict"));
                 }
             }
-            select_download(&mut selected_versions, &name, &version)?;
+            select_download(&mut targets, &name, &version)?;
             if installed
                 .get(&name, &version)
                 .is_some_and(Registration::is_deployed_waz)
@@ -538,13 +624,10 @@ async fn install(
                 .iter()
                 .any(|other| other.registration().id != id && other.registration().name == name)
             {
-                return Err(Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "conflicting package authors",
-                )));
+                return Err(super::conflict("package_name_conflict"));
             }
             if installed.active(&name).is_some_and(|p| p.id != id) {
-                return Err(other_publisher(&name));
+                return Err(super::conflict("publisher_ownership_conflict"));
             }
             let mut release = if let Some(cached) = verified.remove(&name) {
                 let metadata = cached.registration();
@@ -561,10 +644,7 @@ async fn install(
                     &publisher,
                     &name,
                     &version,
-                    resolved
-                        .get_mut(&(name.clone(), version.clone()))
-                        .filter(|r| r.author == publisher)
-                        .and_then(|r| r.proof.take()),
+                    take_proof(&mut resolved, &publisher, &name, &version)?,
                 )
                 .await?;
                 Release::new(package, &proof, request_index)
@@ -578,20 +658,7 @@ async fn install(
                         .map_err(|_| Error::InvalidComponent("invalid WAZ format".into()))?,
                 )?;
             }
-            if let Some(current) = installed.persisted_default(&name).filter(|p| p.id == id)
-                && !current.is_deployed_waz()
-                && current.author_owner_hash.is_none()
-            {
-                let old_version = current.version.as_str();
-                let (previous, _) =
-                    download_release(endpoint, &publisher, &name, old_version, None)
-                        .await
-                        .map_err(|e| match e {
-                            Error::SigningStatusUnavailable => e,
-                            _ => super::conflict("publisher_ownership_conflict"),
-                        })?;
-                release.bind_previous(installed.versions(&name), previous)?;
-            }
+            release.bind_publisher(endpoint, installed).await?;
             resources.push(release);
             &resources.last().unwrap().registration().dependencies
         };
@@ -603,7 +670,7 @@ async fn install(
             if let Some(index) = local.get(name) {
                 let supplied = resources[*index].registration();
                 if dep.author.is_some() && dep.author != supplied.author {
-                    return Err(other_publisher(name));
+                    return Err(super::conflict("publisher_ownership_conflict"));
                 }
                 if !req.matches(supplied.version.as_str()) {
                     return Err(super::conflict("dependency_version_conflict"));
@@ -622,7 +689,7 @@ async fn install(
             }
             let version = resolve_requirement(dep, targets.get(name), installed)?;
             if installed.is_none_or(|v| v.as_str() != version) {
-                select_download(&mut selected_versions, name, &version)?;
+                select_download(&mut targets, name, &version)?;
             }
             let known = dep
                 .author
@@ -718,6 +785,24 @@ fn resolve_requirement(
         .ok_or_else(conflict)
 }
 
+fn check_store_status(status: http::StatusCode) -> Result<()> {
+    use http::StatusCode as Status;
+    match status {
+        Status::NOT_FOUND => Err(Error::RouteNotFound),
+        Status::GONE => Err(super::signing::policy("yanked", status)),
+        Status::REQUEST_TIMEOUT | Status::TOO_MANY_REQUESTS => Err(Error::SigningStatusUnavailable),
+        Status::UNAUTHORIZED | Status::FORBIDDEN => Err(super::signing::policy(
+            "store_request_rejected",
+            Status::BAD_GATEWAY,
+        )),
+        s if s.is_server_error() => Err(Error::SigningStatusUnavailable),
+        s if s == Status::OK || s.is_client_error() => Ok(()),
+        _ => Err(Error::InvalidComponent(
+            "unexpected store response status".into(),
+        )),
+    }
+}
+
 async fn store_get(endpoint: &dhttp::Endpoint, path: &str, limit: usize) -> Result<Vec<u8>> {
     tokio::time::timeout(Duration::from_secs(120), async {
         let uri = format!("https://{STORE_NAME}{path}")
@@ -751,27 +836,22 @@ async fn store_get(endpoint: &dhttp::Endpoint, path: &str, limit: usize) -> Resu
                 "store identity does not match the pinned owner".into(),
             ));
         }
-        match response.status() {
-            http::StatusCode::OK => {}
-            http::StatusCode::NOT_FOUND => return Err(Error::RouteNotFound),
-            http::StatusCode::GONE => {
-                return Err(Error::BadRequest("store version has been withdrawn".into()));
-            }
-            _ => {
-                return Err(Error::SigningStatusUnavailable);
-            }
-        }
-        if !response
-            .headers()
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case(content_type))
+        let status = response.status();
+        check_store_status(status)?;
+        let rejected = status.is_client_error();
+        if !rejected
+            && !response
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case(content_type))
         {
             return Err(Error::InvalidComponent(
                 "unexpected store response content type".into(),
             ));
         }
+        let limit = if rejected { 64 * 1024 } else { limit };
         let mut body = response.into_body();
         let mut bytes = Vec::new();
         use http_body_util::BodyExt;
@@ -787,10 +867,38 @@ async fn store_get(endpoint: &dhttp::Endpoint, path: &str, limit: usize) -> Resu
             }
             bytes.extend_from_slice(&data);
         }
+        if rejected {
+            return Err(store_rejection(status, &bytes));
+        }
         Ok(bytes)
     })
     .await
     .map_err(|_| Error::SigningStatusUnavailable)?
+}
+
+// Registry uses {code,message}. Preserve the authenticated refusal without
+// forwarding arbitrary remote text or turning a policy denial into a retry.
+fn store_rejection(status: http::StatusCode, bytes: &[u8]) -> Error {
+    let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+    let known = [
+        "invalid_request",
+        "package_name_conflict",
+        "package_version_conflict",
+        "package_policy_upgrade_required",
+        "publisher_ownership_conflict",
+        "developer_certificate_required",
+        "signing_certificate_untrusted",
+        "signing_certificate_revoked",
+        "signing_identity_mismatch",
+        "package_signature_invalid",
+        "signing_revocation_list_invalid",
+        "signing_revocation_list_stale",
+    ];
+    let code = known
+        .into_iter()
+        .find(|&key| body["code"] == key)
+        .unwrap_or("store_request_rejected");
+    super::signing::policy(code, status)
 }
 
 #[cfg(test)]
@@ -892,6 +1000,8 @@ fn verify_release_at(
             "publisher owner_hash differs from the authenticated store proof",
         ));
     }
+    #[cfg(feature = "compat-wire")]
+    DependencyEdge::bind_client_pins(&mut package.manifest.release.dependencies, &digest);
     package.manifest.release.package_sha256 = Some(digest);
     Ok(package)
 }

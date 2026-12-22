@@ -659,33 +659,6 @@ impl Sandbox {
         result.unwrap_or_else(reject_api)
     }
 
-    // Return only the concrete Libs declared by this mounted App. A visitor
-    // does not need permission to enumerate or inspect installed packages.
-    fn app_versions(&self, id: &str) -> Option<http::HeaderValue> {
-        let dependencies = &self.active(id)?.app_dependencies;
-        if dependencies.is_empty() {
-            return None;
-        }
-        let mut pins = BTreeMap::new();
-        for (name, (provider, raw)) in dependencies {
-            let Some(package) = self.by_id.get(provider) else {
-                continue;
-            };
-            let requirement = crate::package::version::Requirement::dependency(raw)?;
-            if let Some(version) = package
-                .releases
-                .iter()
-                .filter(|(_, slot)| slot.lib.is_some() && !slot.errors.contains_key("lib"))
-                .filter_map(|(v, _)| crate::package::release(v))
-                .filter(|v| requirement.accepts(v))
-                .max()
-            {
-                pins.insert(name, version.to_string());
-            }
-        }
-        http::HeaderValue::from_str(&serde_json::to_string(&pins).ok()?).ok()
-    }
-
     pub(crate) fn mounted_app(
         &self,
         tail: &str,
@@ -712,12 +685,11 @@ impl Sandbox {
                 let current = sandbox.read().unwrap();
                 current.mounted_app(tail).map(|(id, mount, directory)| {
                     let suffix = &tail[mount.len()..];
-                    let versions =
-                        if request.method() == http::Method::HEAD && matches!(suffix, "" | "/") {
-                            current.app_versions(id)
-                        } else {
-                            None
-                        };
+                    let versions = if request.method() == http::Method::HEAD && suffix == "/" {
+                        current.app_versions(id)
+                    } else {
+                        None
+                    };
                     (directory.cloned(), suffix.to_owned(), versions)
                 })
             };
@@ -732,7 +704,8 @@ impl Sandbox {
                 };
                 return result
                     .map(|mut response| {
-                        if response.status().is_success()
+                        if (response.status().is_success()
+                            || response.status() == http::StatusCode::NOT_MODIFIED)
                             && let Some(versions) = versions
                         {
                             response

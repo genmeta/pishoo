@@ -138,3 +138,41 @@ fn rejects_changed_or_wrong_identity_and_filters_withdrawn_or_unsupported_releas
     row["author"] = "other.dhttp.net".into();
     assert!(read(&row).is_err());
 }
+
+#[cfg(feature = "compat-wire")]
+#[test]
+fn only_the_released_browser_archive_narrows_a_bare_v2_requirement() {
+    let mut row = json!({
+        "id":format!("{AUTHOR}/introduction"),"name":"introduction","author":AUTHOR,
+        "version":"0.1.7","status":"published","waz_format":"waz/2",
+        "package_sha256":"e5731c71780ee9b91ccc574ff55013c43240053297bf2bfe26df84a5ef53c4ae",
+        "dependencies":[{"name":"std/profile","version":"0.3.4"}],
+    });
+    let read = |row: &Value| {
+        Candidate::read(row, "introduction", AUTHOR)
+            .unwrap()
+            .unwrap()
+    };
+    let signed = read(&row);
+    assert_eq!(signed.dependencies[0].version(), "0.3.4");
+    assert_eq!(signed.dependencies[0].selector(), "=0.3.4");
+    assert!(
+        !signed.dependencies[0]
+            .requirement()
+            .unwrap()
+            .matches("0.3.5")
+    );
+    row["package_sha256"] = "d".repeat(64).into();
+    assert!(
+        read(&row).dependencies[0]
+            .requirement()
+            .unwrap()
+            .matches("0.3.5")
+    );
+    row["signature"] = Value::Null;
+    assert!(
+        Candidate::read(&row, "introduction", AUTHOR)
+            .unwrap()
+            .is_none()
+    );
+}
