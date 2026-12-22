@@ -1,6 +1,7 @@
 use rusqlite::params;
 
 use super::*;
+use crate::test_support::old_db;
 
 fn profile() -> (tempfile::TempDir, IdentityProfile) {
     let root = tempfile::tempdir().unwrap();
@@ -86,29 +87,14 @@ fn experimental_identity_database_is_left_on_disk_and_ignored() {
     );
 }
 
-fn old_db(profile: &IdentityProfile, name: &str, sql: &str) -> Connection {
-    let path = profile.join(format!(".volume/sys/{name}"));
-    std::fs::create_dir_all(&path).unwrap();
-    let db = Connection::open(path.join("database")).unwrap();
-    db.execute_batch(sql).unwrap();
-    db
-}
-
 #[test]
 fn catalog_migration_preserves_modern_rules_and_runs_once() {
     let (_root, profile) = profile();
     let old = "/std/acl/permissions";
     let new = "/std/acl/permission/list";
-    old_db(
-        &profile,
-        "setting",
-        "CREATE TABLE setting(key,value); CREATE TABLE proxy_location(location,proxy_pass);",
-    );
-    old_db(&profile, "access",
-        "CREATE TABLE contacts(id INTEGER PRIMARY KEY,name,subject_id,alias,description,status,requests,offers,expired_after,created_at,updated_at);
-         CREATE TABLE access_rules(id,grantee,method,api,effect,created_at,updated_at);
-         CREATE TABLE access_reviews(id,visitor,visitor_sid,method,api,stage,reason,expired_after,created_at,updated_at,remember,decided_at,grant_expires_at,consumed_at,invalidated_at);
-         INSERT INTO access_rules VALUES
+    crate::test_support::legacy_catalog(&profile)
+        .execute_batch(
+            "INSERT INTO access_rules VALUES
          (1,'*?','GET','/std/acl/permissions','allow',1,2),
          (2,'**','GET','/std/acl/permission/list','deny',3,4),
          (3,'alice.dhttp.net','GET','/std/acl/permissions','allow',1,2),
@@ -122,7 +108,8 @@ fn catalog_migration_preserves_modern_rules_and_runs_once() {
            (1,'alice.dhttp.net',printf('%064x',1),'GET','/std/acl/permissions',0,'old',9,1,2),
            (2,'alice.dhttp.net',printf('%064x',1),'GET','/std/acl/permission/list',0,'new',9,3,4),
            (3,'bob.dhttp.net',printf('%064x',2),'GET','/std/acl/permissions',1,'old',9,1,2);",
-    );
+        )
+        .unwrap();
     initialize_config(&profile).unwrap();
     let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     assert_eq!(schema_version(&db).unwrap(), 5);
