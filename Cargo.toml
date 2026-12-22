@@ -14,7 +14,7 @@ default = ["compat-wire"]
 compat-wire = []
 
 [dependencies]
-zip = { version = "6", default-features = false, features = ["deflate"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 url = "2"
 ddns = { version = "0.9.0", package = "dyns" }
 dhttp = { version = "0.8.0", features = ["home"] }

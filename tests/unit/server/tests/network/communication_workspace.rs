@@ -60,7 +60,12 @@ fn install_services(artifacts: &Path, profile: &IdentityProfile, runtime: Arc<Wa
                 if entry.is_dir() {
                     continue;
                 }
-                let Some(leaf) = entry.name().strip_prefix("web/").map(str::to_owned) else {
+                let Some(leaf) = entry
+                    .name()
+                    .unwrap()
+                    .strip_prefix("web/")
+                    .map(str::to_owned)
+                else {
                     continue;
                 };
                 let mut data = Vec::new();
