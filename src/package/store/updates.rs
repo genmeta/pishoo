@@ -35,51 +35,19 @@ fn check_target<'a>(
     Ok(old)
 }
 
-async fn fetch(
-    endpoint: &dhttp::Endpoint,
-    catalog: &Catalog,
-    old: &Registration,
-    version: &str,
-    index: usize,
-) -> Result<Release> {
-    let author = old
-        .author
-        .as_deref()
-        .ok_or_else(|| conflict("publisher_ownership_conflict"))?;
-    let (package, proof) = download_release(endpoint, author, &old.name, version, None).await?;
-    let mut release = Release::new(package, &proof, Some(index));
-    if old.author_owner_hash.is_none() {
-        let (previous, _) =
-            download_release(endpoint, author, &old.name, old.version.as_str(), None).await?;
-        release.bind_previous(catalog.versions(&old.name), previous)?;
-    }
-    Ok(release)
-}
-
-// Validate all retained edges first. Then walk only the new roots' actual
-// provider selections for the file/readiness checks, cutting cycles by release.
+// Only reused releases need a file check against the current sandbox.
 fn providers<'a>(
     graph: &ReleaseGraph<'a>,
     targets: &[&'a Registration],
 ) -> Result<BTreeSet<(String, String)>> {
-    let mut pending = targets.to_vec();
-    let mut reused = BTreeSet::new();
-    while let Some(caller) = pending.pop() {
-        for edge in &caller.dependencies {
-            let provider = edge
-                .requirement()
-                .and_then(|req| graph.matching(&edge.name, req))
-                .ok_or_else(|| conflict("dependency_version_conflict"))?;
-            if !targets
-                .iter()
-                .any(|t| t.name == provider.name && t.version == provider.version)
-                && reused.insert((provider.name.clone(), provider.version.as_str().to_owned()))
-            {
-                pending.push(provider);
-            }
-        }
+    let mut selected = graph.closure(targets.iter().copied())?;
+    for target in targets {
+        selected.remove(&(target.name.as_str(), target.version.as_str()));
     }
-    Ok(reused)
+    Ok(selected
+        .into_keys()
+        .map(|(name, version)| (name.into(), version.into()))
+        .collect())
 }
 
 fn check(baseline: &Baseline, releases: &[Release]) -> Result<BTreeSet<(String, String)>> {
@@ -128,19 +96,30 @@ fn check(baseline: &Baseline, releases: &[Release]) -> Result<BTreeSet<(String, 
 pub(super) async fn prepare(
     endpoint: &dhttp::Endpoint,
     baseline: &mut Baseline,
-    requests: &[(String, String, String)],
-    expected: &[&str],
+    requests: &[super::InstallTarget],
 ) -> Result<Vec<Release>> {
     let catalog = &baseline.installed;
     // Validate the entire batch before the first network request.
     let mut targets = Vec::with_capacity(requests.len());
-    for (i, (author, name, version)) in requests.iter().enumerate() {
-        let old = check_target(catalog, author, name, version, expected.get(i).copied())?;
-        targets.push((old, version));
+    for request in requests {
+        let old = check_target(
+            catalog,
+            request.author.as_deref().unwrap_or_default(),
+            &request.name,
+            &request.version,
+            request.from_version.as_deref(),
+        )?;
+        targets.push((old, &request.version));
     }
     let mut releases = Vec::with_capacity(targets.len());
     for (index, (old, version)) in targets.into_iter().enumerate() {
-        let release = fetch(endpoint, catalog, old, version, index).await?;
+        let author = old
+            .author
+            .as_deref()
+            .ok_or_else(|| conflict("publisher_ownership_conflict"))?;
+        let (package, proof) = download_release(endpoint, author, &old.name, version, None).await?;
+        let mut release = Release::new(package, &proof, Some(index));
+        release.bind_publisher(endpoint, catalog).await?;
         // A batch cannot make an otherwise blocked single upgrade eligible.
         if requests.len() > 1 {
             check(baseline, std::slice::from_ref(&release))?;
@@ -181,11 +160,10 @@ async fn latest(
         .collect::<Result<Vec<_>>>()?;
     for candidate in discovery::history(endpoint, name, author, Some(version)).await? {
         if !allowed.iter().all(|req| req.accepts(&candidate.version))
-            || !candidate.dependencies.iter().all(|edge| {
-                edge.requirement()
-                    .and_then(|req| available.matching(&edge.name, req))
-                    .is_some_and(|row| edge.author.is_none() || row.author == edge.author)
-            })
+            || !candidate
+                .dependencies
+                .iter()
+                .all(|edge| available.provider(edge).is_some())
         {
             continue;
         }

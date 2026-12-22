@@ -795,3 +795,41 @@ async fn collection_reads_are_snapshot_only_and_replacement_requires_an_owner() 
     }
     assert_eq!(before, registry::release_snapshot(&profile).unwrap());
 }
+
+#[tokio::test]
+async fn implicit_upgrade_requires_the_direct_owner_before_network_or_mutation() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = profile(root.path());
+    let runtime = Arc::new(WasmRuntime::new().unwrap());
+    let id = "alice.dhttp.net/note";
+    install_lib(&profile, id, &component("1.0.0"), &runtime).unwrap();
+    let mut loaded = Sandbox::new(runtime);
+    loaded.load_libs(&profile).unwrap();
+    let lib = loaded.lib(id).unwrap().clone();
+    let router = pkg_management_router(
+        &mut Default::default(),
+        profile.clone(),
+        endpoint(),
+        Arc::new(RwLock::new(loaded)),
+    );
+    let before = registry::release_snapshot(&profile).unwrap();
+    for path in ["/std/sys/pkg", "/std/sys/pkg/install"] {
+        for body in [
+            serde_json::json!({"name":"note","version":"2.0.0"}),
+            serde_json::json!({"packages":[{"name":"other","version":"1.0.0"},{"name":"note","version":"2.0.0"}]}),
+        ] {
+            let mut delegated = request(Method::POST, path, body.to_string().into());
+            delegated
+                .extensions_mut()
+                .insert(access_control::Visitor::new(
+                    "bob.dhttp.net",
+                    access_control::SubjectId::parse(&"b".repeat(64)).unwrap(),
+                ));
+            checked(&router, delegated, 403).await;
+            let mut from_lib = request(Method::POST, path, body.to_string().into());
+            from_lib.extensions_mut().insert(lib.clone());
+            checked(&router, from_lib, 403).await;
+        }
+    }
+    assert_eq!(before, registry::release_snapshot(&profile).unwrap());
+}

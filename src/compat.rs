@@ -10,6 +10,26 @@ use crate::{
     routes::identity_segment,
 };
 
+// These published frontends send Pishoo-Package-Version with a concrete
+// dependency version. Scope the extra client constraint to the actual signed
+// bytes, never a package name, version prefix or an unsigned development build.
+pub(crate) fn sends_exact_pin(archive: &str, dependency: &str) -> bool {
+    match archive {
+        // Workspace 0.4.2
+        "d56492048c7950fc62aab02bafdcfc491409b88081ef9942584d0f4db50bf081" => {
+            matches!(
+                dependency,
+                "std/profile" | "std/comm/message" | "std/comm/group"
+            )
+        }
+        // Introduction 0.1.7
+        "e5731c71780ee9b91ccc574ff55013c43240053297bf2bfe26df84a5ef53c4ae" => {
+            dependency == "std/profile"
+        }
+        _ => false,
+    }
+}
+
 // Published genmeta and Workspace clients read this on unversioned package requests.
 pub(crate) fn package_host_version(headers: &mut http::HeaderMap) {
     headers.insert(

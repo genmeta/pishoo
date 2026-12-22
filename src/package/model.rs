@@ -66,6 +66,19 @@ impl DependencyEdge {
         }
     }
 
+    // Preserve the signed spelling. selector() persists the narrowed constraint
+    // so subsequent opens need neither the original WAZ nor the wire adapter.
+    #[cfg(feature = "compat-wire")]
+    pub(super) fn bind_client_pins(edges: &mut [Self], digest: &str) {
+        for edge in edges {
+            if crate::compat::sends_exact_pin(digest, &edge.name)
+                && let Some(pin) = version::release(&edge.version)
+            {
+                edge.requirement = Some(Requirement::Exact(pin));
+            }
+        }
+    }
+
     pub(super) fn selector(&self) -> std::borrow::Cow<'_, str> {
         if matches!(self.requirement, Some(Requirement::Exact(_)))
             && version::release_version(&self.version)

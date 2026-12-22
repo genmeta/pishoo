@@ -60,6 +60,33 @@ fn declared_path<'a>(lib: &'a Lib, path: &str) -> Option<&'a oas3::spec::PathIte
 }
 
 impl Sandbox {
+    // Return only the concrete Libs declared by this mounted App. A visitor
+    // does not need permission to enumerate or inspect installed packages.
+    pub(super) fn app_versions(&self, id: &str) -> Option<http::HeaderValue> {
+        let dependencies = &self.active(id)?.app_dependencies;
+        let mut pins = std::collections::BTreeMap::new();
+        for (name, (provider, raw)) in dependencies {
+            let Some(bound) = crate::package::version::Requirement::dependency(raw) else {
+                continue;
+            };
+            let Some(package) = self.by_id.get(provider) else {
+                continue;
+            };
+            // A tab pins the selected release, even during a temporary pause.
+            // The actual request then reports any load or availability failure.
+            if let Some(version) = negotiation::candidates(package, Some(&bound))
+                .map(|(version, _)| version)
+                .max()
+            {
+                pins.insert(name, version.to_string());
+            }
+        }
+        if pins.is_empty() {
+            return None;
+        }
+        http::HeaderValue::from_str(&serde_json::to_string(&pins).ok()?).ok()
+    }
+
     pub(crate) fn declares_standard_get(&self, source: &Lib, path: &str) -> bool {
         let Some(path) = path.strip_prefix("/std") else {
             return false;
@@ -191,6 +218,7 @@ pub(crate) fn select_library(
                             .any(|(method, _)| method == *request.method())
                     })
             })
+            .collect()
         } else {
             Vec::new()
         }

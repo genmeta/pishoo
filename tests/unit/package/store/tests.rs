@@ -360,3 +360,45 @@ fn multi_version_resolution_prefers_only_a_higher_compatible_target() {
         );
     }
 }
+
+#[test]
+fn registry_refusals_preserve_the_boundary_between_transport_and_policy() {
+    use http::StatusCode as S;
+    for status in [
+        S::REQUEST_TIMEOUT,
+        S::TOO_MANY_REQUESTS,
+        S::SERVICE_UNAVAILABLE,
+    ] {
+        assert!(matches!(
+            check_store_status(status),
+            Err(Error::SigningStatusUnavailable)
+        ));
+    }
+    for status in [S::UNAUTHORIZED, S::FORBIDDEN] {
+        assert!(matches!(
+            check_store_status(status),
+            Err(Error::PackagePolicy {
+                code: "store_request_rejected",
+                status: S::BAD_GATEWAY
+            })
+        ));
+    }
+    assert!(matches!(
+        check_store_status(S::GONE),
+        Err(Error::PackagePolicy {
+            code: "yanked",
+            status: S::GONE
+        })
+    ));
+    check_store_status(S::CONFLICT).unwrap();
+    assert!(matches!(
+        store_rejection(
+            S::CONFLICT,
+            br#"{"code":"package_name_conflict","message":"untrusted"}"#
+        ),
+        Error::PackagePolicy {
+            code: "package_name_conflict",
+            status: S::CONFLICT
+        }
+    ));
+}

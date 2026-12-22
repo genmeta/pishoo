@@ -122,27 +122,44 @@ pub(super) fn detail(profile: &IdentityProfile, name: &str, sandbox: &Sandbox) -
     Ok(detail)
 }
 
-pub(super) fn install_target(value: &Value, upgrade: bool) -> Result<(String, String, String)> {
-    let invalid = || Error::BadRequest("invalid package release fields".into());
-    let fields = value.as_object().ok_or_else(invalid)?;
-    if fields.keys().any(|k| {
-        !matches!(k.as_str(), "name" | "author" | "version") && !(upgrade && k == "from_version")
-    }) {
-        return Err(invalid());
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InstallTarget {
+    pub name: String,
+    pub version: String,
+    #[serde(default, deserialize_with = "explicit_string")]
+    pub author: Option<String>,
+    #[serde(default, deserialize_with = "explicit_string")]
+    pub from_version: Option<String>,
+}
+
+impl InstallTarget {
+    pub(super) fn parse(value: &Value, upgrade: bool) -> Result<Self> {
+        let invalid = || Error::BadRequest("invalid package release fields".into());
+        value.as_object().ok_or_else(invalid)?;
+        let target = Self::deserialize(value).map_err(|_| invalid())?;
+        if package_name(&target.name) != target.name {
+            return Err(Error::BadRequest(
+                "name must be a local package name".into(),
+            ));
+        }
+        if target
+            .author
+            .as_ref()
+            .is_some_and(|a| crate::identity::normalize_name(a).as_ref() != Some(a))
+        {
+            return Err(Error::BadRequest("invalid author".into()));
+        }
+        if target.from_version.is_some() != upgrade
+            || target
+                .from_version
+                .as_deref()
+                .is_some_and(|v| !release_version(v))
+        {
+            return Err(Error::BadRequest("invalid or missing from_version".into()));
+        }
+        Ok(target)
     }
-    let name = value["name"].as_str().ok_or_else(invalid)?;
-    let version = value["version"].as_str().ok_or_else(invalid)?;
-    if package_name(name) != name {
-        return Err(Error::BadRequest(
-            "name must be a local package name".into(),
-        ));
-    }
-    let author = match value.get("author") {
-        None => "",
-        Some(Value::String(a)) if crate::identity::normalize_name(a).as_ref() == Some(a) => a,
-        _ => return Err(Error::BadRequest("invalid author".into())),
-    };
-    Ok((author.into(), name.into(), version.into()))
 }
 
 #[derive(Deserialize)]
