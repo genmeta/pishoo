@@ -1,7 +1,9 @@
 //! Native device administration across genuine peer authentication and HTTP/3.
 use super::*;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// Observe each grant and revocation in order on one loopback event loop.
+// The transport suite separately exercises the multi-threaded QUIC scheduler.
+#[tokio::test]
 #[ignore = "run alone; owns process-global TLS roots and resolver and binds loopback UDP"]
 async fn device_admin_registration_and_authorization_over_h3() {
     use http_body_util::BodyExt;
@@ -76,20 +78,23 @@ async fn device_admin_registration_and_authorization_over_h3() {
         .load_endpoint()
         .await
         .unwrap();
-    let get = |client: dhttp::Endpoint| async move {
-        let response = tokio::time::timeout(
-            Duration::from_secs(10),
-            client.get("https://receiver.dhttp.net/sys/version".parse().unwrap()),
-        )
+    async fn check_version(client: &dhttp::Endpoint, phase: &str, expected: StatusCode) {
+        let caller = client.name().unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(10), async {
+            let response = client
+                .get("https://receiver.dhttp.net/sys/version".parse().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.version(), http::Version::HTTP_3);
+            let status = response.status();
+            response.into_body().collect().await.unwrap();
+            status
+        })
         .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(response.version(), http::Version::HTTP_3);
-        let status = response.status();
-        response.into_body().collect().await.unwrap();
-        status
-    };
-    assert_eq!(get(alice.clone()).await, StatusCode::FORBIDDEN);
+        .unwrap_or_else(|_| panic!("GET /sys/version timed out for {caller} {phase}"));
+        assert_eq!(status, expected, "GET /sys/version for {caller} {phase}");
+    }
+    check_version(&alice, "before host registration", StatusCode::FORBIDDEN).await;
     let catalog = |client: dhttp::Endpoint| async move {
         let response = client
             .get(
@@ -125,14 +130,14 @@ async fn device_admin_registration_and_authorization_over_h3() {
     crate::system::register_host(&database, &server.profile, &server.endpoint)
         .await
         .unwrap();
-    assert_eq!(get(server.endpoint.clone()).await, StatusCode::OK);
+    check_version(&server.endpoint, "after host registration", StatusCode::OK).await;
     assert!(
         catalog(server.endpoint.clone())
             .await
             .get(permission)
             .is_some()
     );
-    assert_eq!(get(alice.clone()).await, StatusCode::FORBIDDEN);
+    check_version(&alice, "before admin grant", StatusCode::FORBIDDEN).await;
     let local = alice.local_authority().unwrap().unwrap();
     let owner =
         dhttp_identity::identity::extract_dhttp_subject_key_identifier(local.certificates())
@@ -145,12 +150,12 @@ async fn device_admin_registration_and_authorization_over_h3() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(get(alice.clone()).await, StatusCode::OK);
+    check_version(&alice, "after admin grant", StatusCode::OK).await;
     assert_eq!(
         catalog(alice.clone()).await[permission]["management"],
         "administrator"
     );
-    assert_eq!(get(bob.clone()).await, StatusCode::FORBIDDEN);
+    check_version(&bob, "after granting Alice", StatusCode::FORBIDDEN).await;
     assert!(catalog(bob).await.get(permission).is_none());
     let (status, administrators) = owner_request(
         &server,
@@ -179,7 +184,7 @@ async fn device_admin_registration_and_authorization_over_h3() {
         .0,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(get(alice.clone()).await, StatusCode::FORBIDDEN);
+    check_version(&alice, "after admin revocation", StatusCode::FORBIDDEN).await;
     assert!(catalog(alice).await.get(permission).is_none());
     server.close().await.unwrap();
 }
