@@ -8,7 +8,7 @@ use http_body_util::{BodyExt, StreamBody};
 use jade_waz::archive::Network;
 use wasmtime_wasi_http::{Error, Result, WasiBody};
 
-use super::{Grant, Prepared};
+use super::Destination;
 use crate::sandbox::host::target::{Target, classify};
 use Error::{HttpProtocolError as Invalid, HttpRequestDenied as Denied};
 
@@ -62,16 +62,19 @@ fn validate(fields: &HeaderMap, trailer: bool) -> Result<()> {
 
 pub(super) struct Framing {
     length: Option<u64>,
-    pub announced: HeaderMap,
+    announced: HeaderMap,
 }
 
-pub(super) fn validate_request(grant: &Grant, req: &mut Request<WasiBody>) -> Result<Framing> {
-    let checked = &grant.checked;
+pub(super) fn validate_request(
+    destination: &Destination,
+    req: &mut Request<WasiBody>,
+) -> Result<Framing> {
+    let checked = &destination.checked;
     let original = req.uri();
     if req.method() != checked.method()
         || original.path_and_query() != checked.uri().path_and_query()
         || classify(original, &Network::V1 { domains: vec![] }, "")?
-            != Target::Http(grant.origin.clone())
+            != Target::Http(destination.origin.clone())
     {
         return Err(Denied);
     }
@@ -87,7 +90,7 @@ pub(super) fn validate_request(grant: &Grant, req: &mut Request<WasiBody>) -> Re
     Ok(framing)
 }
 
-pub(super) fn framing(req: &mut Request<WasiBody>) -> Result<Framing> {
+fn framing(req: &mut Request<WasiBody>) -> Result<Framing> {
     let original = req.uri();
     // Wasmtime adds the original authority. Never trust it as a second
     // routing input. HTTP/1 gets a fresh canonical Host, HTTP/2 uses :authority.
@@ -131,7 +134,6 @@ pub(super) fn framing(req: &mut Request<WasiBody>) -> Result<Framing> {
 pub(super) fn checked_body(
     req: Request<WasiBody>,
     framing: Framing,
-    material: Option<Arc<Prepared>>,
     h2: bool,
 ) -> Request<WasiBody> {
     let (mut parts, mut body) = req.into_parts();
@@ -160,9 +162,6 @@ pub(super) fn checked_body(
                     Err(Invalid)?;
                 }
                 validate(fields, true)?;
-                if let Some(p) = &material {
-                    p.check_fields(fields).map_err(|_| Denied)?;
-                }
                 // hyper can only serialize previously announced H1 trailers.
                 if !h2 && fields.keys().any(|name| !announced.contains_key(name)) {
                     Err(Invalid)?;

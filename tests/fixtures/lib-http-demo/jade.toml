@@ -1,0 +1,12 @@
+[package]
+name = "http-demo"
+version = "0.1.0"
+author = "alice"
+title = "HTTP Demo"
+description = "Fetch the Baidu homepage over HTTPS and count response bytes"
+license = "Apache-2.0"
+release-notes = "First local test"
+pishoo = ">=0.9.5"
+
+[network]
+domains = ["www.baidu.com"]

@@ -11,12 +11,14 @@ async fn duplex_waits_for_slow_response_headers_and_data_without_a_pending_write
 }
 
 async fn duplex(delay: Duration) {
-    let host = HostTest::new().await;
-    if !delay.is_zero() {
-        database(&host.profile)
-            .execute("UPDATE package_network_policy SET write_idle_ms=90,first_byte_timeout_ms=2000,read_idle_ms=2000", [])
-            .unwrap();
-    }
+    let host = HostTest::with(b"h2", |limits| {
+        if !delay.is_zero() {
+            limits.write_idle = Duration::from_millis(90);
+            limits.first_byte = Duration::from_secs(2);
+            limits.read_idle = Duration::from_secs(2);
+        }
+    })
+    .await;
     timeout(LIMIT, async {
         let call = host.call("/network/duplex");
         let serve = async {

@@ -149,6 +149,11 @@ and capability changes preserve existing ACL rules and private data. See the
 
 ### Deploy a development build directly
 
+For a Lib with a `[network]` declaration, start with the
+[WASI HTTP tutorial in Chinese](docs/wasi-http-lib.md). It runs a Rust
+component on a temporary identity and sends one HTTPS GET to www.baidu.com. Jade's standard build and publish
+commands still reject projects with this declaration.
+
 Use a running development identity for unsigned builds. In a Jade project,
 `jade deploy` builds a WAZ and installs it persistently on the local development
 identity. To let a different machine deploy, the target owner first binds the
@@ -244,19 +249,18 @@ Disabling listening preserves mounts and business data. To load a replacement
 certificate and key, restart the host or disable and re-enable that identity.
 
 Pishoo 0.9.5 introduces [explicit WASI HTTP addressing](WAZ.md#network-declaration-pishoo-095-and-later).
-Legacy packages keep DHttp addressing. For packages with a network declaration,
-the direct Owner reviews targets and authorizes ordinary HTTP requests with
-`genmeta network`. Workspace shows decisions and recent denials. A denied
-request ends immediately. Only a new request can use a subsequent grant.
+Legacy packages keep DHttp addressing. An installed Lib with a network
+declaration can immediately reach the exact domains listed in its own
+version over public HTTPS on port 443. An empty list blocks ordinary
+outbound requests. To change the list, deploy a new build. Workspace
+shows each version's declaration in its package details.
 
 The ordinary WASI HTTPS client requires read access to the
 system trust store. Unset both `SSL_CERT_FILE` and `SSL_CERT_DIR` in the
 service environment, including empty values. Either override blocks use of
 system roots, even on a cache hit. Diagnostics name the variable and omit its
 value. Restart the process after changing system roots. Each process caches
-its first successful load. A target with a dedicated CA uses only that CA.
-These settings apply independently of DHttp trust and do not enable outbound
-access for components.
+its first successful load. DHttp has a separate trust store.
 
 Pishoo uses DHTTP's built-in interface selection by default. Set
 `DHTTP_NIC_NAMES=lo,eth0,wlan0` in the process environment to bind DHTTP UDP
@@ -335,6 +339,9 @@ anonymous authorization rules. Older named clients that omit OCSP must upgrade.
 A Lib exports a standard WASI HTTP backend. Package metadata and exact runtime dependencies belong to one manifest. A package may contain a backend, static pages, or both; its OpenAPI describes business APIs and is embedded in the backend component.
 
 Rust components can use the [Pishoo SDK](wit/README.md) for verified identity and signature interfaces. Run `python3 tools/package-sdk.py` to produce a verified SDK `.crate` and a standalone archive containing SDK source, WIT and documentation. The current SDK candidate is 0.2.1. Published SDK 0.2.0 remains usable for packages that need only its existing interfaces.
+
+To try ordinary HTTP without a running service, follow
+[写一个能发 HTTP 请求的 Pishoo Lib](docs/wasi-http-lib.md).
 
 1. Build the WASI HTTP backend and separate browser frontend, with the required package metadata and exact package dependencies.
 2. Use `jade build` to create an unsigned WAZ locally.

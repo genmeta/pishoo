@@ -312,7 +312,10 @@ async fn api_list_uses_its_own_acl_and_reports_live_routes() {
     assert!(upload["description"].is_string());
     assert!(!items.iter().any(|item| {
         let p = item["path"].as_str().unwrap();
-        p.starts_with("/sys/") || p.starts_with("/std/file") || p == "/std/acl/permissions"
+        p.starts_with("/std/sys/network/")
+            || p.starts_with("/sys/")
+            || p.starts_with("/std/file")
+            || p == "/std/acl/permissions"
     }));
     assert_eq!(
         get(Some(&delegate), "/std/sys/pkg/list")
@@ -352,31 +355,13 @@ async fn api_list_uses_its_own_acl_and_reports_live_routes() {
 }
 
 #[tokio::test]
-async fn network_management_requires_a_verified_peer_before_recording_a_proof() {
+async fn outbound_declarations_have_no_management_routes() {
     let root = tempfile::tempdir().unwrap();
     let server = server_fixture(root.path(), "alice", false).await;
     let local = server.endpoint.local_authority().unwrap().unwrap();
-    assert!(crate::package::network_enabled());
-    for path in [
-        crate::routes::signatures::INSPECT,
-        crate::routes::signatures::COMMIT,
-    ] {
-        let request = crate::routes::signatures::terminal(
-            &local,
-            path,
-            crate::routes::signatures::NETWORK_TAG,
-            b"{}",
-            None,
-        );
+    for path in ["/std/sys/network/inspect", "/std/sys/network/commit"] {
+        let request = request(&local, Some(&local), Method::POST, path, "{}");
         let response = server.router.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), 403);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
-    let db = crate::setup::open_config(&server.profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .unwrap();
-    assert_eq!(
-        db.query_row("SELECT COUNT(*) FROM signed_http_operation", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
 }

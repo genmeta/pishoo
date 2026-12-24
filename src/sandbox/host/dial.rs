@@ -1,9 +1,9 @@
-//! One ordinary request, one checked origin. No HTTP redirect, proxy, or
-//! credential handling here. A Location requires a separate policy decision.
+//! Preserve the declared DNS name through HTTPS, without following
+//! redirects, using proxies, or doing a second lookup when dialing.
 use std::{
     collections::HashSet,
     io::{self, ErrorKind},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     time::Duration,
 };
 
@@ -23,7 +23,7 @@ use Error::{
     DestinationIpProhibited as Prohibited, HttpRequestDenied as Denied,
     HttpRequestUriInvalid as Invalid,
 };
-use address::{Range, canonical_socket};
+use address::{canonical_socket, public};
 
 mod address;
 
@@ -33,35 +33,10 @@ mod rotation;
 
 const MAX_AGE: Duration = Duration::from_secs(60);
 
-pub(in crate::sandbox) fn validate_range(raw: &str) -> Result<()> {
-    let range = Range::parse(raw)?;
-    if let Range::Exact(ip) = range
-        && !range.allows(ip)
-    {
-        return Err(Prohibited);
-    }
-    Ok(())
-}
-
-/// The unique, current decision from the host, after checking the actual
-/// release, owner grants and any required credentials. Never guest input.
-pub enum Policy<'a> {
-    Default {
-        domain: &'a str,
-    },
-    Restricted {
-        origin: &'a Origin,
-        address_range: &'a str,
-        method: Option<&'a str>,
-        path_prefix: Option<&'a str>,
-    },
-}
-
-/// Origin comes from target::classify. Rebuild the wire URI from that origin
-/// and the original resource, retaining query order, escaping and duplicates.
+/// The selected component supplies only the request. The declaration
+/// belongs to the exact release the host loaded.
 pub struct Checked {
-    origin: Origin,
-    range: Range,
+    domain: String,
     method: Method,
     uri: Uri,
 }
@@ -71,63 +46,31 @@ impl Checked {
         origin: Origin,
         method: &Method,
         resource: &PathAndQuery,
-        policy: Option<Policy<'_>>,
+        domains: &[String],
     ) -> Result<Self> {
+        let Host::Domain(domain) = origin.host else {
+            return Err(Denied);
+        };
+        if origin.scheme != Scheme::HTTPS
+            || origin.port != 443
+            || !domains.contains(&domain)
+            || !jade_waz::archive::network_domain(&domain)
+                .is_ok_and(|canonical| canonical == domain)
+        {
+            return Err(Denied);
+        }
         if method == Method::CONNECT {
             return Err(Error::HttpRequestMethodInvalid);
         }
-        let prefix = match &policy {
-            Some(Policy::Restricted { path_prefix, .. }) => *path_prefix,
-            _ => None,
-        };
-        check_path(resource.path(), prefix)?;
-        let range = match policy.ok_or(Denied)? {
-            Policy::Default { domain }
-                if origin.scheme == Scheme::HTTPS
-                    && origin.port == 443
-                    && matches!(&origin.host, Host::Domain(d) if d == domain) =>
-            {
-                Range::Public
-            }
-            Policy::Restricted {
-                origin: expected,
-                address_range,
-                method: required,
-                ..
-            } if &origin == expected && required.is_none_or(|m| method.as_str() == m) => {
-                Range::parse(address_range)?
-            }
-            _ => return Err(Denied),
-        };
-        let mut authority = match &origin.host {
-            Host::Domain(name) => name.clone(),
-            Host::Ip(ip) => {
-                if range != Range::Exact(*ip) {
-                    return Err(Denied);
-                }
-                match ip {
-                    IpAddr::V4(addr) => addr.to_string(),
-                    IpAddr::V6(addr) => format!("[{addr}]"),
-                }
-            }
-        };
-        let default_port = if origin.scheme == Scheme::HTTPS {
-            443
-        } else {
-            80
-        };
-        if origin.port != default_port {
-            authority.push_str(&format!(":{}", origin.port));
-        }
+        check_path(resource.path())?;
         let uri = Uri::builder()
-            .scheme(origin.scheme.clone())
-            .authority(authority)
+            .scheme(Scheme::HTTPS)
+            .authority(domain.as_str())
             .path_and_query(resource.clone())
             .build()
             .map_err(|_| Invalid)?;
         Ok(Self {
-            origin,
-            range,
+            domain,
             method: method.clone(),
             uri,
         })
@@ -141,51 +84,36 @@ impl Checked {
         &self.uri
     }
 
-    /// Credential checks start from the same encoded path, without the query.
-    pub fn path(&self) -> &str {
-        self.uri.path()
-    }
-
     pub fn server_name(&self) -> Result<ServerName<'static>> {
-        if self.origin.scheme != Scheme::HTTPS {
-            return Err(Denied);
-        }
-        match &self.origin.host {
-            Host::Domain(name) => name.clone().try_into().map_err(|_| Invalid),
-            Host::Ip(ip) => Ok((*ip).into()),
-        }
+        self.domain.clone().try_into().map_err(|_| Invalid)
     }
 
     pub async fn resolve(&self, resolver: &impl Resolver) -> Result<Candidates> {
-        let port = self.origin.port;
-        let (addresses, until) = match &self.origin.host {
-            Host::Ip(ip) => (vec![SocketAddr::new(*ip, port)], None),
-            Host::Domain(name) => {
-                let answer =
-                    resolver
-                        .lookup(name, port)
-                        .await
-                        .map_err(|error| match error.kind() {
-                            ErrorKind::TimedOut => Error::DnsTimeout,
-                            _ => Error::DnsError {
-                                rcode: None,
-                                info_code: None,
-                            },
-                        })?;
-                let lifetime = answer.ttl.unwrap_or(MAX_AGE).min(MAX_AGE);
-                (answer.addresses, Some(Instant::now() + lifetime))
-            }
-        };
-        if addresses.is_empty() {
+        let answer =
+            resolver
+                .lookup(&self.domain, 443)
+                .await
+                .map_err(|error| match error.kind() {
+                    ErrorKind::TimedOut => Error::DnsTimeout,
+                    _ => Error::DnsError {
+                        rcode: None,
+                        info_code: None,
+                    },
+                })?;
+        let until = Instant::now() + answer.ttl.unwrap_or(MAX_AGE).min(MAX_AGE);
+        #[cfg(test)]
+        if let Some(candidates) = rotation::test_peer(&answer, until) {
+            return Ok(candidates);
+        }
+        if answer.addresses.is_empty() {
             return Err(Error::DestinationNotFound);
         }
         let mut seen = HashSet::new();
-        let sockets: Vec<_> = addresses
+        let sockets: Vec<_> = answer
+            .addresses
             .into_iter()
             .filter_map(canonical_socket)
-            .filter(|addr| {
-                addr.port() == port && self.range.allows(addr.ip()) && seen.insert(*addr)
-            })
+            .filter(|addr| addr.port() == 443 && public(addr.ip()) && seen.insert(*addr))
             .collect();
         if sockets.is_empty() {
             return Err(Prohibited);
@@ -218,7 +146,7 @@ impl Checked {
     ) -> Result<(TcpStream, Peer)> {
         let mut last = Error::DestinationUnavailable;
         for (index, selected) in candidates.sockets.into_iter().enumerate() {
-            if index > 0 && candidates.until.is_some_and(|end| Instant::now() >= end) {
+            if index > 0 && Instant::now() >= candidates.until {
                 break;
             }
             let socket = match timeout_at(deadline, TcpStream::connect(selected))
@@ -244,8 +172,7 @@ impl Checked {
             return Ok((
                 socket,
                 Peer {
-                    origin: self.origin.clone(),
-                    range: self.range,
+                    domain: self.domain.clone(),
                     selected,
                     until: candidates.until,
                     retired: false,
@@ -256,58 +183,35 @@ impl Checked {
     }
 }
 
-/// Each check starts from the wire path. Match the policy prefix against
-/// decoded segments without feeding decoded text back into the URI parser.
-pub(in crate::sandbox) fn check_path(raw: &str, prefix: Option<&str>) -> Result<()> {
-    fn escape(tail: &str) -> Option<&str> {
-        tail.get(..2)
-            .filter(|code| code.bytes().all(|b| b.is_ascii_hexdigit()))
-    }
-
-    if !raw.starts_with('/') || raw.contains("//") {
-        return Err(Invalid);
-    }
-    // percent_decode_str leaves malformed escapes untouched. Reject them
-    // before decoding so an escaped literal percent remains distinguishable.
-    for tail in raw.split('%').skip(1) {
-        let code = escape(tail).ok_or(Invalid)?;
-        if code.eq_ignore_ascii_case("2e") || code.eq_ignore_ascii_case("2f") {
+// RFC 3986 §3.3. Validate pchar and slash in one pass. Escaped octets
+// stay opaque to routing and the original PathAndQuery goes on the wire.
+fn check_path(raw: &str) -> Result<()> {
+    let mut bytes = raw.strip_prefix('/').ok_or(Invalid)?.bytes();
+    let mut previous = 0;
+    while let Some(byte) = bytes.next() {
+        let octet = match byte {
+            b'%' => {
+                let hex = |c: Option<u8>| c.and_then(|c| char::from(c).to_digit(16)).ok_or(Invalid);
+                (hex(bytes.next())? * 16 + hex(bytes.next())?) as u8
+            }
+            b if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/".contains(&b) => b,
+            _ => return Err(Invalid),
+        };
+        // Block ASCII controls and UTF-8 C1 controls without imposing
+        // a text encoding on the upstream's other escaped octets.
+        if octet.is_ascii_control() || (previous == 0xc2 && matches!(octet, 0x80..=0x9f)) {
             return Err(Invalid);
         }
-    }
-    let decoded = percent_encoding::percent_decode_str(raw)
-        .decode_utf8()
-        .map_err(|_| Invalid)?;
-    if decoded
-        .split('%')
-        .skip(1)
-        .any(|tail| escape(tail).is_some())
-        || decoded.contains(['\\', '?', '#'])
-        || decoded.chars().any(char::is_control)
-        || decoded.split('/').any(|segment| {
-            // A server stripping path parameters must not uncover a dot segment.
-            let name = segment.split_once(';').map_or(segment, |(name, _)| name);
-            matches!(name.trim(), "." | "..")
-        })
-    {
-        return Err(Invalid);
-    }
-    if prefix.is_some_and(|p| !under(&decoded, p)) {
-        return Err(Denied);
+        previous = octet;
     }
     Ok(())
-}
-
-fn under(path: &str, prefix: &str) -> bool {
-    prefix.starts_with('/')
-        && path
-            .strip_prefix(prefix)
-            .is_some_and(|tail| tail.is_empty() || prefix.ends_with('/') || tail.starts_with('/'))
 }
 
 pub struct Answer {
     pub addresses: Vec<SocketAddr>,
     pub ttl: Option<Duration>,
+    #[cfg(test)]
+    pub test_peer: Option<SocketAddr>,
 }
 
 pub trait Resolver: Sync {
@@ -320,13 +224,15 @@ impl Resolver for System {
         Ok(Answer {
             addresses: lookup_host((name, port)).await?.collect(),
             ttl: None,
+            #[cfg(test)]
+            test_peer: None,
         })
     }
 }
 
 pub struct Candidates {
     pub sockets: Vec<SocketAddr>,
-    until: Option<Instant>,
+    until: Instant,
 }
 
 pub enum Recheck {
@@ -336,16 +242,26 @@ pub enum Recheck {
 }
 
 /// One per physical connection, independent of ongoing exchanges. The pool
-/// must separately partition by release, policy and credential snapshot.
+/// must separately partition by release and local subject.
 pub struct Peer {
-    origin: Origin,
-    range: Range,
+    domain: String,
     selected: SocketAddr,
-    until: Option<Instant>,
+    until: Instant,
     retired: bool,
 }
 
 impl Peer {
+    pub(super) fn current(&mut self, current: &Checked, actual: SocketAddr) -> Result<bool> {
+        if self.retired || self.domain != current.domain {
+            return Err(Denied);
+        }
+        if canonical_socket(actual) != Some(self.selected) {
+            self.retired = true;
+            return Err(Prohibited);
+        }
+        Ok(Instant::now() < self.until)
+    }
+
     /// Before dispatching another request or HTTP/2 stream, supply fresh
     /// authorization and the connected transport's actual peer address.
     /// Failed or cancelled refresh permanently retires this pool entry.
@@ -357,14 +273,7 @@ impl Peer {
         resolver: &impl Resolver,
         budget: Duration,
     ) -> Result<Recheck> {
-        if self.retired || self.origin != current.origin || self.range != current.range {
-            return Err(Denied);
-        }
-        if canonical_socket(actual) != Some(self.selected) {
-            self.retired = true;
-            return Err(Prohibited);
-        }
-        if self.until.is_some_and(|end| Instant::now() >= end) {
+        if !self.current(current, actual)? {
             self.retired = true;
             let fresh = timeout(budget, current.resolve(resolver))
                 .await

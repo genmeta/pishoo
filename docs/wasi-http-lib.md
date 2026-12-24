@@ -1,0 +1,105 @@
+# 写一个能发 HTTP 请求的 Pishoo Lib
+
+调用 `GET /http-demo/fetch`，Rust Lib 会用标准 WASI HTTP 请求百度首页 `https://www.baidu.com/`，返回上游状态码和正文大小。**把 `www.baidu.com` 写进包的域名列表后，首次调用即可访问。** 新增域名需要更新清单并重新部署。
+
+适用于 **Pishoo 0.9.5 及以上**。Jade 的常规构建、模板和正式发布仍未开放带网络声明的产包流程。下方脚本直接使用源码构建隔离测试包，无需启动常驻服务或准备开发者证书。
+
+## 1. 先跑通，再改代码
+
+在 Pishoo 源码仓库根目录运行。需要 Rust、OpenSSL 3、系统信任根，以及可以解析并直连 `www.baidu.com:443` 的网络。首次编译宿主需要下载依赖。
+
+```sh
+rustup target add wasm32-wasip2
+sh tests/scripts/try-wasi-http.sh
+```
+
+按默认清单运行会向百度发送一次真实 HTTPS GET。示例不携带你的账号、Cookie 或访问令牌，只统计字节数，不保存或返回网页内容。
+
+[脚本](../tests/scripts/try-wasi-http.sh)编译[示例源码](../tests/fixtures/lib-http-demo/wasm/src/lib.rs)。[测试程序](../tests/unit/server/tests/network/ordinary/tutorial.rs)建立临时身份和数据库，在内存中组装未签名开发 WAZ，通过宿主的开发部署入口安装，再按版本调用 Lib。结束后清理临时身份，不生成可发布的 WAZ。
+
+成功时会看到类似输出，字节数随网页变化。测试要求上游返回 200 和非空正文。
+
+```text
+development | declared domains=["www.baidu.com"]
+GET https://www.baidu.com/ -> 200 upstream=200 bytes=17143
+```
+
+想保留一份可编辑的副本，在 Pishoo 旁边新建项目。**如果已经有 `../http-demo`，只运行最后一条命令。**
+
+```sh
+sh tests/scripts/try-wasi-http.sh --init ../http-demo
+sh tests/scripts/try-wasi-http.sh ../http-demo
+```
+
+把副本里 `jade.toml` 的 `domains` 改为 `[]`，重跑最后一条命令。宿主在解析百度域名前就会拒绝请求，示例输出 `403 host_denied`。恢复 `["www.baidu.com"]` 再运行即可访问。脚本只验证该包名、版本和这两种列表。换成自己的服务时，请同步修改测试预期。
+
+## 2. 从示例改成自己的 Lib
+
+| 文件 | 你要维护的内容 |
+|---|---|
+| [jade.toml](../tests/fixtures/lib-http-demo/jade.toml) | 包名、作者、发布版本、最低宿主版本和声明的域名 |
+| [wasm/Cargo.toml](../tests/fixtures/lib-http-demo/wasm/Cargo.toml) | `cdylib` 组件，只需标准 `wasip2` 绑定。示例附带 Cargo.lock |
+| [wasm/openapi.json](../tests/fixtures/lib-http-demo/wasm/openapi.json) | 对调用者公开的接口。填写相对路径 `/fetch`，普通包由宿主加上 `/http-demo` 前缀 |
+| [wasm/src/lib.rs](../tests/fixtures/lib-http-demo/wasm/src/lib.rs) | 处理入站请求，构造出站请求，读取并转换上游响应 |
+
+### 声明要访问的域名
+
+下面是示例 `jade.toml` 的关键字段。改已有项目时合并进原来的表，保留其他必填字段。换服务时，清单中的域名与代码发起请求时的主机名要一致。
+
+```toml
+[package]
+name = "http-demo"
+version = "0.1.0"
+pishoo = ">=0.9.5"
+
+[network]
+domains = ["www.baidu.com"]
+```
+
+- 省略整个 `[network]` 会保留旧版 DHttp 寻址。普通主机名可能被解释成 DHttp 身份。空列表 `domains = []` 才表示显式寻址且没有预先声明的域名。
+- 域名精确匹配，最多 100 个。不要填 URL、路径、端口、通配符、IP 或 DHttp 保留名。大小写、IDNA 和末尾根点规范化后不能重复。
+- 源项目只写 `domains`。打包工具在 [WAZ v2 清单](../WAZ.md#network-declaration-pishoo-095-and-later)中生成 `network.version = 1` 和 `package.pishoo-version`。不要手改已签名的包。
+- 只允许访问声明的精确域名，使用 HTTPS 443 和系统信任根，解析结果必须有可用的公网地址。`baidu.com` 不包括 `www.baidu.com`。不支持明文 HTTP、其他端口、内网或 IP 直连。
+- 正式版和开发版各自使用当前执行版本的声明。升级、回退或开发版同版本替换后，以实际执行的包为准。安装和部署权限应只交给可信主体。入站 ACL 继续决定谁可以调用 Lib。
+- 域名声明覆盖该主机的不同路径和常规 HTTP 方法。示例只发 GET 是组件自身的选择。不要把它做成接收任意 URL 的转发接口。
+
+### 修改真实出站请求
+
+打开 `fetch()`。访问 `https://www.baidu.com/` 需要分别设置协议、主机和路径。不要把入站 URL、Cookie、Authorization 或访客身份原样复制到外部请求。
+
+```rust
+request.set_scheme(Some(&Scheme::Https))
+    .map_err(|_| ErrorCode::HttpRequestUriInvalid)?;
+request.set_authority(Some("www.baidu.com"))
+    .map_err(|_| ErrorCode::HttpRequestUriInvalid)?;
+request.set_path_with_query(Some("/"))
+    .map_err(|_| ErrorCode::HttpRequestUriInvalid)?;
+```
+
+`outgoing_handler::handle` 和响应 future 都可能返回错误。只有取得 `IncomingResponse` 后才有上游 HTTP 状态。示例的 `report()` 将宿主拒绝映射为 403，传输或读取失败映射为 502，这是该 Lib 自己的接口约定。实际业务可换成结构化错误。不要自动重发写请求，也不要在看到 401 或 403 后换地址或换协议。
+
+`report()` 先保存上游状态，`body_size()` 分块统计正文，最多读 2 MiB 加 1 字节。释放子输入流后才调用 `IncomingBody::finish`，并检查尾部结果。JSON 等短响应适合有界读取。大文件、SSE 和模型流应逐段消费，不要把整条流放进内存。宿主不会自动跟随重定向。
+
+使用 DHttp 时，当前身份写成 `~`，对端使用 `team.lab~` 或 `team.lab.dhttp.net`。显式模式下 `team.lab:443` 是普通主机和 TCP 端口，`team.lab.dhttp.net:443` 中的 443 是证书序列。标准 P2 接口拒绝大于 65535 的序列，不能去掉序列重试。DHttp 专用头不能用于普通 HTTP 请求。
+
+### 编译自己的组件
+
+在副本的项目根目录执行。
+
+```sh
+cargo build --locked --manifest-path wasm/Cargo.toml --release --target wasm32-wasip2
+```
+
+产物通常是 `wasm/target/wasm32-wasip2/release/http_demo.wasm`。它还需要打包步骤才能部署。示例采用 `wasm/openapi.json`，其 `info.version` 必须等于包版本。用 `jade create my-service --template api` 生成另一个项目时，网络声明需自行添加。可保留模板的 `jade:routes` 并更新路由，或者删掉该段改用这个 JSON 文件。两种来源只能选一个。
+
+## 3. 核对结果
+
+在 Workspace 的已安装包详情里查看对应版本的声明域名。实际部署前还要核对运行中的宿主版本和安装回执中的包身份、版本、`package_sha256`。已有兼容的未签名开发 WAZ 时，参照[开发部署说明](jade-deploy.md)使用 `jade deploy --path`。上面的脚本只在临时身份中运行。
+
+| 示例返回 | 如何定位 |
+|---|---|
+| `403 host_denied` | 核对实际运行版本的域名、请求协议和端口。未声明时改包并重新部署 |
+| `403 upstream=403` | 已经收到上游拒绝，检查上游服务的调用条件 |
+| `502 dns_error` 或 `502 ip_prohibited` | 检查宿主 DNS 及解析结果是否包含可用的公网地址 |
+| `502 tls_error` 或 `502 transport_error` | 检查证书链、系统信任根和直连能力。宿主进程需移除 `SSL_CERT_FILE` 和 `SSL_CERT_DIR` 两个覆盖变量 |
+| `502 upstream=200 body_too_large` | 上游正文超过示例的 2 MiB 上限 |

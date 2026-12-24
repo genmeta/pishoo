@@ -42,7 +42,6 @@ blake3 = "1.8"
 getrandom = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
-zeroize = "1"
 rustix = { version = "1", features = ["fs", "process"] }
 form_urlencoded = "1"
 percent-encoding = "2"

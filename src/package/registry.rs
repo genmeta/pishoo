@@ -1,6 +1,6 @@
 //! The installed package and dependency rows in the identity database.
 use jade_waz::archive::Network;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, Transaction, params};
 use std::collections::BTreeMap;
 
 use super::{
@@ -60,27 +60,7 @@ pub(super) fn save_package(
     }
     let display = serde_json::to_string(&metadata.display).map_err(|_| files::expanded_error())?;
     // An in-place UPSERT does not fire ON DELETE CASCADE on the release.
-    // Only the old explicit build key is unique. Legacy digests may repeat.
     if domains.is_some() {
-        let old: Option<String> = db
-            .query_row(
-                "SELECT network_build_sha256 FROM package_release
-             WHERE name=?1 AND version=?2 AND network_version=1
-               AND network_build_sha256<>?3",
-                params![name, version, metadata.package_sha256],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(old) = old {
-            db.execute(
-                "DELETE FROM package_network_rule WHERE package_name=?1 AND scope='build' AND binding=?2",
-                [name, &old],
-            )?;
-            db.execute(
-                "DELETE FROM package_network_policy WHERE package_name=?1 AND ip_build_sha256=?2",
-                [name, &old],
-            )?;
-        }
         db.execute(
             "DELETE FROM package_network_domain WHERE package_name=?1 AND package_version=?2",
             [name.as_str(), version],
@@ -345,20 +325,47 @@ pub(crate) fn catalog(db: &Connection) -> Result<Catalog> {
     read_catalog(db, None, true)
 }
 
-/// Reuse the loader's origin checks, including unsigned releases beside a
-/// signed default. Never authorize by the package row or the default alone.
-pub(crate) fn network_binding(
+/// Revalidate just the loaded release and destination, in one SQLite
+/// snapshot. A non-default development build beside store releases has
+/// no signer and does not inherit the package's store owner.
+pub(crate) fn check_network_release(
     db: &Connection,
     id: &str,
     version: &str,
-) -> Result<super::ReleaseBinding> {
-    let name = super::package_name(id);
-    let catalog = read_catalog(db, Some(name), true)?;
-    let entry = catalog.get(name, version).ok_or(Error::RouteNotFound)?;
-    if entry.id != id || !matches!(entry.network()?, Network::V1 { .. }) {
+    release: &super::ReleaseBinding,
+    domain: &str,
+) -> Result<()> {
+    let (author, name) = id.split_once('/').ok_or(Error::Denied)?;
+    let (publisher, signer) = match &release.origin {
+        super::ReleaseOrigin::Store { publisher, signer } => (Some(publisher), Some(signer)),
+        super::ReleaseOrigin::Development => (None, None),
+        super::ReleaseOrigin::Unverified => return Err(Error::Denied),
+    };
+    let current = db
+        .prepare_cached(
+            "SELECT 1 FROM package_release r JOIN package p ON p.name=r.name
+         WHERE r.name=?1 AND r.version=?2 AND r.network_version=1 AND r.has_lib=1
+           AND p.author=?3 AND r.package_sha256=?4 AND r.component_sha256=?5
+           AND r.signer_fp IS ?6
+           AND CASE WHEN r.signer_fp IS NOT NULL OR p.default_version=r.version
+                    THEN p.author_subject END IS ?7
+           AND EXISTS (SELECT 1 FROM package_network_domain
+                       WHERE package_name=?1 AND package_version=?2 AND domain=?8)",
+        )?
+        .exists(params![
+            name,
+            version,
+            author,
+            release.package_sha256,
+            release.component_sha256,
+            signer,
+            publisher,
+            domain
+        ])?;
+    if !current {
         return Err(Error::Denied);
     }
-    entry.binding()
+    Ok(())
 }
 
 pub(crate) fn release_snapshot(profile: &IdentityProfile) -> Result<Catalog> {

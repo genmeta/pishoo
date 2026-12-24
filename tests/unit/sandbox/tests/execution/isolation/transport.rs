@@ -1,4 +1,4 @@
-//! End-to-end authorization, DNS, material and transport tests over loopback.
+//! Only the socket address and trust root are substituted in these HTTPS tests.
 use std::{
     io,
     sync::{
@@ -19,35 +19,72 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use wasmtime_wasi_http::{Error, RequestOptions, Result, WasiBody};
 
-use super::*;
 use crate::sandbox::{
     host::{
         dial::{Answer, Resolver},
+        target::{Origin, Target, classify},
         transport::Pool,
     },
-    permissions::{Grant, Source},
+    network::{Destination, Source},
 };
+use crate::{
+    identity::IdentityProfile,
+    setup::{initialize_config, open_config},
+};
+use http::{HeaderMap, HeaderName, Method};
+use rusqlite::{Connection, OpenFlags};
+use std::net::SocketAddr;
 
 const HOST: &str = "api.example.com";
 const PATH: &str = "/exchange?a=1&a=%2F&b=%20";
 const LIMIT: Duration = Duration::from_secs(8);
 const DATA: Bytes = Bytes::from_static(b"\x00\xff\x10");
 
-#[derive(Default)]
+const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PUBLISHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const BUILD: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+const DEV: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+fn database(profile: &IdentityProfile) -> Connection {
+    open_config(profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap()
+}
+
+fn origin(uri: &str) -> Origin {
+    let mode = jade_waz::archive::Network::V1 { domains: vec![] };
+    let Target::Http(origin) = classify(&uri.parse().unwrap(), &mode, "alice.dhttp.net").unwrap()
+    else {
+        panic!("expected ordinary origin")
+    };
+    origin
+}
+
 struct Dns {
     calls: AtomicUsize,
     expire: bool,
+    address: SocketAddr,
+}
+
+impl Dns {
+    fn new(pool: &Pool) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            expire: false,
+            address: pool.test_address(),
+        }
+    }
 }
 
 impl Resolver for Dns {
     async fn lookup(&self, name: &str, port: u16) -> io::Result<Answer> {
         assert_eq!(name, HOST);
+        assert_eq!(port, 443);
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if self.expire && call > 0 {
             return Err(io::ErrorKind::NotFound.into());
         }
         Ok(Answer {
-            addresses: vec![([127, 0, 0, 1], port).into()],
+            addresses: vec![],
+            test_peer: Some(self.address),
             ttl: self.expire.then_some(Duration::ZERO),
         })
     }
@@ -55,7 +92,13 @@ impl Resolver for Dns {
 
 fn source(profile: &IdentityProfile, version: &str) -> Arc<Source> {
     let id = "dev.test.dhttp.net/agent";
-    let release = crate::package::network_binding(&database(profile), id, version).unwrap();
+    let release = crate::package::catalog(&database(profile))
+        .unwrap()
+        .registrations()
+        .find(|r| r.id == id && r.version.as_str() == version)
+        .unwrap()
+        .binding()
+        .unwrap();
     Source::new(
         profile.clone(),
         id.into(),
@@ -66,32 +109,36 @@ fn source(profile: &IdentityProfile, version: &str) -> Arc<Source> {
     .unwrap()
 }
 
-fn grant(source: &Arc<Source>, scheme: &str, port: u16) -> Grant {
-    let dest = origin(&format!("{scheme}://{HOST}:{port}{PATH}"));
+fn destination(source: &Arc<Source>) -> Destination {
+    let dest = origin(&format!("https://{HOST}{PATH}"));
     source
-        .authorize(OWNER, dest, &Method::POST, &PATH.parse().unwrap())
+        .prepare(OWNER, dest, &Method::POST, &PATH.parse().unwrap())
         .unwrap()
 }
 
-async fn setup(scheme: &str) -> (tempfile::TempDir, Grant, TcpListener) {
+async fn setup() -> (tempfile::TempDir, Destination, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (dir, profile) = fixture();
-    database(&profile)
-        .execute(
-            "UPDATE package_network_policy SET scheme=?1,port=?2,address_range='127.0.0.1'",
-            rusqlite::params![scheme, port],
-        )
-        .unwrap();
-    let permit = grant(&source(&profile, "1.0.0"), scheme, port);
+    let dir = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(dir.path().join("alice")).unwrap();
+    initialize_config(&profile).unwrap();
+    database(&profile).execute_batch(&format!(r#"BEGIN;
+        INSERT INTO package(name,author,author_subject,installed_at,default_version)
+            VALUES('agent','dev.test.dhttp.net','{PUBLISHER}',1,'1.0.0');
+        INSERT INTO package_release(name,version,has_lib,has_app,installed_at,updated_at,network_version,package_sha256,component_sha256,signer_fp,meta_json)
+            VALUES('agent','1.0.0',1,0,1,1,1,'{BUILD}','{OWNER}','{OWNER}','{{"pishoo_version":">=0.9.5"}}'),
+                  ('agent','1.1.0',1,0,1,1,1,'{DEV}','{OWNER}',NULL,'{{"pishoo_version":">=0.9.5"}}');
+        INSERT INTO package_network_domain(package_name,package_version,domain)
+            VALUES('agent','1.0.0','{HOST}'),('agent','1.1.0','{HOST}');
+        COMMIT;"#)).unwrap();
+    let permit = destination(&source(&profile, "1.0.0"));
     (dir, permit, listener)
 }
 
-fn request(grant: &Grant, body: WasiBody) -> Request<WasiBody> {
-    Request::post(grant.checked.uri().clone())
+fn request(destination: &Destination, body: WasiBody) -> Request<WasiBody> {
+    Request::post(destination.checked.uri().clone())
         .header(
             header::HOST,
-            grant.checked.uri().authority().unwrap().as_str(),
+            destination.checked.uri().authority().unwrap().as_str(),
         )
         .header("x-repeat", "one")
         .header("X-Repeat", "two")
@@ -100,38 +147,28 @@ fn request(grant: &Grant, body: WasiBody) -> Request<WasiBody> {
         .unwrap()
 }
 
-fn empty(grant: &Grant) -> Request<WasiBody> {
-    request(grant, Empty::new().map_err(Error::from).boxed_unsync())
+fn empty(destination: &Destination) -> Request<WasiBody> {
+    request(
+        destination,
+        Empty::new().map_err(Error::from).boxed_unsync(),
+    )
 }
 
 async fn send(
     pool: &Pool,
-    permit: &Grant,
+    permit: &Destination,
     req: Request<WasiBody>,
     dns: &Dns,
 ) -> Result<Response<WasiBody>> {
     timeout(
         LIMIT,
-        pool.send(
-            permit,
-            &Caller::Anonymous,
-            req,
-            dns,
-            RequestOptions::default(),
-        ),
+        pool.send(permit, req, dns, RequestOptions::default()),
     )
     .await
     .expect("ordinary request stalled")
 }
 
-fn bind(grant: &Grant, purpose: Purpose, data: &[u8]) {
-    let select = grant.selection().unwrap();
-    select
-        .change(&select.inspect().unwrap(), purpose, Some(data))
-        .unwrap();
-}
-
-fn tls(grant: &Grant, name: &str, alpn: &[u8]) -> TlsAcceptor {
+fn tls(pool: &Pool, listener: &TcpListener, name: &str, alpn: &[u8]) -> TlsAcceptor {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let issuer = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
@@ -140,7 +177,7 @@ fn tls(grant: &Grant, name: &str, alpn: &[u8]) -> TlsAcceptor {
         .unwrap()
         .signed_by(&key, &issuer)
         .unwrap();
-    bind(grant, Purpose::Ca, issuer.pem().as_bytes());
+    pool.test_https_peer(listener.local_addr().unwrap(), issuer.der().clone());
     let mut server = ServerConfig::builder_with_provider(Arc::new(default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -170,7 +207,7 @@ mod http2;
 #[path = "transport/reconnect.rs"]
 mod reconnect;
 
-fn upload(permit: &Grant) -> (mpsc::Sender<Frame<Bytes>>, Request<WasiBody>) {
+fn upload(permit: &Destination) -> (mpsc::Sender<Frame<Bytes>>, Request<WasiBody>) {
     let (tx, rx) = mpsc::channel(1);
     let frames = futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|frame| (Ok(frame), rx))
@@ -182,41 +219,32 @@ fn upload(permit: &Grant) -> (mpsc::Sender<Frame<Bytes>>, Request<WasiBody>) {
 }
 
 #[tokio::test]
-async fn wrong_tls_name_and_missing_required_alpn_do_not_retry() {
-    for (name, alpn) in [("wrong.example.com", "h2"), (HOST, "")] {
-        let (_dir, permit, listener) = setup("https").await;
-        database(&permit.source.profile)
-            .execute("UPDATE package_network_policy SET http2_only=1", [])
-            .unwrap();
-        let permit = grant(&permit.source, "https", permit.origin.port);
-        let tls = tls(&permit, name, alpn.as_bytes());
-        let server = async {
-            let _ = tls.accept(listener.accept().await.unwrap().0).await;
-        };
-        let pool = Pool::default();
-        let dns = Dns::default();
-        let ((), result) = timeout(LIMIT, async {
-            tokio::join!(server, send(&pool, &permit, empty(&permit), &dns))
-        })
-        .await
-        .unwrap();
-        if name != HOST {
-            assert!(
-                matches!(result, Err(Error::TlsCertificateError)),
-                "{result:?}"
-            );
-        } else {
-            assert!(matches!(result, Err(Error::TlsProtocolError)), "{result:?}");
-        }
-        assert_eq!(dns.calls.load(Ordering::SeqCst), 1);
-    }
+async fn wrong_tls_name_is_a_certificate_error_and_does_not_retry() {
+    let (_dir, permit, listener) = setup().await;
+    let pool = Pool::default();
+    let tls = tls(&pool, &listener, "wrong.example.com", b"h2");
+    let server = async {
+        let _ = tls.accept(listener.accept().await.unwrap().0).await;
+    };
+    let dns = Dns::new(&pool);
+    let ((), result) = timeout(LIMIT, async {
+        tokio::join!(server, send(&pool, &permit, empty(&permit), &dns))
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(Error::TlsCertificateError)),
+        "{result:?}"
+    );
+    assert_eq!(dns.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn control_fields_and_stale_permissions_fail_before_dns() {
-    let (_dir, permit, _listener) = setup("https").await;
+async fn control_fields_and_stale_declarations_fail_before_dns() {
+    let (_dir, permit, listener) = setup().await;
     let pool = Pool::default();
-    let dns = Dns::default();
+    let _tls = tls(&pool, &listener, HOST, b"h2");
+    let dns = Dns::new(&pool);
     for name in [
         "Pishoo-Expect-Subject",
         "If-Reviewed",
@@ -260,7 +288,7 @@ async fn control_fields_and_stale_permissions_fail_before_dns() {
         );
     }
     database(&permit.source.profile)
-        .execute("DELETE FROM package_network_rule", [])
+        .execute("DELETE FROM package_network_domain", [])
         .unwrap();
     assert!(matches!(
         send(&pool, &permit, empty(&permit), &dns).await,

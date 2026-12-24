@@ -42,7 +42,7 @@ async fn lifecycle(path: &str) {
             match path {
                 "/exchange/waitbody" => {
                     assert_eq!(event, "waiting");
-                    host.revoke();
+                    host.retire();
                     assert_eq!(marker(response.body_mut()).await, "interrupted");
                 }
                 "/exchange/stream" | "/exchange/trailers" => {
@@ -95,44 +95,38 @@ async fn execution_cancellation_and_guest_trap_release_the_upload_without_grace(
 }
 
 #[tokio::test]
-async fn revocation_wakes_a_blocked_response_reader_with_error() {
+async fn retirement_wakes_a_blocked_response_reader_with_error() {
     timeout(LIMIT, lifecycle("/exchange/waitbody"))
         .await
         .unwrap();
 }
 
 #[tokio::test]
-async fn retirement_and_revocation_wake_pending_response_and_deny_further_requests() {
-    for retire in [false, true] {
-        let host = HostTest::new().await;
-        timeout(LIMIT, async {
-            let call = host.call("/network/stall");
-            tokio::pin!(call);
-            let (mut recv, _respond, _driver) = tokio::select! {
-                accepted = accept(&host) => accepted,
-                received = &mut call => panic!("unexpected result: {received:?}"),
-            };
-            assert_eq!(recv.data().await.unwrap().unwrap(), "first");
-            if retire {
-                host.sandbox.lib(ID).unwrap().stream_retired.cancel();
-            } else {
-                host.revoke();
-            }
-            assert_eq!(
-                timeout(Duration::from_secs(1), call).await.unwrap(),
-                "HttpRequestDenied"
-            );
-            host.released(0).await;
-            assert_eq!(host.call("/network").await, "HttpRequestDenied");
-            assert!(
-                timeout(Duration::from_millis(60), host.listener.accept())
-                    .await
-                    .is_err()
-            );
-        })
-        .await
-        .unwrap();
-    }
+async fn retirement_wakes_pending_response_and_denies_further_requests() {
+    let host = HostTest::new().await;
+    timeout(LIMIT, async {
+        let call = host.call("/network/stall");
+        tokio::pin!(call);
+        let (mut recv, _respond, _driver) = tokio::select! {
+            accepted = accept(&host) => accepted,
+            received = &mut call => panic!("unexpected result: {received:?}"),
+        };
+        assert_eq!(recv.data().await.unwrap().unwrap(), "first");
+        host.retire();
+        assert_eq!(
+            timeout(Duration::from_secs(1), call).await.unwrap(),
+            "HttpRequestDenied"
+        );
+        host.released(0).await;
+        assert_eq!(host.call("/network").await, "HttpRequestDenied");
+        assert!(
+            timeout(Duration::from_millis(60), host.listener.accept())
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -175,20 +169,18 @@ async fn downstream_drop_stops_an_unpolled_upload_before_execution_cleanup() {
 
 #[tokio::test]
 async fn http1_cancelled_execution_closes_the_active_socket_before_upload_eof() {
-    let host = HostTest::new().await;
-    database(&host.profile)
-        .execute_batch(
-            "DELETE FROM package_network_material;
-        UPDATE package_network_policy SET scheme='http',http2_only=0",
-        )
-        .unwrap();
-    let path = format!("/network/stall?http://localhost:{}/exchange", host.port);
+    let host = HostTest::with(b"http/1.1", |_| {}).await;
+    let path = host.url("/network/stall");
     timeout(LIMIT, async {
         let run = tokio::spawn(
             host.invoke()
                 .execute(execution::request(&path, execution::empty())),
         );
-        let mut socket = host.listener.accept().await.unwrap().0;
+        let mut socket = host
+            .tls
+            .accept(host.listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
         let mut buf = vec![];
         while !buf.windows(5).any(|w| w == b"first") {
             assert!(socket.read_buf(&mut buf).await.unwrap() > 0);
@@ -197,10 +189,15 @@ async fn http1_cancelled_execution_closes_the_active_socket_before_upload_eof() 
         assert!(buf.starts_with(b"POST /exchange HTTP/1.1"));
         run.abort();
         assert!(run.await.unwrap_err().is_cancelled());
-        timeout(Duration::from_secs(1), socket.read_to_end(&mut buf))
+        if let Err(error) = timeout(Duration::from_secs(1), socket.read_to_end(&mut buf))
             .await
             .unwrap()
-            .unwrap();
+        {
+            assert!(matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ));
+        }
         assert!(!buf.ends_with(b"0\r\n\r\n"));
         host.released(0).await;
     })

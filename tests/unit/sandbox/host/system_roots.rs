@@ -24,3 +24,9 @@ fn system_roots_retry_failed_loads_and_recheck_overrides_before_reuse() {
     let reused = cached_system_roots(&cache, no_override, no_load).unwrap();
     assert!(Arc::ptr_eq(&roots, &reused));
 }
+
+pub(in crate::sandbox::host) fn test_config(ca: CertificateDer<'static>) -> Arc<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    roots.add(ca).unwrap();
+    client(Arc::new(roots)).unwrap()
+}

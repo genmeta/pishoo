@@ -1,9 +1,9 @@
-//! Real P2 component, regular WASI hooks, OS resolver, and a loopback TLS peer.
+//! Real P2 component, regular WASI hooks, scripted DNS, and a loopback TLS peer.
 //! Install/release compatibility is covered separately with signed WAZ files.
 use super::*;
 use crate::sandbox::{
     Invocation, Outgoing, Sandbox, WasmRuntime,
-    permissions::{Host, change::Action},
+    host::transport::Limits,
     tests::execution::{
         self,
         streaming::http2_early::loopback::{append, read_frame},
@@ -23,13 +23,15 @@ struct HostTest {
     sandbox: Sandbox,
     listener: TcpListener,
     tls: TlsAcceptor,
-    port: u16,
 }
 
 impl HostTest {
     async fn new() -> Self {
+        Self::with(b"h2", |_| {}).await
+    }
+
+    async fn with(alpn: &[u8], configure: impl FnOnce(&mut Limits)) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
         let profile = IdentityProfile::try_from(dir.path().join("alice")).unwrap();
         initialize_config(&profile).unwrap();
@@ -43,39 +45,25 @@ impl HostTest {
               VALUES('test','alice.dhttp.net','{PUBLISHER}',1,'1.0.0');
             INSERT INTO package_release(name,version,has_lib,has_app,installed_at,updated_at,network_version,package_sha256,component_sha256,signer_fp,meta_json)
               VALUES('test','1.0.0',1,0,1,1,1,'{BUILD}','{digest}','{OWNER}','{{"pishoo_version":">=0.9.5"}}');
-            INSERT INTO package_network_domain VALUES('test','1.0.0','localhost');
-            INSERT INTO package_network_rule VALUES('test','publisher','{PUBLISHER}','localhost','allow');
-            INSERT INTO package_network_policy(id,package_name,scope,binding,domain,scheme,port,address_range,http2_only,max_concurrent)
-              VALUES(1,'test','publisher','{PUBLISHER}','localhost','https',{port},'127.0.0.1',1,1);
+            INSERT INTO package_network_domain VALUES('test','1.0.0','{HOST}');
             COMMIT;"#)).unwrap();
-        let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+        let mut runtime = WasmRuntime::new().unwrap();
+        runtime.test_limits().max_concurrent = 1;
+        configure(runtime.test_limits());
+        let mut sandbox = Sandbox::new(Arc::new(runtime));
         sandbox.refresh_packages(&profile).unwrap();
         assert!(
             sandbox.no_failures(),
             "{:?}",
             sandbox.load_errors(ID, "1.0.0")
         );
-        let permit = sandbox
-            .lib(ID)
-            .unwrap()
-            .network_source
-            .as_ref()
-            .unwrap()
-            .authorize(
-                OWNER,
-                origin(&format!("https://localhost:{port}/exchange")),
-                &Method::POST,
-                &"/exchange".parse().unwrap(),
-            )
-            .unwrap();
-        let tls = tls(&permit, "localhost", b"h2");
+        let tls = tls(&sandbox.runtime.network, &listener, HOST, alpn);
         Self {
             _dir: dir,
             profile,
             sandbox,
             listener,
             tls,
-            port,
         }
     }
 
@@ -103,8 +91,7 @@ impl HostTest {
 
     fn url(&self, path: &str) -> String {
         format!(
-            "{path}?https://localhost:{}{}",
-            self.port,
+            "{path}?https://{HOST}{}",
             if path.starts_with("/exchange/") {
                 ""
             } else {
@@ -130,20 +117,12 @@ impl HostTest {
             .accept(self.listener.accept().await.unwrap().0)
             .await
             .unwrap();
-        assert_eq!(tls.get_ref().1.server_name(), Some("localhost"));
+        assert_eq!(tls.get_ref().1.server_name(), Some(HOST));
         h2::server::handshake(tls).await.unwrap()
     }
 
-    fn revoke(&self) {
-        self.sandbox
-            .change_network(
-                ID,
-                "1.0.0",
-                &Host::Domain("localhost".into()),
-                Action::Revoke,
-                |_, _| Ok(()),
-            )
-            .unwrap();
+    fn retire(&self) {
+        self.sandbox.lib(ID).unwrap().stream_retired.cancel();
     }
 
     async fn released(&self, expected: usize) {
@@ -193,76 +172,163 @@ mod lifecycle;
 
 #[tokio::test]
 async fn target_limits_cover_incremental_sizes_first_byte_and_both_idle_directions() {
-    for (column, path, expected) in [
+    let short = Duration::from_millis(90);
+    for (resource, path, expected) in [
         (
-            "max_request_bytes=4",
+            "max_request",
             "/network/stall",
             "ErrorCode::HttpRequestBodySize(Some(4))",
         ),
-        ("max_response_bytes=3", "/network", "200::body-error"),
+        ("max_response", "/network", "200::body-error"),
+        ("first_byte", "/network", "ErrorCode::HttpResponseTimeout"),
         (
-            "first_byte_timeout_ms=90",
-            "/network",
-            "ErrorCode::HttpResponseTimeout",
-        ),
-        (
-            "first_byte_timeout_ms=240,write_idle_ms=90",
+            "wait_on_guest",
             "/network/stall",
             "ErrorCode::HttpResponseTimeout",
         ),
-        ("read_idle_ms=90", "/network", "200:a:body-error"),
-        ("read_idle_ms=10000", "/network/short", "200:a:body-error"),
+        ("read_idle", "/network", "200:a:body-error"),
+        ("shorter_read", "/network/short", "200:a:body-error"),
         (
-            "write_idle_ms=90",
+            "write_idle",
             "/network/early",
             "ErrorCode::ConnectionWriteTimeout",
         ),
     ] {
-        let host = HostTest::new().await;
-        database(&host.profile)
-            .execute(&format!("UPDATE package_network_policy SET {column}"), [])
-            .unwrap();
+        let host = HostTest::with(b"h2", |limits| match resource {
+            "max_request" => limits.max_request = 4,
+            "max_response" => limits.max_response = 3,
+            "first_byte" => limits.first_byte = short,
+            "wait_on_guest" => {
+                limits.first_byte = Duration::from_millis(240);
+                limits.write_idle = short;
+            }
+            "read_idle" => limits.read_idle = short,
+            "shorter_read" => limits.read_idle = Duration::from_secs(10),
+            "write_idle" => limits.write_idle = short,
+            _ => unreachable!(),
+        })
+        .await;
         timeout(Duration::from_secs(2), async {
             let peer = async {
                 let (mut recv, mut respond, _driver) = accept(&host).await;
-                let _response =
-                    if column.starts_with("read_idle") || column.starts_with("max_response") {
-                        let mut send = respond.send_response(Response::new(()), false).unwrap();
-                        if column.starts_with("read_idle") {
-                            send.send_data(Bytes::from_static(b"a"), false).unwrap();
-                        } else {
-                            send.send_data(Bytes::from_static(b"abcd"), true).unwrap();
-                        }
-                        Some(send)
+                let _response = if matches!(resource, "read_idle" | "shorter_read" | "max_response")
+                {
+                    let mut send = respond.send_response(Response::new(()), false).unwrap();
+                    if resource != "max_response" {
+                        send.send_data(Bytes::from_static(b"a"), false).unwrap();
                     } else {
-                        if column.starts_with("write_idle") {
-                            // Exhaust the send window without returning capacity.
-                            // The probe still has data queued, unlike /network/duplex.
-                            let mut received = 0;
-                            while received < 65_535 {
-                                received += recv.data().await.unwrap().unwrap().len();
-                            }
-                            assert_eq!(received, 65_535);
-                        } else if column.contains("write_idle") {
-                            assert_eq!(recv.data().await.unwrap().unwrap(), "first");
+                        send.send_data(Bytes::from_static(b"abcd"), true).unwrap();
+                    }
+                    Some(send)
+                } else {
+                    if resource == "write_idle" {
+                        // Exhaust the send window without returning capacity.
+                        // The probe still has data queued, unlike /network/duplex.
+                        let mut received = 0;
+                        while received < 65_535 {
+                            received += recv.data().await.unwrap().unwrap().len();
                         }
-                        None
-                    };
+                        assert_eq!(received, 65_535);
+                    } else if resource == "wait_on_guest" {
+                        assert_eq!(recv.data().await.unwrap().unwrap(), "first");
+                    }
+                    None
+                };
                 std::future::pending::<()>().await;
             };
             tokio::select! {
                 _ = peer => unreachable!(),
                 result = host.call(path) => {
-                    eprintln!("WASI {column} {path} -> {result:?}");
-                    assert_eq!(result, expected, "{column}");
+                    eprintln!("WASI {resource} {path} -> {result:?}");
+                    assert_eq!(result, expected, "{resource}");
                 },
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("{column} stalled"));
+        .unwrap_or_else(|_| panic!("{resource} stalled"));
         host.released(0).await;
     }
 }
 
-#[path = "wasi/authority.rs"]
-mod authority;
+#[tokio::test]
+async fn wasi_preserves_escaped_paths_and_queries_over_http1_and_http2() {
+    use hyper::{
+        server::conn::{http1, http2},
+        service::service_fn,
+    };
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::convert::Infallible;
+
+    const RESOURCE: &str =
+        "/api/v4/projects/group%2Frepo//a%2Etxt;v=1/100%2520off/%3F%23?raw=%2f&v=1&v=2";
+    for (alpn, version) in [
+        (b"http/1.1".as_slice(), Version::HTTP_11),
+        (b"h2", Version::HTTP_2),
+    ] {
+        let host = HostTest::with(alpn, |_| {}).await;
+        let peer = async {
+            let tls = host
+                .tls
+                .accept(host.listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert_eq!(tls.get_ref().1.server_name(), Some(HOST));
+            let io = TokioIo::new(tls);
+            let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                assert_eq!(req.version(), version);
+                assert_eq!(req.uri().path_and_query().unwrap().as_str(), RESOURCE);
+                Ok::<_, Infallible>(Response::new(http_body_util::Full::new(
+                    Bytes::from_static(b"ok"),
+                )))
+            });
+            if version == Version::HTTP_2 {
+                http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(io, service)
+                    .await
+                    .unwrap();
+            } else {
+                http1::Builder::new()
+                    .serve_connection(io, service)
+                    .await
+                    .unwrap();
+            }
+        };
+        let run = host.invoke().execute(execution::request(
+            &format!("/network?https://{HOST}{RESOURCE}"),
+            execution::empty(),
+        ));
+        tokio::select! {
+            _ = peer => panic!("unexpected connection close"),
+            result = timeout(LIMIT, run) => {
+                let body = result.unwrap().unwrap().into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body, "200:ok", "{version:?}");
+            }
+        }
+        host.released(0).await;
+    }
+}
+
+#[tokio::test]
+async fn wasi_checks_the_declared_host_and_scheme_before_any_dispatch() {
+    let host = HostTest::new().await;
+    for target in [
+        "https://sub.api.example.com/",
+        "https://other.invalid/",
+        "http://api.example.com/",
+        "http://api.example.com:443/",
+        "https://api.example.com:8443/",
+        "https://127.0.0.1/",
+        "https://[::1]/",
+    ] {
+        let run = host.invoke().execute(execution::request(
+            &format!("/network?{target}"),
+            execution::empty(),
+        ));
+        let body = tokio::select! {
+            _=host.listener.accept()=>panic!("dialed {target}"),
+            result=run=>result.unwrap().into_body().collect().await.unwrap().to_bytes(),
+        };
+        assert_eq!(body, "HttpRequestDenied", "{target}");
+        host.released(0).await;
+    }
+}

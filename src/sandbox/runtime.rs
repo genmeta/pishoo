@@ -318,7 +318,7 @@ impl Lib {
             &super::lib_data_path(profile, &entry.id),
         )?;
         if matches!(lib.release.network, jade_waz::archive::Network::V1 { .. }) {
-            lib.network_source = Some(super::permissions::Source::new(
+            lib.network_source = Some(super::network::Source::new(
                 profile.clone(),
                 lib.id.clone(),
                 lib.openapi.info.version.clone(),
@@ -772,12 +772,9 @@ impl Invocation {
             };
             store_data.identity.caller = Caller::LocalService(ServiceCaller { package, origin });
         }
-        // Bind after delegation and local-service propagation. The caller of
-        // the selected component, not the origin of an earlier call, decides
-        // whether Owner hints or managed credentials are available.
         if let Outgoing::Granted { invocation, .. } = &mut store_data.outgoing {
             *invocation = Some(Arc::new(super::HttpInvocation {
-                identity: store_data.identity.clone(),
+                subject: store_data.identity.local.subject.clone(),
                 cancelled: cancelled.clone(),
             }));
         }

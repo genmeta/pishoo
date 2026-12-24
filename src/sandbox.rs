@@ -21,7 +21,7 @@ use host::db::Admission;
 pub(crate) use host::db::StorageCheck;
 
 mod host;
-pub(crate) mod permissions;
+mod network;
 mod runtime;
 mod version_router;
 use crate::routes::lib_version::response as version_response;
@@ -184,7 +184,7 @@ pub(crate) struct Lib {
     pub(crate) id: String,
     pub(crate) db_lib_versions: Option<String>,
     pub(crate) release: crate::package::ReleaseBinding,
-    network_source: Option<Arc<permissions::Source>>,
+    network_source: Option<Arc<network::Source>>,
     pub(crate) dependencies: HashMap<String, (String, String)>,
     pub(crate) stream_retired: tokio_util::sync::CancellationToken,
     pub(crate) openapi: oas3::OpenApiV3Spec,
@@ -253,7 +253,7 @@ pub(crate) struct Invocation {
 }
 
 pub(crate) struct HttpInvocation {
-    identity: host::bindings::pishoo::host::identity::Context,
+    subject: String,
     cancelled: tokio_util::sync::CancellationToken,
 }
 
