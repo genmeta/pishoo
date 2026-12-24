@@ -714,10 +714,21 @@ impl Invocation {
     }
 
     pub(crate) async fn execute(self, mut request: Request<Body>) -> Result<Response<Body>> {
-        let caller_service = request
-            .extensions()
-            .get::<Arc<Lib>>()
-            .map(|source| super::package_name(&source.id).to_owned());
+        let caller_service = request.extensions().get::<Arc<Lib>>().map(|source| {
+            let package = super::package_name(&source.id);
+            // A nonstandard publisher may use a std-like package name, but
+            // cannot act as a trusted local service under that short name.
+            if package.starts_with("std/")
+                && !source
+                    .id
+                    .split_once('/')
+                    .is_some_and(|(a, _)| crate::package::is_standard_author(a))
+            {
+                source.id.clone()
+            } else {
+                package.to_owned()
+            }
+        });
         let delegation = request
             .extensions()
             .get::<crate::routes::signatures::Verified>()
@@ -747,6 +758,16 @@ impl Invocation {
         // must cancel. Transfer this guard from execute to its response body.
         let cancel_on_drop = cancelled.clone().drop_guard();
         let mut store_data = StoreData::for_lib(&lib, admission.clone(), outgoing, local, remote)?;
+        if caller_service.is_none()
+            && lib.id.split_once('/').is_some_and(|(author, name)| {
+                name == "std/comm/group" && crate::package::is_standard_author(author)
+            })
+            && let Some(scope) =
+                crate::routes::TaskGroupCall::from_request(request.method(), request.uri().path())
+            && let Outgoing::Granted { api, .. } = &mut store_data.outgoing
+        {
+            *api = api.clone().layer(axum::Extension(scope));
+        }
         if let Some(files) = &store_data.files {
             files
                 .migrate(&store_data.identity.local.subject, admission.clone())

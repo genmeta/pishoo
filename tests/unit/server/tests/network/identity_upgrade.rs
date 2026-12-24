@@ -17,6 +17,8 @@ use crate::package::tests::released;
 mod message_transition;
 #[path = "identity_upgrade/receipts.rs"]
 mod receipts;
+#[path = "identity_upgrade/task_topics.rs"]
+mod task_topics;
 use receipts::{Deliveries, Loss};
 
 const GROUP_MESSAGES: &str = "/std/comm/message/alice~%23team";
@@ -121,6 +123,10 @@ async fn archived_packages_upgrade_over_loopback_between_two_identities() {
 }
 
 async fn approve_contacts(alice: &Server, bob: &Server) -> (String, String) {
+    let recipient = format!(
+        "/std/contact/{}",
+        bob.name().strip_suffix(".dhttp.net").unwrap()
+    );
     let (own, peer) = (&alice.endpoint, &bob.endpoint);
     // The peer's accepted delivery can still be awaiting approval on the peer.
     bob.access
@@ -136,7 +142,7 @@ async fn approve_contacts(alice: &Server, bob: &Server) -> (String, String) {
         own,
         alice,
         Method::POST,
-        "/std/contact/bob",
+        &recipient,
         json!({}),
         StatusCode::ACCEPTED,
     )
@@ -169,7 +175,7 @@ async fn approve_contacts(alice: &Server, bob: &Server) -> (String, String) {
         own,
         alice,
         Method::GET,
-        "/std/contact/bob",
+        &recipient,
         Value::Null,
         StatusCode::OK,
     )

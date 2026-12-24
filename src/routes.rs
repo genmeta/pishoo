@@ -23,7 +23,7 @@ mod proxy;
 
 pub(crate) const DHTTP_PREFIX: &str = "/std/forward/";
 
-pub(crate) use access::{access_router, authorize};
+pub(crate) use access::{TaskGroupCall, access_router, authorize};
 pub(crate) use capabilities::capabilities_router;
 pub(crate) use outbound::forward_dhttp;
 

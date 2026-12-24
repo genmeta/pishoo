@@ -48,6 +48,8 @@ pub(super) fn segment(raw: &str) -> Result<String> {
         };
         if decoded == b'#' && byte == b'%' {
             output.push_str("%23");
+        } else if decoded == b'$' && byte == b'%' {
+            output.push_str("%24");
         } else if decoded.is_ascii_alphanumeric() || b"-._~".contains(&decoded) {
             output.push(decoded as char);
         } else {
@@ -61,6 +63,22 @@ pub(super) fn segment(raw: &str) -> Result<String> {
 }
 
 pub(super) fn conversation(value: &str, reserved: &[&str]) -> Result<String> {
+    if let Some((host, suffix)) = value.split_once("~%24") {
+        let valid = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        let mut parts = suffix.split('.');
+        if suffix.len() > 80
+            || !valid(parts.next().unwrap_or_default())
+            || parts.next().is_some_and(|s| !valid(s))
+            || parts.next().is_some()
+        {
+            return Err(invalid());
+        }
+        return Ok(format!("{}~%24{suffix}", identity_segment(host, &[])?));
+    }
     if let Some((host, topic)) = value.split_once("~%23") {
         if topic.is_empty()
             || topic.len() > 80
@@ -125,19 +143,26 @@ pub(crate) fn canonical(path: &str) -> Result<String> {
         return Ok(format!("{prefix}{base}"));
     }
     let mut parts: Vec<_> = tail.split('/').map(segment).collect::<Result<_>>()?;
+    if parts
+        .iter()
+        .enumerate()
+        .any(|(i, p)| p.contains("%24") && (i != 0 || base == CONTACT || !p.contains("~%24")))
+    {
+        return Err(invalid());
+    }
     match base {
         MESSAGE if parts[0] != "list" => parts[0] = conversation(&parts[0], &["list"])?,
         CONTACT if !matches!(parts[0].as_str(), "list") => {
             parts[0] = conversation(&parts[0], &["list", "requests"])?
         }
         GROUP => {
-            if parts[0].contains("%23") {
+            if parts[0].contains("%23") || parts[0].contains("%24") {
                 parts[0] = conversation(&parts[0], &[])?;
             }
             if parts.len() >= 3 && parts[1] == "member" && parts[2] != "list" {
                 parts[2] = identity_segment(
                     &parts[2],
-                    if parts[0].contains("~%23") {
+                    if parts[0].contains("~%23") || parts[0].contains("~%24") {
                         &["list"]
                     } else {
                         &[]
