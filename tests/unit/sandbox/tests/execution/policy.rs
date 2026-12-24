@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "policy/dial.rs"]
+mod dial;
+
 #[tokio::test]
 async fn guest_http_outgoing_is_denied() {
     let directory = tempfile::tempdir().unwrap();

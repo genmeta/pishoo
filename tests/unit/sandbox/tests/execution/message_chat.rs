@@ -97,9 +97,11 @@ async fn message_foundation_http_save_receive_and_scoped_replay() {
     assert_eq!(page["items"], json!([original]));
     let mut verified_service = host_client::host_lib(&root.path().join("verified-service"));
     Arc::get_mut(&mut verified_service).unwrap().id = service.id.clone();
-    Arc::get_mut(&mut verified_service)
-        .unwrap()
-        .author_owner_hash = Some("c".repeat(64));
+    Arc::get_mut(&mut verified_service).unwrap().release.origin =
+        crate::package::ReleaseOrigin::Store {
+            publisher: "c".repeat(64),
+            signer: "f".repeat(64),
+        };
     let service = verified_service;
     let grant = json!({"type":"service_grant","service":service.id,"author_owner_hash":"c".repeat(64),
         "channel":"example/history","operations":["save","read"]});
@@ -137,7 +139,10 @@ async fn message_foundation_http_save_receive_and_scoped_replay() {
     response.into_body().collect().await.unwrap();
     let mut replacement = host_client::host_lib(&root.path().join("replacement-service"));
     Arc::get_mut(&mut replacement).unwrap().id = service.id.clone();
-    Arc::get_mut(&mut replacement).unwrap().author_owner_hash = Some("d".repeat(64));
+    Arc::get_mut(&mut replacement).unwrap().release.origin = crate::package::ReleaseOrigin::Store {
+        publisher: "d".repeat(64),
+        signer: "f".repeat(64),
+    };
     let mut request = call("POST", "/comm/message", &saved);
     request.extensions_mut().insert(replacement);
     let response = invoke(owner.clone()).execute(request).await.unwrap();
@@ -758,6 +763,7 @@ async fn verify_message_delivery(large_image: bool, cancel_early: bool) {
     );
     let tasks = TaskTracker::new();
     let outgoing = || Outgoing::Granted {
+        invocation: None,
         profile: None,
         source: None,
         endpoint: endpoint.clone(),

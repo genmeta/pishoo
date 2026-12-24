@@ -88,6 +88,26 @@ Jade also declares `docs.manual` automatically when `docs/manual.md` exists.
 Root README and CHANGELOG files remain project documentation. Their release
 entry points are the URLs in `[docs]`.
 
+### Network declaration (Pishoo 0.9.5 and later)
+
+The host accepts a top-level `[network]` table only in a
+WAZ v2 package with a backend. It requires `version = 1` and an explicit
+`domains` array with at most 100 entries. Each entry is an exact domain.
+The reader rejects IP addresses, wildcards, DHttp names, unknown fields and
+duplicates after normalization. An empty array selects explicit addressing.
+Omitting the table preserves legacy addressing.
+
+With this table, `package.pishoo-version` must admit a stable host, exclude
+all hosts before **0.9.5**, and contain no prerelease comparators. For
+example, use `package.pishoo = ">=0.9.5"` in the Jade project. The host
+also checks that its running version satisfies the signed requirement.
+The original signed manifest bytes must be retained.
+
+Installation grants no network access. A direct Owner confirms each target
+in a trusted terminal. The default grant covers public HTTPS on port 443
+for the exact domain. Development and undeclared targets require separate
+build-specific grants. Package publication is controlled separately.
+
 ## Shared database compatibility
 
 Declare the host and shared database requirements in the source project's

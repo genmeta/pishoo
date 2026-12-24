@@ -350,3 +350,33 @@ async fn api_list_uses_its_own_acl_and_reports_live_routes() {
             .unwrap();
     assert!(old.get("items").is_none());
 }
+
+#[tokio::test]
+async fn network_management_requires_a_verified_peer_before_recording_a_proof() {
+    let root = tempfile::tempdir().unwrap();
+    let server = server_fixture(root.path(), "alice", false).await;
+    let local = server.endpoint.local_authority().unwrap().unwrap();
+    assert!(crate::package::network_enabled());
+    for path in [
+        crate::routes::signatures::INSPECT,
+        crate::routes::signatures::COMMIT,
+    ] {
+        let request = crate::routes::signatures::terminal(
+            &local,
+            path,
+            crate::routes::signatures::NETWORK_TAG,
+            b"{}",
+            None,
+        );
+        let response = server.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 403);
+    }
+    let db = crate::setup::open_config(&server.profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM signed_http_operation", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

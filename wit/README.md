@@ -15,8 +15,20 @@ handler for HTTP services.
 - `fs` manages files by scope and ID. Use `create` for a resumable upload or
   `open_temp` for a one-shot upload. The host unlinks an uncommitted temporary
   file when it drops the handle.
-- `http::client` supports synchronous requests and Pollable loops. Use
+- `http::client` supports DHttp requests in synchronous and Pollable loops.
+  `Target::Local` uses `~`. `Target::Peer` accepts a short name such as
+  `team.lab`, its shorthand `team.lab~`, or a full name such as
+  `team.lab.dhttp.net`. A root dot is allowed only on names without `~`.
+  The SDK rejects the bare namespace `dhttp.net` and repeated suffixes.
+  It expands the name before adding a certificate sequence. For example,
+  `team.lab` with sequence `443` produces `team.lab.dhttp.net:443`. Use
   `RequestBuilder::expect_subject` to bind a peer certificate subject.
+  The SDK encodes certificate sequences up to 2147483647. Wasmtime WASI
+  HTTP 49.0.4 rejects values above 65535 in `set_authority`, before the host
+  receives a request. The builder reports an error. Never retry without
+  the sequence.
+  Use standard WASI HTTP bindings for ordinary URLs on hosts and packages
+  that support them. The SDK's TLS subject mismatch mapping is DHttp-specific.
 
 ```rust,no_run
 use pishoo_sdk::{db::{self, MigrationPlan}, identity};

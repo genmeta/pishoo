@@ -150,3 +150,43 @@ fn accept_version_has_one_signature_slot_for_each_protocol() {
         }
     }
 }
+
+pub(crate) fn terminal(
+    local: &dhttp::LocalAuthority,
+    path: &str,
+    tag: &str,
+    bytes: &[u8],
+    import: Option<&str>,
+) -> Request<Body> {
+    let mut request = Request::post(format!("https://{}{path}", local.name()))
+        .header("content-type", "application/json")
+        .header("content-digest", digest(bytes))
+        .header("accept-version", concat!("=", env!("CARGO_PKG_VERSION")))
+        .body(Body::from(bytes.to_owned()))
+        .unwrap();
+    if let Some(hash) = import {
+        set(
+            request.headers_mut(),
+            "if-match",
+            &format!("\"network-import-{hash}\""),
+        )
+        .unwrap();
+    }
+    let subject = agents::subject(local).unwrap();
+    let params = params(
+        chrono::Utc::now().timestamp(),
+        &agents::random_id().unwrap(),
+        &subject,
+        tag,
+    );
+    let (input, signed) = base(&Method::POST, request.uri(), request.headers(), &params).unwrap();
+    let sig = signature(local, signed.as_bytes()).unwrap();
+    set(request.headers_mut(), "signature-input", &input).unwrap();
+    set(
+        request.headers_mut(),
+        "signature",
+        &format!("op=:{}:", STANDARD.encode(sig)),
+    )
+    .unwrap();
+    request
+}

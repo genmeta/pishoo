@@ -9,7 +9,7 @@ autobins = false
 
 # This standalone workspace must use the same pre-release source as the host.
 [patch.crates-io]
-jade-waz = { git = "https://github.com/genmeta/gmutils.git", rev = "dd3ca0f3815c3819aaae4551e96c0e7c2ac47578" }
+jade-waz = { git = "https://github.com/genmeta/gmutils.git", rev = "7f72d750d0d01a4a21cd50efcdc2553b40349164" }
 
 [[bin]]
 name = "pishoo-client"
@@ -35,7 +35,7 @@ futures = "0.3"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["server", "http1"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 qprotocol = "0.8.0"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
@@ -56,3 +56,7 @@ path = "tests/support/upgrade_host.rs"
 [[bin]]
 name = "upgrade-dns-publish"
 path = "tests/support/upgrade_dns_publish.rs"
+
+[dev-dependencies]
+jade-waz = "=0.1.0"
+sha2 = "0.10"

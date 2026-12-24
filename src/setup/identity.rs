@@ -16,7 +16,7 @@ mod runtime;
 
 pub(crate) const IDENTITY_DATABASE: &str = ".volume/sys/database";
 pub(crate) const LEGACY_SETTING: &str = ".volume/sys/setting/database";
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 pub(super) fn has_host_config(profile: &IdentityProfile) -> Result<bool> {
     // The old config.db marker enables initialization of a disabled database.
@@ -44,12 +44,14 @@ pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             match schema_version(&tx)? {
                 // Pishoo 0.9.3 first shipped the combined database at v4.
-                4 => releases::upgrade(&tx)?,
+                version @ (4 | 5) => releases::upgrade(&tx, version)?,
                 version => require_version(version)?,
             }
             tx.commit()?;
         }
-        return finish_legacy_migration(profile, &root, database.parent().unwrap());
+        finish_legacy_migration(profile, &root, database.parent().unwrap())?;
+        super::network_secrets::prune(profile);
+        return Ok(());
     }
 
     for name in [".volume", ".volume/sys"] {
@@ -79,6 +81,7 @@ pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
     access_control::init_schema(&tx)?;
     tx.execute_batch(include_str!("sql/identity.sql"))?;
     tx.execute_batch(include_str!("sql/package.sql"))?;
+    tx.execute_batch(releases::NETWORK_SCHEMA)?;
     if legacy {
         migration::import(sys, profile.name(), &tx)?;
     } else {
@@ -168,14 +171,14 @@ fn schema_version(conn: &Connection) -> Result<i64> {
 }
 
 // Older gmutils also sends --init when reading listen state. A query or
-// discovery of a disabled v4 profile must not upgrade its package catalog.
+// discovery of a disabled profile must not upgrade its package catalog.
 pub(crate) fn legacy_listen(profile: &IdentityProfile) -> Result<Option<String>> {
     if !profile.join(IDENTITY_DATABASE).try_exists()? {
         return Ok(None);
     }
     let mut db = connect_config(profile, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = db.transaction()?;
-    if schema_version(&tx)? == 4 {
+    if matches!(schema_version(&tx)?, 4 | 5) {
         return super::read_listen(&tx).map(Some);
     }
     Ok(None)
@@ -207,7 +210,7 @@ fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
     Ok(conn)
 }
 
-fn real_directory(path: &Path) -> Result<File> {
+pub(super) fn real_directory(path: &Path) -> Result<File> {
     let fd = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,

@@ -3,6 +3,9 @@ use rusqlite::params;
 use super::*;
 use crate::test_support::old_db;
 
+#[path = "network.rs"]
+mod network;
+
 fn profile() -> (tempfile::TempDir, IdentityProfile) {
     let root = tempfile::tempdir().unwrap();
     let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
@@ -16,7 +19,7 @@ fn identity_schema_enables_wal_and_readers_keep_their_snapshot_during_writes() {
     let mut reader = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let writer = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     for (pragma, expected) in [
-        ("user_version", 5),
+        ("user_version", 6),
         ("foreign_keys", 1),
         ("busy_timeout", 3000),
     ] {
@@ -46,6 +49,10 @@ fn identity_schema_enables_wal_and_readers_keep_their_snapshot_during_writes() {
             "identity_delegation",
             "package",
             "package_dependency",
+            "package_network_domain",
+            "package_network_material",
+            "package_network_policy",
+            "package_network_rule",
             "package_release",
             "proxy_location",
             "setting",
@@ -112,7 +119,7 @@ fn catalog_migration_preserves_modern_rules_and_runs_once() {
         .unwrap();
     initialize_config(&profile).unwrap();
     let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    assert_eq!(schema_version(&db).unwrap(), 5);
+    assert_eq!(schema_version(&db).unwrap(), 6);
     let rule = |id| {
         db.query_row(
             "SELECT api,effect,created_at,updated_at FROM access_rule WHERE id=?1",
@@ -533,7 +540,7 @@ fn v4_keeps_a_released_inactive_pin_isolated_across_restarts() {
             .unwrap()
             .unwrap();
         assert_eq!(config.listen, "internal");
-        assert_eq!(schema_version(&db).unwrap(), 5);
+        assert_eq!(schema_version(&db).unwrap(), 6);
         assert!(
             db.prepare(
                 "SELECT 1 FROM package_dependency WHERE package_name='introduction'

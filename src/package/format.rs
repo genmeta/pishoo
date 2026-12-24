@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, HashSet};
 use super::model::{DependencyEdge, DisplayMetadata, Registration};
 #[cfg(test)]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use jade_waz::archive::{self, waz_layout, waz_manifest, waz_payload, waz_read};
+use jade_waz::archive::{self, waz_payload, waz_read};
 pub(super) use jade_waz::archive::{waz_backend, waz_signature};
+use semver::Version;
 use serde_json::Value;
 
 use crate::{Error, Result};
@@ -65,7 +66,7 @@ pub(super) fn validate_contents(
     files: &PackageFiles,
     unsigned_only: bool,
 ) -> Result<(Manifest, Option<oas3::OpenApiV3Spec>)> {
-    let mut manifest = read_manifest(files, unsigned_only)?;
+    let mut manifest = read_manifest(files, unsigned_only, &super::NETWORK_HOST_FLOOR)?;
     let metadata = &manifest.release;
     let name = metadata.name.as_str();
     if name == "std" {
@@ -152,19 +153,22 @@ fn verify_signature(files: &PackageFiles, publisher: &str) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) fn package_metadata(files: &PackageFiles) -> Result<Value> {
-    Ok(read_manifest(files, false)?.document())
+    Ok(read_manifest(files, false, &super::NETWORK_HOST_FLOOR)?.document())
 }
 
-fn read_manifest(files: &PackageFiles, unsigned_only: bool) -> Result<Manifest> {
-    let manifest = waz_manifest(files).map_err(|error| invalid(&error.to_string()))?;
+fn read_manifest(
+    files: &PackageFiles,
+    unsigned_only: bool,
+    first_network_host: &Version,
+) -> Result<Manifest> {
+    let (manifest, network) = archive::read_manifest_with_network(files, first_network_host)
+        .map_err(|error| invalid(&error.to_string()))?;
     if unsigned_only && manifest.get("signature").is_some() {
         return Err(super::signing::policy(
             "unsigned_build_required",
             http::StatusCode::UNPROCESSABLE_ENTITY,
         ));
     }
-    waz_layout(files, &manifest).map_err(|error| invalid(&error.to_string()))?;
-    archive::validate_manifest(&manifest).map_err(|error| invalid(&error.to_string()))?;
     let package = &manifest["package"];
     let publisher = text(package, "author")?;
     let name = text(package, "name")?;
@@ -214,6 +218,7 @@ fn read_manifest(files: &PackageFiles, unsigned_only: bool) -> Result<Manifest> 
         has_app,
     );
     release.dependencies = edges;
+    release.network = Ok(network);
     release.display = DisplayMetadata {
         db_lib_versions: None,
         title: Some(text(package, "title")?.into()),
@@ -400,6 +405,8 @@ fn validate_declarations(document: &Value) -> Result<()> {
 #[cfg(test)]
 #[path = "../../tests/unit/package/format/tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::signed_by;
 
 #[cfg(test)]
 #[path = "../../tests/common/package_format.rs"]

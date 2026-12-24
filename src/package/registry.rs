@@ -1,5 +1,6 @@
 //! The installed package and dependency rows in the identity database.
-use rusqlite::{Connection, OpenFlags, params};
+use jade_waz::archive::Network;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
 
 use super::{
@@ -17,10 +18,15 @@ pub(crate) fn checked_documents(db: &Connection) -> Result<Catalog> {
 }
 
 pub(super) fn save_package(
-    db: &Connection,
+    db: &Transaction<'_>,
     metadata: &Registration,
     requested: bool,
 ) -> Result<()> {
+    let binding = metadata.binding()?;
+    let domains = match &binding.network {
+        Network::Legacy => None,
+        Network::V1 { domains } => Some(domains),
+    };
     let name = &metadata.name;
     let author = metadata
         .author
@@ -53,17 +59,56 @@ pub(super) fn save_package(
         return Err(super::conflict("publisher_ownership_conflict"));
     }
     let display = serde_json::to_string(&metadata.display).map_err(|_| files::expanded_error())?;
+    // An in-place UPSERT does not fire ON DELETE CASCADE on the release.
+    // Only the old explicit build key is unique. Legacy digests may repeat.
+    if domains.is_some() {
+        let old: Option<String> = db
+            .query_row(
+                "SELECT network_build_sha256 FROM package_release
+             WHERE name=?1 AND version=?2 AND network_version=1
+               AND network_build_sha256<>?3",
+                params![name, version, metadata.package_sha256],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(old) = old {
+            db.execute(
+                "DELETE FROM package_network_rule WHERE package_name=?1 AND scope='build' AND binding=?2",
+                [name, &old],
+            )?;
+            db.execute(
+                "DELETE FROM package_network_policy WHERE package_name=?1 AND ip_build_sha256=?2",
+                [name, &old],
+            )?;
+        }
+        db.execute(
+            "DELETE FROM package_network_domain WHERE package_name=?1 AND package_version=?2",
+            [name.as_str(), version],
+        )?;
+    }
     if db.execute(
-        "INSERT INTO package_release(name,version,has_lib,has_app,meta_json,package_sha256,signer_fp,installed_at,updated_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch(),unixepoch()) ON CONFLICT(name,version) DO UPDATE SET
+        "INSERT INTO package_release(name,version,has_lib,has_app,meta_json,package_sha256,signer_fp,
+                   installed_at,updated_at,network_version,component_sha256)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch(),unixepoch(),?9,?10) ON CONFLICT(name,version) DO UPDATE SET
            has_lib=excluded.has_lib,has_app=excluded.has_app,meta_json=excluded.meta_json,
-           package_sha256=excluded.package_sha256,updated_at=excluded.updated_at
-         WHERE package_release.signer_fp IS excluded.signer_fp
+           package_sha256=excluded.package_sha256,updated_at=excluded.updated_at,
+           network_version=excluded.network_version,component_sha256=excluded.component_sha256
+         WHERE (package_release.network_version=0 OR excluded.network_version=1)
+           AND package_release.signer_fp IS excluded.signer_fp
            AND (?8 OR package_release.package_sha256 IS excluded.package_sha256)",
         params![name, version, metadata.has_lib, metadata.has_app, display, metadata.package_sha256,
-            metadata.signer_leaf_fingerprint_sha256,metadata.is_development()],
+            metadata.signer_leaf_fingerprint_sha256,metadata.is_development(), domains.is_some(),
+            metadata.component_sha256],
     )? == 0 {
         return Err(super::conflict("package_version_conflict"));
+    }
+    if let Some(domains) = domains {
+        let mut insert = db.prepare_cached(
+            "INSERT INTO package_network_domain(package_name,package_version,domain) VALUES(?1,?2,?3)",
+        )?;
+        for domain in domains {
+            insert.execute(params![name, version, domain])?;
+        }
     }
     Ok(())
 }
@@ -153,7 +198,7 @@ impl Catalog {
         graph: &super::plan::ReleaseGraph,
         entry: &Registration,
     ) -> Result<()> {
-        super::check_host(entry.display.pishoo_version.as_deref())?;
+        entry.check_host()?;
         graph.check_database(&entry.name)?;
         if entry.version.parsed().is_none() {
             return Err(Error::InvalidConfig(format!(
@@ -186,11 +231,12 @@ impl Catalog {
 }
 
 fn read_catalog(db: &Connection, name: Option<&str>, all: bool) -> Result<Catalog> {
-    // Read rows and edges in two queries. Only the all-releases view uses
+    // Legacy rows and edges take two queries. Only the all-releases view uses
     // per-release installation times. Published list/detail report package age.
     let source = "SELECT p.name,p.author,p.author_subject,p.is_root,p.default_version,r.version,
           r.has_lib,r.has_app,r.meta_json,r.package_sha256,r.signer_fp,r.updated_at,
-          CASE WHEN ?2 THEN r.installed_at ELSE p.installed_at END AS installed_at
+          CASE WHEN ?2 THEN r.installed_at ELSE p.installed_at END AS installed_at,
+          r.network_version,r.component_sha256
           FROM package p JOIN package_release r USING(name)
           WHERE (?1 IS NULL OR p.name=?1) ORDER BY p.name,r.version";
     let edges = "SELECT d.package_name,d.package_version,d.dependency_name,coalesce(d.expected_author,p.author),d.version
@@ -221,12 +267,47 @@ fn read_catalog(db: &Connection, name: Option<&str>, all: bool) -> Result<Catalo
         let mut release = Registration::new(name, row.get(1)?, version, row.get(6)?, row.get(7)?);
         release.display =
             serde_json::from_str(&row.get::<_, String>(8)?).map_err(|_| files::expanded_error())?;
-        release.package_sha256 = row.get(9)?;
-        release.signer_leaf_fingerprint_sha256 = row.get(10)?;
+        // Distinguish NULL from corrupt storage classes/UTF-8. A bad signer
+        // must never classify a signed release as an unsigned deployment.
+        let signer = row.get::<_, Option<String>>(10);
+        let archive = row.get::<_, Option<String>>(9);
+        let component = row.get::<_, Option<String>>(14);
+        release.network = match row.get::<_, i64>(13) {
+            _ if signer.is_err() => Err("invalid package network origin"),
+            _ if archive.is_err() || component.is_err() => Err("invalid package network digests"),
+            Ok(0) => Ok(Network::Legacy),
+            Ok(1) => {
+                let mut query = db.prepare_cached(
+                    "SELECT domain FROM package_network_domain
+                     WHERE package_name=?1 AND package_version=?2 ORDER BY domain LIMIT 101",
+                )?;
+                let mut rows = query.query([release.name.as_str(), release.version.as_str()])?;
+                let mut domains = Vec::new();
+                while let Some(domain) = rows.next()? {
+                    domains.push(domain.get::<_, String>(0));
+                }
+                domains
+                    .into_iter()
+                    .collect::<rusqlite::Result<_>>()
+                    .map(|domains| Network::V1 { domains })
+                    .map_err(|_| "invalid package network domains")
+            }
+            _ => Err("unknown package network version"),
+        };
         // The stored default belongs to the verified publisher. An unsigned
         // WAZ beside it must never inherit the signed release's owner hash.
         // Historical bound rows with no digest keep their original owner.
-        if release.is_deployed_waz() && !is_stored {
+        let unsigned = matches!(signer, Ok(None))
+            && (matches!(archive, Ok(Some(_))) || release.network != Ok(Network::Legacy));
+        release.package_sha256 = archive.ok().flatten();
+        release.component_sha256 = component.ok().flatten();
+        release.signer_leaf_fingerprint_sha256 = signer.ok().flatten();
+        if !unsigned || is_stored {
+            match row.get(2) {
+                Ok(owner) => release.author_owner_hash = owner,
+                Err(_) => release.network = Err("invalid package network origin"),
+            }
+        } else {
             if saved.is_some() {
                 return Err(super::conflict("package_version_conflict"));
             }
@@ -234,8 +315,6 @@ fn read_catalog(db: &Connection, name: Option<&str>, all: bool) -> Result<Catalo
                 active,
                 release.version.as_str().to_owned(),
             ));
-        } else {
-            release.author_owner_hash = row.get(2)?;
         }
         release.dependencies = dependencies;
         releases.push(InstalledRelease {
@@ -264,6 +343,22 @@ pub(super) fn active_releases(db: &Connection) -> Result<Vec<InstalledRelease>> 
 
 pub(crate) fn catalog(db: &Connection) -> Result<Catalog> {
     read_catalog(db, None, true)
+}
+
+/// Reuse the loader's origin checks, including unsigned releases beside a
+/// signed default. Never authorize by the package row or the default alone.
+pub(crate) fn network_binding(
+    db: &Connection,
+    id: &str,
+    version: &str,
+) -> Result<super::ReleaseBinding> {
+    let name = super::package_name(id);
+    let catalog = read_catalog(db, Some(name), true)?;
+    let entry = catalog.get(name, version).ok_or(Error::RouteNotFound)?;
+    if entry.id != id || !matches!(entry.network()?, Network::V1 { .. }) {
+        return Err(Error::Denied);
+    }
+    entry.binding()
 }
 
 pub(crate) fn release_snapshot(profile: &IdentityProfile) -> Result<Catalog> {

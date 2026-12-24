@@ -31,8 +31,10 @@ pub(super) fn compile_releases(
     for release in packages.iter_mut() {
         if let Some(api) = release.openapi.take() {
             let wasm = super::format::waz_backend(&release.files).ok_or_else(expanded_error)?;
-            let id = &release.registration().id;
-            compiled.insert(id.clone(), runtime.compile_validated_lib(id, wasm, api)?);
+            let metadata = &mut release.manifest.release;
+            let component = runtime.compile_validated_lib(&metadata.id, wasm, api)?;
+            metadata.component_sha256 = Some(component.sha256.clone());
+            compiled.insert(metadata.id.clone(), component);
         }
     }
     // Capture all managed databases before staging files or initializing any
@@ -122,6 +124,11 @@ fn commit(
                 http::StatusCode::SERVICE_UNAVAILABLE,
             ));
         }
+    }
+    // Keep the activation gate above registration and all staging, for both
+    // verified store releases and each individual WAZ of a deployment batch.
+    for candidate in packages {
+        candidate.registration().check_host()?;
     }
     for candidate in packages.iter().filter(|r| !r.is_development()) {
         if let Err(error) = signing::check_revocations(
@@ -215,6 +222,7 @@ fn commit(
     let mut next = stage.load(profile, sandbox, &definitions, compiled, &replaced)?;
     stage.publish(tx, &previous, &mut next, &replaced)?;
     sandbox.replace_packages(next);
+    crate::setup::network_secrets::prune(profile);
     Ok(())
 }
 
@@ -415,6 +423,20 @@ pub(super) fn remove_targets(
             next.remove(id);
             continue;
         };
+        // Build decisions and IP policies follow the removed release via FK.
+        // Publisher denies outlive declarations, but cannot outlive the last
+        // store release. Prune them before clearing package.author_subject.
+        let store = after.highest_store(name);
+        tx.execute(
+            "DELETE FROM package_network_rule AS rule
+             WHERE package_name=?1 AND scope='publisher'
+               AND (?2 OR (effect='allow' AND NOT EXISTS (
+                 SELECT 1 FROM package_network_domain d JOIN package_release r
+                   ON r.name=d.package_name AND r.version=d.package_version
+                 WHERE d.package_name=?1 AND d.domain=rule.domain AND r.signer_fp IS NOT NULL
+               )))",
+            rusqlite::params![name, store.is_none()],
+        )?;
         // Keep the exact saved default if it survived. Only deleting that
         // store release explicitly selects a new highest store version.
         let available =
@@ -422,7 +444,7 @@ pub(super) fn remove_targets(
         let base = if available(original) {
             original
         } else {
-            let base = after.highest_store(name).unwrap_or(highest);
+            let base = store.unwrap_or(highest);
             tx.execute(
                 "UPDATE package SET default_version=?1, author_subject=?2 WHERE name=?3",
                 rusqlite::params![base.version.as_str(), base.author_owner_hash, name],
@@ -458,6 +480,7 @@ pub(super) fn remove_targets(
     })();
     result.map_err(|error| rollback(stage, moves, error))?;
     sandbox.replace_packages(next);
+    crate::setup::network_secrets::prune(profile);
     Ok(())
 }
 
@@ -556,15 +579,8 @@ impl<'a> InstallStage<'a> {
                 .ok_or_else(expanded_error)?;
             if metadata.has_lib {
                 let component = compiled.remove(id).ok_or_else(expanded_error)?;
-                let mut lib = Lib::load_precompiled(
-                    sandbox.runtime.clone(),
-                    id.clone(),
-                    component,
-                    &lib_data_path(profile, id),
-                )?;
-                lib.author_owner_hash = metadata.author_owner_hash.clone();
-                lib.db_lib_versions = metadata.display.db_lib_versions.clone();
-                lib.dependencies = installed.runtime_dependencies();
+                let lib =
+                    Lib::load_registered(sandbox.runtime.clone(), installed, component, profile)?;
                 slot.lib = Some(Arc::new(lib));
             }
             if metadata.has_app {

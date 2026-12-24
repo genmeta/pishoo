@@ -235,6 +235,58 @@ fn check_installed(
 }
 
 #[test]
+#[ignore = "requires N01 Profile 0.3.4 and its original publication receipt"]
+fn legacy_profile_preserves_its_archive_identity_on_cold_start() {
+    let root = std::path::PathBuf::from(std::env::var_os("PISHOO_RELEASE_ARTIFACTS").unwrap())
+        .join("2026-12-10/release-and-cloud-upgrade");
+    let bytes = std::fs::read(root.join("waz/signed/profile-0.3.4.waz")).unwrap();
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(root.join("logs/profile-waz-published.json")).unwrap(),
+    )
+    .unwrap();
+    let proof = record["metadata"].clone();
+    let id = format!("{AUTHOR}/std/profile");
+    assert_eq!(proof["status"], "published");
+    assert_eq!(proof["id"], id);
+    assert_eq!(proof["version"], "0.3.4");
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    assert_eq!(proof["package_sha256"], digest);
+    let files = jade_waz::archive::waz_read(&bytes).unwrap();
+    let (_temp, profile, mut sandbox) = test_host();
+    signing::test_support::archive(|| {
+        install::install_packages(&profile, &[(id.clone(), bytes, proof)], &mut sandbox)
+    })
+    .unwrap();
+    assert!(sandbox.lib_at(&id, "0.3.4").is_some());
+    drop(sandbox);
+    let mut cold = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    cold.load_libs(&profile).unwrap();
+    assert!(cold.no_failures());
+    assert!(cold.lib_at(&id, "0.3.4").is_some());
+    let snapshot = release_snapshot(&profile).unwrap();
+    let release = snapshot.active("std/profile").unwrap();
+    assert_eq!(
+        release.network().unwrap(),
+        &jade_waz::archive::Network::Legacy
+    );
+    let binding = release.binding().unwrap();
+    assert!(matches!(binding.origin, ReleaseOrigin::Store { .. }));
+    assert_eq!(cold.lib_at(&id, "0.3.4").unwrap().release, binding);
+    let component = format!("{:x}", Sha256::digest(format::waz_backend(&files).unwrap()));
+    assert_eq!(
+        binding.component_sha256.as_deref(),
+        Some(component.as_str())
+    );
+    println!("Profile 0.3.4 WAZ={digest} WASM={component}");
+    assert_eq!(release.package_sha256.as_deref(), Some(digest.as_str()));
+    assert!(release.has_bound_publisher());
+    assert_eq!(
+        disk_bytes(&profile, &lib_root(&profile).unwrap(), &id).unwrap(),
+        *format::waz_backend(&files).unwrap()
+    );
+}
+
+#[test]
 #[ignore = "set PISHOO_RELEASE_FIXTURES to the isolated old/new WAZ and receipt folders"]
 fn signed_release_sets_survive_a_rejected_partial_update_and_restart() {
     let dir = std::path::PathBuf::from(std::env::var_os("PISHOO_RELEASE_FIXTURES").unwrap());

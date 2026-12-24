@@ -204,6 +204,17 @@ Listen and mount management require the verified identity owner. HTTP writes
 commit the desired settings and trigger reconciliation. Use `genmeta mount`
 and `genmeta unmount` to manage proxy destinations from the CLI.
 
+On upgrade, loopback HTTP and WebSocket mounts discard client-supplied
+`Forwarded` and `X-Forwarded-*` headers. After checking the incoming HTTPS
+authority against the local TLS identity, Pishoo sets `X-Forwarded-Host`
+to the canonical identity name plus the verified certificate sequence
+if supplied. It sets `X-Forwarded-Proto` to `https`. Local calls without
+a handshake carry neither header. The upstream `Host` remains the loopback
+target. Configure the upstream to trust only these two forwarded fields
+from Pishoo for the external host and scheme. Treat `X-Scheme`, `X-Real-IP`
+and `X-Original-Host` as client input. No forwarding field authenticates
+a visitor.
+
 ACL management uses `/std/acl/rule/list` and resources under `/std/acl/rule/{grantee}`. Rules address a grantee, method and resource path. Reviews use `/std/acl/review/list` and `/std/acl/review/{id}`, with decisions submitted by PATCH to the review resource. `GET /std/acl/permission/list` exposes host permission groups and groups declared by loaded Libs.
 
 Startup creates `.volume/sys/{setting,pkg,access,contact}/`, `lib/std/`, `app/`, `log/`, and `repo/`. New configuration stays stopped until listening is explicitly configured. Install Workspace and configure access as the verified owner. Publishing an App does not publish its backend APIs. Existing authorization decisions are preserved. No business package or templates directory is created automatically. Package registration and the capability catalog are initialized before runtime loading, and Libs load before Apps. Legacy archive layouts require explicit reinstallation.
@@ -231,6 +242,21 @@ For filesystem changes or local CLI configuration changes, run
 running packages and reconcile hosting. SIGHUP also refreshes DHTTP and DNS.
 Disabling listening preserves mounts and business data. To load a replacement
 certificate and key, restart the host or disable and re-enable that identity.
+
+Pishoo 0.9.5 introduces [explicit WASI HTTP addressing](WAZ.md#network-declaration-pishoo-095-and-later).
+Legacy packages keep DHttp addressing. For packages with a network declaration,
+the direct Owner reviews targets and authorizes ordinary HTTP requests with
+`genmeta network`. Workspace shows decisions and recent denials. A denied
+request ends immediately. Only a new request can use a subsequent grant.
+
+The ordinary WASI HTTPS client requires read access to the
+system trust store. Unset both `SSL_CERT_FILE` and `SSL_CERT_DIR` in the
+service environment, including empty values. Either override blocks use of
+system roots, even on a cache hit. Diagnostics name the variable and omit its
+value. Restart the process after changing system roots. Each process caches
+its first successful load. A target with a dedicated CA uses only that CA.
+These settings apply independently of DHttp trust and do not enable outbound
+access for components.
 
 Pishoo uses DHTTP's built-in interface selection by default. Set
 `DHTTP_NIC_NAMES=lo,eth0,wlan0` in the process environment to bind DHTTP UDP
@@ -380,12 +406,13 @@ pishoo configure --profile /absolute/path/to/identity --listen all
 pishoo configure --profile /absolute/path/to/identity
 ```
 
-New identities use schema v5. Reading settings, including the `--init` call
-made by older gmutils clients, leaves an existing v4 database unchanged.
-The host upgrades enabled v4 identities before serving them. Writing
-`--listen` or installing a development package also upgrades the identity. Discovery skips disabled v4
-identities. Migration preserves installed releases and dependencies in a
-single transaction. Older v4 hosts cannot open an upgraded database.
+New identities use schema v6. Reading settings, including the `--init` call
+made by older gmutils clients, leaves existing v4 and v5 databases unchanged.
+The host upgrades enabled identities before serving them. Writing
+`--listen` or installing a development package also upgrades the identity.
+Discovery skips disabled identities. The migration preserves installed releases
+and dependencies in one transaction. Existing releases keep legacy addressing
+and receive no network permissions. Older hosts cannot open a v6 database.
 
 Pishoo stores settings, package registrations, access rules and contacts in
 `.volume/sys/database`. It archives imported legacy databases under

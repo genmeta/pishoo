@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "http2_early.rs"]
+pub(super) mod http2_early;
+
 #[tokio::test]
 async fn upload_and_response_stream_with_repeated_trailers() {
     let directory = tempfile::tempdir().unwrap();

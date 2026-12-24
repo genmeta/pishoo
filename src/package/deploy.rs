@@ -145,7 +145,7 @@ fn parse(
         // dependencies. Only a verified store release has a signer fingerprint.
         manifest.release.package_sha256 = Some(format!("{:x}", Sha256::digest(waz)));
         let release = &manifest.release;
-        super::check_host(release.display.pishoo_version.as_deref())?;
+        release.check_host()?;
         // Standard Libs receive host privileges based on publisher identity.
         // An unsigned manifest cannot grant those privileges to another caller.
         if release.has_lib

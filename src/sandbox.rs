@@ -21,6 +21,7 @@ use host::db::Admission;
 pub(crate) use host::db::StorageCheck;
 
 mod host;
+pub(crate) mod permissions;
 mod runtime;
 mod version_router;
 use crate::routes::lib_version::response as version_response;
@@ -176,12 +177,14 @@ pub struct WasmRuntime {
     linker: Linker<StoreData>,
     _epoch_shutdown: std::sync::mpsc::Sender<()>,
     volumes: host::db::Pools,
+    network: host::transport::Pool,
 }
 
 pub(crate) struct Lib {
     pub(crate) id: String,
     pub(crate) db_lib_versions: Option<String>,
-    pub(crate) author_owner_hash: Option<String>,
+    pub(crate) release: crate::package::ReleaseBinding,
+    network_source: Option<Arc<permissions::Source>>,
     pub(crate) dependencies: HashMap<String, (String, String)>,
     pub(crate) stream_retired: tokio_util::sync::CancellationToken,
     pub(crate) openapi: oas3::OpenApiV3Spec,
@@ -220,7 +223,16 @@ impl Lib {
             && self.fingerprint == Some(fingerprint)
             && self.openapi.info.version == entry.version.as_str()
             && self.db_lib_versions == entry.display.db_lib_versions
-            && self.author_owner_hash.as_deref() == entry.author_owner_hash.as_deref()
+            && self
+                .release
+                .component_sha256
+                .as_deref()
+                .is_some_and(|actual| {
+                    entry
+                        .binding()
+                        .and_then(|binding| binding.with_component(actual))
+                        .is_ok_and(|binding| binding == self.release)
+                })
             && &self.dependencies == dependencies
     }
 
@@ -240,13 +252,21 @@ pub(crate) struct Invocation {
     outgoing: Outgoing,
 }
 
+pub(crate) struct HttpInvocation {
+    identity: host::bindings::pishoo::host::identity::Context,
+    cancelled: tokio_util::sync::CancellationToken,
+}
+
 pub(crate) enum Outgoing {
+    #[cfg(test)]
+    Probe(Box<dyn wasmtime_wasi_http::WasiHttpHooks + Sync>),
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "explicit deny-by-default outgoing policy")
     )]
     Denied,
     Granted {
+        invocation: Option<Arc<HttpInvocation>>,
         profile: Option<IdentityProfile>,
         source: Option<Arc<Lib>>,
         endpoint: dhttp::Endpoint,
@@ -380,7 +400,12 @@ impl Sandbox {
                 tracing::warn!(identity = profile.name(), package_id = id, version, %error, "Package could not be loaded");
                 slot.errors.insert(kind, error.to_string());
             };
-            if let Err(error) = registrations.check_dependencies(&graph, entry) {
+            // Diagnose a damaged explicit release before the capability gate.
+            // Keep its failed slot (including the App) even when another
+            // version of the same package could otherwise serve the request.
+            let checked = Self::check_registered_component(&root, entry)
+                .and_then(|()| registrations.check_dependencies(&graph, entry));
+            if let Err(error) = checked {
                 if entry.has_lib {
                     fail("lib", &error);
                 }
@@ -421,6 +446,16 @@ impl Sandbox {
             );
         }
         Ok(next)
+    }
+
+    fn check_registered_component(root: &std::fs::File, entry: &Registration) -> Result<()> {
+        if entry.network()? != &jade_waz::archive::Network::Legacy {
+            let binding = entry.binding()?;
+            let dir = resource_directory(root, "lib", false)?;
+            let file = registered_wasm_file(&dir, &entry.id, entry.version.as_str())?;
+            binding.with_component(&runtime::component_digest(&read_runtime_wasm(file)?))?;
+        }
+        Ok(())
     }
 
     fn standard_paths(&self, root: &std::fs::File, id: &str, version: &str) -> Vec<String> {
@@ -465,7 +500,7 @@ impl Sandbox {
     }
 
     fn check_release_files(&self, root: &std::fs::File, entry: &Registration) -> Result<bool> {
-        crate::package::check_host(entry.display.pishoo_version.as_deref())?;
+        entry.check_host()?;
         let id = entry.id.as_str();
         let version = entry.version.as_str();
         let Some(slot) = self.slot(id, version).filter(|slot| slot.errors.is_empty()) else {
@@ -507,7 +542,6 @@ impl Sandbox {
         let version = entry.version.as_str();
         let root = resource_directory(root, "lib", false)?;
         let fingerprint = registered_wasm_fingerprint(&root, id, version)?;
-        let subject = entry.author_owner_hash.as_deref();
         let dependencies = entry.runtime_dependencies();
         if refresh
             && let Some(lib) = self.lib_at(id, version)
@@ -526,20 +560,10 @@ impl Sandbox {
                 "database declaration mismatch for {id} {version}"
             )));
         }
-        compiled.check_version(id, version)?;
         let mut proposed = routes.clone();
         crate::package::install::register_routes(&mut proposed, id, &compiled.openapi)?;
-        let loaded = Lib::load_precompiled(
-            self.runtime.clone(),
-            id.to_owned(),
-            compiled,
-            &lib_data_path(profile, id),
-        );
-        let mut lib = loaded?;
+        let mut lib = Lib::load_registered(self.runtime.clone(), entry, compiled, profile)?;
         *routes = proposed;
-        lib.author_owner_hash = subject.map(str::to_owned);
-        lib.db_lib_versions = versions;
-        lib.dependencies = dependencies;
         lib.fingerprint = Some(fingerprint);
         Ok(Arc::new(lib))
     }
@@ -632,6 +656,7 @@ impl Sandbox {
                 &handshake,
                 admission,
                 Outgoing::Granted {
+                    invocation: None,
                     profile: request.extensions().get::<IdentityProfile>().cloned(),
                     source: None,
                     endpoint,

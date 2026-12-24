@@ -1,13 +1,29 @@
+use jade_waz::archive::Network;
 use serde_json::json;
 
 use super::*;
+
+#[path = "binding.rs"]
+mod binding;
+
+#[path = "../../../common/waz_network.rs"]
+mod network_fixtures;
+
+#[test]
+#[ignore = "requires N01 cases, isolated archives and original store downloads"]
+fn host_archive_reader() {
+    network_fixtures::check_archives(|files, floor| {
+        read_manifest(files, false, &floor.parse().unwrap())
+            .map(|manifest| manifest.release.network.unwrap())
+    });
+}
 
 fn signed(files: PackageFiles) -> Vec<u8> {
     let signer = crate::package::tests::publisher("alice.dhttp.net", 'a');
     signed_by(files, &signer)
 }
 
-fn signed_by(mut files: PackageFiles, signer: &dhttp::LocalAuthority) -> Vec<u8> {
+pub(crate) fn signed_by(mut files: PackageFiles, signer: &dhttp::LocalAuthority) -> Vec<u8> {
     let digest = waz_payload(&files).unwrap();
     let modern = files.contains_key("manifest.toml");
     let mut input = if modern {
@@ -101,6 +117,160 @@ fn signed_lib_reads_embedded_openapi_directly_from_zip() {
     );
     assert!(package_metadata(&files).unwrap().get("host").is_none());
     assert_eq!(runtime_fixture(&bytes), files["backend.wasm"]);
+}
+
+#[test]
+fn network_floor_accepts_explicit_addressing_and_preserves_signature_coverage() {
+    let floor = crate::package::NETWORK_HOST_FLOOR;
+    assert_eq!(floor, Version::new(0, 9, 5));
+    let mut manifest = json!({
+        "format":"waz/2","wasm":"wasm/demo.wasm","dependencies":[],
+        "package":{"author":"alice","name":"demo","version":"1.0.0","title":"Demo",
+            "description":"Test","license":"MIT","release-notes":"Test","pishoo-version":">=0.9.5"}
+    });
+    let archive = |doc: &Value| {
+        PackageFiles::from([
+            (
+                "manifest.toml".into(),
+                toml::to_string_pretty(doc).unwrap().into_bytes(),
+            ),
+            ("wasm/demo.wasm".into(), b"\0asm\x0d\0\x01\0".to_vec()),
+        ])
+    };
+    let legacy = read_manifest(&archive(&manifest), true, &floor).unwrap();
+    assert_eq!(legacy.release.network.unwrap(), Network::Legacy);
+    for (domains, expected) in [
+        (json!([]), Vec::new()),
+        (
+            json!(["API.Example.", "bücher.example"]),
+            vec!["api.example".to_owned(), "xn--bcher-kva.example".to_owned()],
+        ),
+    ] {
+        manifest["network"] = json!({"version":1,"domains":domains});
+        let signed_bytes = signed(archive(&manifest));
+        let mut files = waz_read(&signed_bytes).unwrap();
+        let reviewed = read_manifest(&files, false, &floor).unwrap();
+        verify_signature(&files, "alice.dhttp.net").unwrap();
+        assert_eq!(
+            reviewed.release.network().unwrap(),
+            &Network::V1 { domains: expected }
+        );
+        reviewed.release.check_host().unwrap();
+        let raw = std::str::from_utf8(&files["manifest.toml"]).unwrap();
+        let start = raw.find("[network]").unwrap();
+        let end = start + raw[start..].find("\n[").unwrap() + 1;
+        let stripped = format!("{}{}", &raw[..start], &raw[end..]);
+        files.insert("manifest.toml".into(), stripped.into_bytes());
+        assert_eq!(
+            read_manifest(&files, false, &floor)
+                .unwrap()
+                .release
+                .network
+                .unwrap(),
+            Network::Legacy
+        );
+        assert!(matches!(
+            verify_signature(&files, "alice.dhttp.net"),
+            Err(Error::PackagePolicy {
+                code: "package_signature_invalid",
+                ..
+            })
+        ));
+    }
+    manifest["network"]["version"] = 2.into();
+    assert!(read_manifest(&archive(&manifest), true, &floor).is_err());
+}
+
+#[test]
+fn store_receipt_cannot_override_the_network_floor_or_running_version() {
+    use crate::package::tests::{
+        package_fixture,
+        packages::{release_proof, sign_publication},
+        publisher,
+    };
+    use sha2::{Digest, Sha256};
+
+    let signer = publisher("alice.dhttp.net", 'a');
+    let api = json!({
+        "openapi":"3.1.0","info":{"title":"Demo","version":"1.0.0","description":"Test","license":{"name":"MIT"}},
+        "x-pishoo":{"publisher":"alice.dhttp.net","name":"demo","dependencies":[]},"paths":{}
+    });
+    let backend = runtime_fixture(&package_fixture(
+        &api,
+        include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm"),
+        PackageFiles::new(),
+        &signer,
+    ));
+    let mut manifest = json!({
+        "format":"waz/2","wasm":"wasm/demo.wasm","dependencies":[],
+        "package":{"author":"alice","name":"demo","version":"1.0.0","title":"Demo",
+            "description":"Test","license":"MIT","release-notes":"Test","pishoo-version":">=0.9.5"}
+    });
+    let sign = |doc: &Value| {
+        signed_by(
+            PackageFiles::from([
+                (
+                    "manifest.toml".into(),
+                    toml::to_string_pretty(doc).unwrap().into_bytes(),
+                ),
+                ("wasm/demo.wasm".into(), backend.clone()),
+            ]),
+            &signer,
+        )
+    };
+    let old = sign(&manifest);
+    let mut proof = release_proof(&old);
+    let verify = |bytes: &[u8], proof: &Value| {
+        crate::package::store::verify_release(bytes, proof, "alice.dhttp.net", "demo", "1.0.0")
+    };
+    let verified = verify(&old, &proof).unwrap();
+    assert_eq!(verified.manifest.release.network.unwrap(), Network::Legacy);
+    assert_eq!(
+        verified.manifest.release.package_sha256.unwrap(),
+        proof["package_sha256"]
+    );
+
+    // The floor is a property of the signed range. This host must also
+    // satisfy the range, even when the Registry issued a valid receipt.
+    manifest["network"] = json!({"version":1,"domains":[]});
+    for requirement in [
+        ">=0.9.5",
+        ">0.9.4, <0.10",
+        ">=0.9.4",
+        ">=0.9.5-alpha",
+        ">=99.0.0",
+    ] {
+        manifest["package"]["pishoo-version"] = requirement.into();
+        let bytes = sign(&manifest);
+        verify_signature(&waz_read(&bytes).unwrap(), "alice.dhttp.net").unwrap();
+        if matches!(requirement, ">=0.9.5" | ">0.9.4, <0.10") {
+            let proof = release_proof(&bytes);
+            let result = verify(&bytes, &proof).unwrap();
+            assert_eq!(
+                result.manifest.release.network.unwrap(),
+                Network::V1 { domains: vec![] }
+            );
+            continue;
+        }
+        proof["size"] = bytes.len().into();
+        proof["pishoo_version"] = requirement.into();
+        proof["package_sha256"] = format!("{:x}", Sha256::digest(&bytes)).into();
+        sign_publication(&mut proof);
+        let result = verify(&bytes, &proof);
+        if requirement == ">=99.0.0" {
+            assert!(matches!(
+                result,
+                Err(Error::PackagePolicy {
+                    code: "host_version_too_low",
+                    ..
+                })
+            ));
+        } else {
+            assert!(
+                matches!(result,Err(Error::InvalidComponent(ref message)) if message.contains("network requires"))
+            );
+        }
+    }
 }
 
 #[test]

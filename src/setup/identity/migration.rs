@@ -178,7 +178,9 @@ fn import_packages(source: &Connection, destination: &Connection) -> Result<()> 
           p.package_sha256,p.signer_leaf_fingerprint_sha256,
           coalesce(p.installed_at,0),coalesce(p.upgraded_at,p.installed_at,0)
           FROM package p JOIN package_active a USING(name,version)",
-        "INSERT INTO package_release VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        "INSERT INTO package_release(name,version,has_lib,has_app,meta_json,
+                                      package_sha256,signer_fp,installed_at,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
     )?;
     copy(
         source, destination,
