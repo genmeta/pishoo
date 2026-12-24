@@ -25,6 +25,9 @@ async fn load_server(profile: IdentityProfile, runtime: Arc<WasmRuntime>) -> Res
     })
 }
 
+#[path = "network/ordinary.rs"]
+mod ordinary;
+
 #[path = "network/communication_workspace.rs"]
 mod communication_workspace;
 

@@ -355,3 +355,6 @@ async fn root_guest_error_and_cancellation_repair_actual_preopened_directory() {
         assert_eq!(std::fs::read(&outside).unwrap(), b"external bytes");
     }
 }
+
+#[path = "isolation/materials.rs"]
+mod materials;

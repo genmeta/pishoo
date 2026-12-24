@@ -14,6 +14,7 @@ use tokio::sync::Notify;
 use crate::{Error, Result, identity::IdentityProfile, routes::reserved};
 
 mod identity;
+pub(crate) mod network_secrets;
 
 #[cfg(test)]
 pub(crate) use identity::LEGACY_SETTING;

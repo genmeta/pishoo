@@ -276,6 +276,17 @@ fn startup_uses_current_runtime_files_without_integrity_comparison_or_repair() {
     let mut sandbox = Sandbox::new(runtime);
     sandbox.load_libs(&profile).unwrap();
     assert_eq!(std::fs::read(&wasm).unwrap(), changed);
+    let lib = sandbox.lib(id).unwrap().clone();
+    assert_eq!(
+        lib.release.origin,
+        crate::package::ReleaseOrigin::Unverified
+    );
+    assert_eq!(
+        lib.release.component_sha256,
+        Some(crate::sandbox::runtime::component_digest(&changed))
+    );
+    sandbox.refresh_packages(&profile).unwrap();
+    assert!(Arc::ptr_eq(&lib, sandbox.lib(id).unwrap()));
     assert_eq!(
         disk_bytes(&profile, &lib_root(&profile).unwrap(), id).unwrap(),
         changed

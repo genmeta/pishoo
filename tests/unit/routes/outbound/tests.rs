@@ -180,3 +180,107 @@ async fn anonymous_caller_cannot_use_outbound_proxy() {
     let response = forward_dhttp(endpoint, request).await;
     assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn self_forward_without_a_direct_handshake_rejects_before_body_read() {
+    let endpoint = crate::test_support::identity::endpoint("alice.dhttp.net");
+    for target in [
+        "alice",
+        "alice~",
+        "alice.dhttp.net",
+        "alice.dhttp.net:00007",
+    ] {
+        let body = AxumBody::from_stream(futures::stream::poll_fn(
+            |_: &mut std::task::Context<'_>| -> std::task::Poll<Option<std::io::Result<bytes::Bytes>>> {
+                panic!("unexpected body read")
+            },
+        ));
+        let mut request = Request::post(format!("/std/forward/{target}/std/sys/pkg"))
+            .body(body)
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(endpoint.local_authority().unwrap().unwrap());
+        request
+            .extensions_mut()
+            .insert(access_control::Visitor::new(
+                "alice.dhttp.net",
+                access_control::SubjectId::parse(&"a".repeat(64)).unwrap(),
+            ));
+        assert_eq!(
+            forward_dhttp(endpoint.clone(), request).await.status(),
+            http::StatusCode::FORBIDDEN
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "run alone: owns the isolated TLS test root"]
+async fn self_forward_checks_verified_visitor_and_caller_before_the_second_handshake() {
+    use std::sync::Arc;
+    let root = tempfile::tempdir().unwrap();
+    let (local, owner, peer) = crate::test_support::credentials::owner_and_peer(root.path()).await;
+    let profile = IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    let endpoint = profile.load_endpoint().await.unwrap();
+    let lib = Arc::new(
+        crate::sandbox::Lib::load(
+            Arc::new(crate::WasmRuntime::new().unwrap()),
+            "alice.dhttp.net/echo".into(),
+            include_bytes!("../../../fixtures/tcp-demo/echo.wasm"),
+            &root.path().join("echo"),
+        )
+        .unwrap(),
+    );
+    let request = |target: &str, remote: &dhttp::RemoteAuthority| {
+        let mut req = Request::get(format!("/std/forward/{target}/agent/network?preserve=1"))
+            .body(AxumBody::empty())
+            .unwrap();
+        let ski =
+            dhttp_identity::identity::extract_dhttp_subject_key_identifier(remote.certificates())
+                .unwrap();
+        req.extensions_mut().insert(access_control::Visitor::new(
+            remote.name(),
+            access_control::SubjectId::parse(ski.owner_hash().as_str()).unwrap(),
+        ));
+        req.extensions_mut().insert(dhttp::HandshakeSummary {
+            local: Some(local.clone()),
+            remote: Some(remote.clone()),
+            alpn: None,
+        });
+        req
+    };
+    for target in ["alice", "alice~", "alice.dhttp.net:00001"] {
+        let direct = request(target, &owner);
+        let (uri, authority) = forward_target(&endpoint, &direct).unwrap();
+        assert_eq!(
+            uri.path_and_query().unwrap().as_str(),
+            "/agent/network?preserve=1"
+        );
+        assert_eq!(
+            authority,
+            if target.contains(':') {
+                "alice.dhttp.net:1"
+            } else {
+                "alice.dhttp.net"
+            }
+        );
+        let mut service = request(target, &owner);
+        service.extensions_mut().insert(lib.clone());
+        let mut delegated = request(target, &owner);
+        delegated.extensions_mut().insert(signatures::Verified(
+            serde_json::json!({"appointment_id":"agent"}),
+        ));
+        let mut represented = request(target, &owner);
+        represented
+            .headers_mut()
+            .insert(signatures::AS, "alice".parse().unwrap());
+        for rejected in [request(target, &peer), service, delegated, represented] {
+            assert_eq!(
+                forward_dhttp(endpoint.clone(), rejected).await.status(),
+                http::StatusCode::FORBIDDEN
+            );
+        }
+    }
+    let (_, remote) = forward_target(&endpoint, &request("bob~:7", &peer)).unwrap();
+    assert_eq!(remote, "bob.dhttp.net:7");
+}

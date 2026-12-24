@@ -1,4 +1,5 @@
 //! Release facts shared by verified inputs, the identity database and the runtime.
+use jade_waz::archive::{Network, network_domain};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -130,6 +131,9 @@ pub(crate) struct Registration {
     pub(crate) has_app: bool,
     pub(crate) author_owner_hash: Option<String>,
     pub(super) package_sha256: Option<String>,
+    pub(super) component_sha256: Option<String>,
+    // Corrupt rows stay addressable, but never acquire legacy semantics.
+    pub(super) network: Result<Network, &'static str>,
     pub(super) signer_leaf_fingerprint_sha256: Option<String>,
     pub(super) dependencies: Vec<DependencyEdge>,
     pub(crate) display: DisplayMetadata,
@@ -152,10 +156,82 @@ impl Registration {
             has_app,
             author_owner_hash: None,
             package_sha256: None,
+            component_sha256: None,
+            network: Ok(Network::Legacy),
             signer_leaf_fingerprint_sha256: None,
             dependencies: Vec::new(),
             display: DisplayMetadata::default(),
         }
+    }
+
+    /// Recheck the persisted requirement on cold start, including empty declarations.
+    pub(crate) fn check_host(&self) -> crate::Result<()> {
+        if self.network()? != &Network::Legacy
+            && !self.display.pishoo_version.as_deref().is_some_and(|raw| {
+                super::version::excludes_older_hosts(raw, &super::NETWORK_HOST_FLOOR)
+            })
+        {
+            return Err(super::conflict("package_network_unsupported"));
+        }
+        super::check_host(self.display.pishoo_version.as_deref())
+    }
+
+    pub(crate) fn network(&self) -> crate::Result<&Network> {
+        self.network
+            .as_ref()
+            .map_err(|reason| crate::Error::InvalidConfig((*reason).into()))
+    }
+
+    /// The package owner alone is never proof for an individual release.
+    /// Older rows lacking a signer can still run under legacy semantics.
+    pub(crate) fn binding(&self) -> crate::Result<ReleaseBinding> {
+        let network = self.network()?;
+        let origin = match (
+            &self.signer_leaf_fingerprint_sha256,
+            &self.author_owner_hash,
+        ) {
+            (Some(signer), Some(publisher)) if digest(signer) && self.has_bound_publisher() => {
+                ReleaseOrigin::Store {
+                    publisher: publisher.clone(),
+                    signer: signer.clone(),
+                }
+            }
+            (None, None) if self.package_sha256.is_some() => ReleaseOrigin::Development,
+            _ => ReleaseOrigin::Unverified,
+        };
+        if let Network::V1 { domains } = network {
+            if !self.has_lib
+                || !self.package_sha256.as_deref().is_some_and(digest)
+                || !self.component_sha256.as_deref().is_some_and(digest)
+            {
+                return Err(crate::Error::InvalidConfig(
+                    "invalid package network digests".into(),
+                ));
+            }
+            if origin == ReleaseOrigin::Unverified
+                || super::package_name(&self.id) != self.name
+                || self.author.is_none()
+            {
+                return Err(crate::Error::InvalidConfig(
+                    "invalid package network origin".into(),
+                ));
+            }
+            if domains.len() > 100
+                || domains
+                    .iter()
+                    .any(|name| !network_domain(name).is_ok_and(|canonical| &canonical == name))
+            {
+                return Err(crate::Error::InvalidConfig(
+                    "invalid package network domains".into(),
+                ));
+            }
+        }
+        Ok(ReleaseBinding {
+            network: network.clone(),
+            origin,
+            package_sha256: self.package_sha256.clone(),
+            component_sha256: self.component_sha256.clone(),
+        })
     }
 
     pub(super) fn is_development(&self) -> bool {
@@ -172,9 +248,7 @@ impl Registration {
         self.author
             .as_deref()
             .is_some_and(|author| !author.is_empty())
-            && self.author_owner_hash.as_deref().is_some_and(|hash| {
-                hash.len() == 64 && hash.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
-            })
+            && self.author_owner_hash.as_deref().is_some_and(digest)
     }
 
     pub(super) fn resources(&self) -> impl Iterator<Item = &'static str> {
@@ -200,4 +274,42 @@ pub(crate) struct InstalledRelease {
     pub(super) is_root: bool,
     pub(super) installed_at: i64,
     pub(super) upgraded_at: i64,
+}
+
+pub(crate) fn digest(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReleaseOrigin {
+    Store { publisher: String, signer: String },
+    Development,
+    Unverified,
+}
+
+/// Immutable facts carried by the selected Lib, alongside its full id and
+/// checked OpenAPI version. No lookup of the current default on each request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReleaseBinding {
+    pub(crate) origin: ReleaseOrigin,
+    pub(crate) package_sha256: Option<String>,
+    pub(crate) component_sha256: Option<String>,
+    pub(crate) network: Network,
+}
+
+impl ReleaseBinding {
+    pub(crate) fn with_component(mut self, actual: &str) -> crate::Result<Self> {
+        if self.component_sha256.as_deref() != Some(actual) {
+            if self.network != Network::Legacy {
+                return Err(crate::Error::InvalidComponent(
+                    "package component digest mismatch".into(),
+                ));
+            }
+            // Legacy installations may predate component hashes or contain
+            // local edits. Keep running them, without attesting those bytes.
+            self.origin = ReleaseOrigin::Unverified;
+            self.component_sha256 = Some(actual.to_owned());
+        }
+        Ok(self)
+    }
 }

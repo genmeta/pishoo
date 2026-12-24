@@ -29,6 +29,11 @@ pub(crate) async fn ha_upstream() -> (SocketAddr, JoinHandle<()>) {
             let (socket, _) = listener.accept().await.unwrap();
             tokio::spawn(async move {
                 let service = service_fn(move |mut request: Request<Incoming>| async move {
+                    assert_eq!(request.headers()[header::HOST], address.to_string());
+                    assert_eq!(request.headers()["x-forwarded-host"], "receiver.dhttp.net");
+                    assert_eq!(request.headers()["x-forwarded-proto"], "https");
+                    assert!(!request.headers().contains_key("forwarded"));
+                    assert!(!request.headers().contains_key("x-forwarded-for"));
                     if request.method() == Method::GET && request.uri().path() == "/api/states" {
                         return Ok::<_, Infallible>(
                             http::Response::builder()
@@ -43,7 +48,6 @@ pub(crate) async fn ha_upstream() -> (SocketAddr, JoinHandle<()>) {
                     }
                     assert_eq!(request.method(), Method::GET);
                     assert_eq!(request.uri(), "/api/websocket?case=ha");
-                    assert_eq!(request.headers()[header::HOST], address.to_string());
                     assert_eq!(request.headers()[header::UPGRADE], "websocket");
                     assert_eq!(request.headers()[header::CONNECTION], "Upgrade");
                     assert_eq!(request.headers()["sec-websocket-version"], "13");
@@ -151,6 +155,10 @@ pub(crate) fn ha_request<B>(uri: &str, body: B) -> Request<B> {
         .header(header::ORIGIN, "https://receiver.dhttp.net")
         .header(header::COOKIE, "session=test")
         .header(header::AUTHORIZATION, "Bearer test")
+        .header("forwarded", "host=forged.example;proto=http")
+        .header("x-forwarded-for", "127.0.0.1")
+        .header("x-forwarded-host", "forged.example")
+        .header("x-forwarded-proto", "http")
         .header(header::CONNECTION, "x-drop")
         .header("x-drop", "hidden")
         .body(body)
@@ -256,24 +264,26 @@ async fn extended_connect_proxies_ha_auth_events_heartbeat_close_and_reconnect()
             .unwrap()
             .into_parts(),
     };
-    for _ in 0..2 {
+    for uri in [
+        "https://receiver.dhttp.net/ws?case=ha",
+        "https://RECEIVER.DHTTP.NET./ws?case=ha",
+    ] {
         let (writer, upload) = tokio::io::duplex(64 * 1024);
         let upload = ReaderStream::new(upload)
             .map_ok(Frame::data)
             .map_err(|e| Box::new(e) as dhttp::BoxError);
-        let response = timeout(
-            Duration::from_secs(3),
-            proxy(
-                route.clone(),
-                ha_request(
-                    "https://receiver.dhttp.net/ws?case=ha",
-                    StreamBody::new(upload).boxed_unsync(),
-                ),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let mut request = ha_request(uri, StreamBody::new(upload).boxed_unsync());
+        request.extensions_mut().insert(dhttp::HandshakeSummary {
+            alpn: None,
+            local: crate::test_support::identity::endpoint("receiver")
+                .local_authority()
+                .unwrap(),
+            remote: None,
+        });
+        let response = timeout(Duration::from_secs(3), proxy(route.clone(), request))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["sec-websocket-protocol"], "ha");
         assert_eq!(

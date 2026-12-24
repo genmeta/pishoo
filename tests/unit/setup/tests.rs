@@ -908,7 +908,7 @@ fn local_configuration_initializes_and_preserves_data_on_repeat() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
     drop(db);
     let mut names = std::fs::read_dir(profile.join(".volume/sys"))

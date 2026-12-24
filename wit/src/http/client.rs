@@ -19,6 +19,46 @@ pub enum Target<'a> {
     },
 }
 
+impl Target<'_> {
+    fn authority(self) -> Option<String> {
+        let Self::Peer { name, sequence } = self else {
+            return Some("~".to_owned());
+        };
+
+        // Match the host's concrete DHttp identity rules without pulling its
+        // native certificate and transport dependencies into the guest.
+        const SUFFIX: &str = ".dhttp.net";
+        let name = name.to_ascii_lowercase();
+        let short = if let Some(short) = name.strip_suffix('~') {
+            short
+        } else {
+            let name = name.strip_suffix('.').unwrap_or(&name);
+            name.strip_suffix(SUFFIX).unwrap_or(name)
+        };
+        if short == "dhttp.net"
+            || short.ends_with(SUFFIX)
+            || short.len() + SUFFIX.len() > 253
+            || short.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || label.bytes().all(|b| b.is_ascii_digit())
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return None;
+        }
+        match sequence {
+            Some(n) if n > i32::MAX as u64 => None,
+            Some(n) => Some(format!("{short}{SUFFIX}:{n}")),
+            None => Some(format!("{short}{SUFFIX}")),
+        }
+    }
+}
+
 pub enum ReviewMode {
     Break,
     Waiting,
@@ -59,8 +99,7 @@ impl std::error::Error for ClientError {}
 impl From<ErrorCode> for ClientError {
     fn from(error: ErrorCode) -> Self {
         match error {
-            // The Pishoo host reserves this WASI code for a DHTTP subject
-            // pin mismatch. Other transport failures keep their own codes.
+            // This helper handles DHttp targets only.
             ErrorCode::TlsCertificateError => Self::TlsSubjectMismatch,
             ErrorCode::HttpRequestDenied => Self::Denied,
             ErrorCode::DnsTimeout
@@ -143,24 +182,7 @@ impl<'a> RequestBuilder<'a> {
 
     pub fn start(self) -> Result<PendingExchange, ClientError> {
         let invalid = || ClientError::Network("invalid HTTP request".into());
-        let authority = match self.target {
-            Target::Local => "~".to_owned(),
-            Target::Peer { name, sequence } => {
-                if name.is_empty()
-                    || !name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b".-~".contains(&byte))
-                    || name == "~"
-                {
-                    return Err(invalid());
-                }
-                let name = name.to_ascii_lowercase();
-                match sequence {
-                    Some(sequence) => format!("{name}:{sequence}"),
-                    None => name,
-                }
-            }
-        };
+        let authority = self.target.authority().ok_or_else(invalid)?;
         let set_json_content_type = self.body.is_some()
             && !self
                 .headers

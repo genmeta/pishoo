@@ -8,6 +8,7 @@ use std::{
 
 use http::{Request, Response};
 use http_body_util::{BodyExt, StreamBody};
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 #[cfg(test)]
 use tokio_util::task::TaskTracker;
@@ -174,6 +175,7 @@ impl WasmRuntime {
             linker,
             _epoch_shutdown: shutdown,
             volumes: Default::default(),
+            network: Default::default(),
         })
     }
 
@@ -189,7 +191,12 @@ impl WasmRuntime {
     }
 }
 
+pub(super) fn component_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 pub(crate) struct CompiledLib {
+    pub(crate) sha256: String,
     component: Component,
     pub(crate) openapi: oas3::OpenApiV3Spec,
 }
@@ -263,7 +270,11 @@ impl WasmRuntime {
             }
             other => other,
         })?;
-        Ok(CompiledLib { component, openapi })
+        Ok(CompiledLib {
+            component,
+            openapi,
+            sha256: component_digest(bytes),
+        })
     }
 }
 
@@ -281,13 +292,52 @@ impl Lib {
         data_dir: &Path,
     ) -> Result<Self> {
         let (compiled, _) = runtime.compile_lib(&id, bytes)?;
-        Self::load_precompiled(runtime, id, compiled, data_dir)
+        let release = crate::package::ReleaseBinding {
+            origin: crate::package::ReleaseOrigin::Unverified,
+            package_sha256: None,
+            component_sha256: Some(compiled.sha256.clone()),
+            network: jade_waz::archive::Network::Legacy,
+        };
+        Self::load_precompiled(runtime, id, release, compiled, data_dir)
     }
 
-    pub(crate) fn load_precompiled(
+    pub(crate) fn load_registered(
+        runtime: Arc<WasmRuntime>,
+        entry: &crate::package::Registration,
+        compiled: CompiledLib,
+        profile: &crate::identity::IdentityProfile,
+    ) -> Result<Self> {
+        let release = entry.binding()?.with_component(&compiled.sha256)?;
+        entry.check_host()?;
+        compiled.check_version(&entry.id, entry.version.as_str())?;
+        let mut lib = Self::load_precompiled(
+            runtime,
+            entry.id.clone(),
+            release,
+            compiled,
+            &super::lib_data_path(profile, &entry.id),
+        )?;
+        if matches!(lib.release.network, jade_waz::archive::Network::V1 { .. }) {
+            lib.network_source = Some(super::permissions::Source::new(
+                profile.clone(),
+                lib.id.clone(),
+                lib.openapi.info.version.clone(),
+                lib.release.clone(),
+                lib.stream_retired.clone(),
+            )?);
+        }
+        lib.db_lib_versions = entry.display.db_lib_versions.clone();
+        lib.dependencies = entry.runtime_dependencies();
+        Ok(lib)
+    }
+
+    fn load_precompiled(
         runtime: Arc<WasmRuntime>,
         id: String,
-        CompiledLib { component, openapi }: CompiledLib,
+        release: crate::package::ReleaseBinding,
+        CompiledLib {
+            component, openapi, ..
+        }: CompiledLib,
         data_dir: &Path,
     ) -> Result<Self> {
         // Each Lib gets one private volume; the signed publisher selects std/.
@@ -421,7 +471,8 @@ impl Lib {
         };
         Ok(Self {
             id,
-            author_owner_hash: None,
+            release,
+            network_source: None,
             db_lib_versions: None,
             dependencies: std::collections::HashMap::new(),
             stream_retired: tokio_util::sync::CancellationToken::new(),
@@ -571,8 +622,8 @@ impl WasiHttpView for StoreData {
 }
 
 impl Outgoing {
-    // Bind native file access to the executing Lib before the entry point
-    // installs its HTTP handshake or CLI authority on outgoing requests.
+    // Always replace any previous caller with this exact selected Lib, including
+    // its immutable release binding, before installing the invocation authority.
     fn bind_lib(
         &mut self,
         endpoint: &dhttp::Endpoint,
@@ -720,6 +771,15 @@ impl Invocation {
                 Caller::LocalService(_) => unreachable!("new invocation has no service caller"),
             };
             store_data.identity.caller = Caller::LocalService(ServiceCaller { package, origin });
+        }
+        // Bind after delegation and local-service propagation. The caller of
+        // the selected component, not the origin of an earlier call, decides
+        // whether Owner hints or managed credentials are available.
+        if let Outgoing::Granted { invocation, .. } = &mut store_data.outgoing {
+            *invocation = Some(Arc::new(super::HttpInvocation {
+                identity: store_data.identity.clone(),
+                cancelled: cancelled.clone(),
+            }));
         }
         let (response_tx, response_rx) = oneshot::channel();
         let execution_task = tokio::spawn(async move {

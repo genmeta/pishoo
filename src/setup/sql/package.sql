@@ -1,3 +1,5 @@
+-- The v5 base layout is also used to recognize existing catalogs. Fresh
+-- identities and upgrades apply migrations/v6_package_network.sql next.
 CREATE TABLE package (
   name TEXT PRIMARY KEY NOT NULL,
   author TEXT,

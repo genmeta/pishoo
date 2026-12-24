@@ -89,7 +89,7 @@ fn v4_queries_preserve_the_database_and_activation_rolls_back_invalid_input() {
     );
     assert_eq!(schema(), 4);
     assert!(enabled());
-    assert_eq!(schema(), 5);
+    assert_eq!(schema(), 6);
     assert_eq!(
         db.query_row(
             "SELECT package_version,version FROM package_dependency",

@@ -1,8 +1,11 @@
 use super::*;
-use crate::package::{DEPLOY_PATH, release_snapshot};
+use crate::package::{DEPLOY_PATH, ReleaseOrigin, release_snapshot};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
+
+#[path = "deploy_binding.rs"]
+mod binding;
 
 async fn fixture() -> (tempfile::TempDir, Server, dhttp::LocalAuthority) {
     let root = tempfile::tempdir().unwrap();
@@ -274,6 +277,128 @@ fn batch(caller: &dhttp::LocalAuthority, archives: &[Vec<u8>]) -> Request<AxumBo
         jade_waz::deploy::BATCH_TYPE.parse().unwrap(),
     );
     req
+}
+
+#[tokio::test]
+async fn network_deploy_rejection_keeps_previous_files_registration_and_runtime() {
+    let (_root, server, owner) = fixture().await;
+    let mut root = manifest();
+    check(&server, upload(&owner, archive(&root, "old")), 200).await;
+    let before = release_snapshot(&server.profile).unwrap();
+    root["dependencies"] = json!([{"name":"helper","version":"^1"}]);
+    let mut helper = manifest();
+    helper["package"]["name"] = "helper".into();
+    helper["wasm"] = "wasm/helper.wasm".into();
+    for (requirement, network, expected) in [
+        (">=0.9.4", json!({"version":1,"domains":[]}), 400),
+        (
+            ">=0.9.5-alpha",
+            json!({"version":1,"domains":["api.example"]}),
+            400,
+        ),
+        (">=0.9.5", json!({"version":2,"domains":[]}), 400),
+        (
+            ">=99.0.0",
+            json!({"version":1,"domains":["api.example"]}),
+            409,
+        ),
+    ] {
+        helper["package"]["pishoo-version"] = requirement.into();
+        helper["network"] = network;
+        let dep = archive(&helper, "new");
+        for request in [
+            upload(&owner, dep.clone()),
+            batch(&owner, &[archive(&root, "replacement"), dep]),
+        ] {
+            let rejection = check(&server, request, expected).await;
+            if expected == 409 {
+                assert_eq!(rejection["error"], "host_version_too_low");
+            } else {
+                assert!(
+                    rejection["message"].as_str().unwrap().contains("network"),
+                    "{rejection}"
+                );
+            }
+            assert_eq!(release_snapshot(&server.profile).unwrap(), before);
+            assert_eq!(read_app(&server, &owner, "/app/demo/hello/").await, "old");
+            assert!(!server.profile.join("lib/helper.wasm.1.0.0").exists());
+            assert!(!server.profile.join("app/helper.1.0.0").exists());
+        }
+    }
+    // The same batch succeeds once every member has a compatible signed range.
+    helper["package"]["pishoo-version"] = ">=0.9.5".into();
+    let dep = archive(&helper, "network");
+    check(
+        &server,
+        batch(&owner, &[archive(&root, "replacement"), dep]),
+        200,
+    )
+    .await;
+    let cold = reload(&server.profile);
+    assert!(cold.mounted_app("demo/hello/").is_some());
+    let lib = cold
+        .lib_at("dev.carol.test.dhttp.net/helper", "1.0.0")
+        .unwrap();
+    assert_eq!(
+        lib.release.network,
+        jade_waz::archive::Network::V1 {
+            domains: vec!["api.example".into()]
+        }
+    );
+}
+
+#[tokio::test]
+async fn cold_start_isolates_an_explicit_release_without_a_signed_host_floor() {
+    let (_root, server, owner) = fixture().await;
+    let mut entry = manifest();
+    entry["wasm"] = "wasm/demo/hello.wasm".into();
+    check(&server, upload(&owner, archive(&entry, "old")), 200).await;
+    let wasm = server.profile.join("lib/demo/hello.wasm.1.0.0");
+    let bytes = fs::read(&wasm).unwrap();
+    let db =
+        crate::setup::open_config(&server.profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap();
+    assert_eq!(db.execute(
+        "UPDATE package_release SET network_version=1,component_sha256=?1 WHERE name='demo/hello'",
+        [format!("{:x}", Sha256::digest(&bytes))],
+    ).unwrap(), 1);
+    db.execute_batch(
+        "INSERT INTO package_network_rule
+           SELECT name,'build',package_sha256,'api.example','allow'
+           FROM package_release WHERE name='demo/hello';",
+    )
+    .unwrap();
+    let mut cold = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    cold.load_libs(&server.profile).unwrap();
+    let id = "dev.carol.test.dhttp.net/demo/hello";
+    assert!(cold.lib_at(id, "1.0.0").is_none());
+    // The failed mount must still reserve its path against proxy fallback.
+    assert!(matches!(
+        cold.mounted_app("demo/hello/"),
+        Some((_, _, None))
+    ));
+    assert!(cold.lib_at("alice.dhttp.net/echo", "1.0.0").is_some());
+    assert!(
+        cold.load_errors(id, "1.0.0")
+            .unwrap()
+            .values()
+            .all(|e| e == "package_network_unsupported")
+    );
+    *server.sandbox.write().unwrap() = cold;
+    let get = request(&owner, Some(&owner), Method::GET, "/app/demo/hello/", "");
+    check(&server, get, 503).await;
+    check(&server, upload(&owner, archive(&entry, "new")), 409).await;
+    assert!(
+        db.prepare("SELECT 1 FROM package_network_rule WHERE package_name='demo/hello'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    assert_eq!(fs::read(wasm).unwrap(), bytes);
+    assert_eq!(
+        fs::read(server.profile.join("app/demo/hello.1.0.0/index.html")).unwrap(),
+        b"old"
+    );
 }
 
 #[tokio::test]
@@ -586,21 +711,24 @@ async fn coexist_redeploy_restart_and_restore_preserve_the_selected_store_releas
         assert_eq!(fs::read(&db).unwrap(), b"original");
         let sandbox = server.sandbox.read().unwrap();
         assert_eq!(sandbox.lib(id).unwrap().openapi.info.version, version);
-        assert!(sandbox.lib(id).unwrap().author_owner_hash.is_none());
-        assert!(
-            sandbox
-                .lib_at(id, "1.2.0")
-                .unwrap()
-                .author_owner_hash
-                .is_some()
+        assert_eq!(
+            sandbox.lib(id).unwrap().release.origin,
+            ReleaseOrigin::Development
         );
+        assert!(matches!(
+            sandbox.lib_at(id, "1.2.0").unwrap().release.origin,
+            ReleaseOrigin::Store { .. }
+        ));
     }
     assert!(!server.profile.join("app/notes.1.3.0").exists());
     assert!(!server.profile.join("lib/notes.wasm.1.3.0").exists());
     let cold = reload(&server.profile);
     assert_eq!(cold.app(id).unwrap().0, "1.1.0");
     assert_eq!(cold.lib(id).unwrap().openapi.info.version, "1.1.0");
-    assert!(cold.lib(id).unwrap().author_owner_hash.is_none());
+    assert_eq!(
+        cold.lib(id).unwrap().release.origin,
+        ReleaseOrigin::Development
+    );
     *server.sandbox.write().unwrap() = cold;
     let deployed = details().await;
     for version in ["1.0.0", "1.2.0", "1.9.0"] {
@@ -683,6 +811,108 @@ async fn coexist_rejects_incompatible_development_build_without_touching_the_vol
 }
 
 #[tokio::test]
+async fn uninstall_prunes_only_obsolete_publisher_rules_before_unbinding_the_author() {
+    let (_root, server, owner) = fixture().await;
+    store_notes(&server, "1.0.0", None).unwrap();
+    store_notes(&server, "1.1.0", None).unwrap();
+    check(&server, upload(&owner, notes("1.2.0", "local")), 200).await;
+    let mut db =
+        crate::setup::open_config(&server.profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap();
+    // Seed v6 records without enabling explicit packages in the deployment path.
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    for version in ["1.0.0", "1.1.0"] {
+        let wasm = fs::read(server.profile.join(format!("lib/notes.wasm.{version}"))).unwrap();
+        tx.execute(
+            "UPDATE package_release SET network_version=1,component_sha256=?1
+             WHERE name='notes' AND version=?2",
+            rusqlite::params![format!("{:x}", Sha256::digest(wasm)), version],
+        )
+        .unwrap();
+    }
+    tx.execute_batch(
+        "INSERT INTO package_network_domain VALUES
+           ('notes','1.0.0','old.example'),('notes','1.0.0','shared.example'),
+           ('notes','1.1.0','shared.example');
+         INSERT INTO package_network_rule
+           SELECT DISTINCT name,'publisher',author_subject,domain,'allow'
+           FROM package JOIN package_network_domain ON name=package_name WHERE name='notes';
+         INSERT INTO package_network_rule
+           SELECT name,'publisher',author_subject,'denied.example','deny'
+           FROM package WHERE name='notes';
+         INSERT INTO package_network_policy(package_name,scope,binding,domain,scheme,port,address_range)
+           SELECT package_name,scope,binding,domain,'https',443,'public'
+           FROM package_network_rule WHERE package_name='notes' AND effect='allow';",
+    )
+    .unwrap();
+    let store = crate::setup::network_secrets::Store::open(&server.profile, true).unwrap();
+    let pending = ["old.example", "shared.example"].map(|domain| {
+        let file = store.stage(domain.as_bytes(), b"test-only-token").unwrap();
+        let inserted = tx
+            .execute(
+                "INSERT INTO package_network_material(policy_id,purpose,header_name,material_ref,revision)
+                 SELECT id,'header','x-service-key',?1,1 FROM package_network_policy
+                 WHERE package_name='notes' AND domain=?2",
+                [file.id(), domain],
+            )
+            .unwrap();
+        assert_eq!(inserted, 1);
+        file
+    });
+    tx.commit().unwrap();
+    let [old, shared] = pending.map(|file| {
+        let path = server.profile.join(".network-secrets").join(file.id());
+        file.commit();
+        assert!(path.is_file());
+        path
+    });
+    let rules = || {
+        db.prepare(
+            "SELECT domain FROM package_network_rule WHERE package_name='notes' ORDER BY domain",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let remove = |version: &str| {
+        request(
+            &owner,
+            Some(&owner),
+            Method::DELETE,
+            "/std/sys/pkg",
+            &json!({"packages":[{"id":"alice.dhttp.net/notes","version":version}]}).to_string(),
+        )
+    };
+    assert_eq!(rules(), ["denied.example", "old.example", "shared.example"]);
+    for version in ["1.0.0", "1.1.0"] {
+        let response = server
+            .router
+            .clone()
+            .oneshot(remove(version))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204);
+        if version == "1.0.0" {
+            assert_eq!(rules(), ["denied.example", "shared.example"]);
+            assert!(!old.try_exists().unwrap());
+            assert!(shared.is_file());
+        }
+    }
+    assert!(rules().is_empty());
+    assert!(!shared.try_exists().unwrap());
+    assert!(
+        db.prepare("SELECT 1 FROM package WHERE name='notes' AND author_subject IS NULL AND default_version='1.2.0'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn coexist_store_can_arrive_after_deploy_and_be_removed_separately() {
     let (_root, server, owner) = fixture().await;
     let id = "alice.dhttp.net/notes";
@@ -700,7 +930,10 @@ async fn coexist_store_can_arrive_after_deploy_and_be_removed_separately() {
     let response = server.router.clone().oneshot(remove).await.unwrap();
     assert_eq!(response.status(), 204);
     let cold = reload(&server.profile);
-    assert!(cold.lib(id).unwrap().author_owner_hash.is_none());
+    assert_eq!(
+        cold.lib(id).unwrap().release.origin,
+        ReleaseOrigin::Development
+    );
     assert!(cold.lib_at(id, "1.0.0").is_none());
     check(
         &server,

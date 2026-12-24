@@ -49,6 +49,27 @@ impl Manifest {
 }
 
 impl InstalledRelease {
+    pub(super) fn network_view(
+        &self,
+        sandbox: &Sandbox,
+        db: &rusqlite::Connection,
+        owner: bool,
+    ) -> Result<Value> {
+        let mut value = self.describe(sandbox);
+        match self.release.network() {
+            Ok(jade_waz::archive::Network::Legacy) => value["network"] = json!({"version":0}),
+            Ok(jade_waz::archive::Network::V1 { domains }) if self.release.binding().is_ok() => {
+                value["network"] = json!({"version":1,"domains":domains});
+                if owner && let Some(summary) = sandbox.network_summary(db, &self.release)? {
+                    value["network"]["owner"] = summary;
+                }
+            }
+            // Keep a quarantined version visible without attesting its facts.
+            _ => (),
+        }
+        Ok(value)
+    }
+
     pub(super) fn describe(&self, sandbox: &Sandbox) -> Value {
         let mut value = self.document();
         if let Some(errors) = sandbox.load_errors(&self.release.id, self.release.version.as_str()) {
@@ -83,15 +104,27 @@ impl InstalledRelease {
     }
 }
 
+#[cfg(test)]
 pub(super) fn detail(profile: &IdentityProfile, name: &str, sandbox: &Sandbox) -> Result<Value> {
-    let catalog = registry::release_snapshot(profile)?;
+    detail_view(profile, name, sandbox, false)
+}
+
+pub(super) fn detail_view(
+    profile: &IdentityProfile,
+    name: &str,
+    sandbox: &Sandbox,
+    owner: bool,
+) -> Result<Value> {
+    let mut db = crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = db.transaction()?;
+    let catalog = registry::catalog(&tx)?;
     let active = catalog.active(name).ok_or(Error::RouteNotFound)?;
     let mut rows = catalog.versions(name).iter().collect::<Vec<_>>();
     rows.sort_by_key(|row| std::cmp::Reverse(row.release.version.parsed()));
     let mut versions = Vec::with_capacity(rows.len());
     for row in rows {
         let entry = &row.release;
-        let mut release = row.describe(sandbox);
+        let mut release = row.network_view(sandbox, &tx, owner)?;
         if let Some(lib) = sandbox.lib_at(&entry.id, entry.version.as_str()) {
             describe_api(&mut release, &lib.openapi, true)?;
         }

@@ -92,6 +92,7 @@ async fn wasi_outgoing_streams_finite_responses_and_respects_idle_deadlines() {
                 .body(axum::body::Body::new(StreamBody::new(Box::pin(frames)))).unwrap()
         }));
         let mut outgoing = Outgoing::Granted {
+            invocation: None,
             profile: None,
             source: None,
             endpoint: endpoint.clone(),
@@ -271,6 +272,7 @@ async fn local_http_keeps_anonymous_authorization_and_cli_run_uses_native_owner(
         },
         tasks.clone(),
         Outgoing::Granted {
+            invocation: None,
             profile: None,
             source: None,
             endpoint: endpoint.clone(),
@@ -293,6 +295,7 @@ async fn local_http_keeps_anonymous_authorization_and_cli_run_uses_native_owner(
         endpoint.clone(),
         tasks.clone(),
         Outgoing::Granted {
+            invocation: None,
             profile: None,
             source: None,
             endpoint,
@@ -435,6 +438,7 @@ async fn host_client_real_dhttp_transport_uses_endpoint_credentials() {
         },
         tasks.clone(),
         Outgoing::Granted {
+            invocation: None,
             profile: None,
             source: None,
             endpoint: endpoint.clone(),
@@ -470,6 +474,7 @@ async fn granted_http_streams_before_upload_eof_and_checks_local_certificate_seq
         }),
     );
     let mut outgoing = Outgoing::Granted {
+        invocation: None,
         profile: None,
         source: None,
         endpoint,
@@ -513,18 +518,20 @@ async fn granted_http_streams_before_upload_eof_and_checks_local_certificate_seq
     assert!(!sender.is_closed());
     drop(sender);
     assert!(response.body_mut().frame().await.is_none());
-    let request = Request::post("https://~:1/echo")
-        .body(
-            http_body_util::Empty::<Bytes>::new()
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
-        .unwrap();
-    assert!(
-        Box::into_pin(outgoing.send_request(request, config(), Box::new(async { Ok(()) })))
-            .await
-            .is_err()
-    );
+    for sequence in [1, 65536, 2147483647] {
+        let request = Request::post(format!("https://~:{sequence}/echo"))
+            .body(
+                http_body_util::Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
+            .unwrap();
+        assert!(matches!(
+            Box::into_pin(outgoing.send_request(request, config(), Box::new(async { Ok(()) })))
+                .await,
+            Err(wasmtime_wasi_http::Error::TlsCertificateError)
+        ));
+    }
 }
 
 #[tokio::test]
@@ -543,6 +550,7 @@ async fn cli_run_deadline_cancels_and_reaps_the_store_task() {
         endpoint.clone(),
         tasks.clone(),
         Outgoing::Granted {
+            invocation: None,
             profile: None,
             source: None,
             endpoint,
@@ -573,6 +581,7 @@ async fn outgoing_respects_review_first_byte_timeout_and_separate_body_idle_time
         }),
     );
     let mut outgoing = Outgoing::Granted {
+        invocation: None,
         profile: None,
         source: None,
         endpoint,
@@ -672,6 +681,7 @@ async fn wasi_outgoing_discards_upstream_source_headers_and_sets_direct_lib() {
         }),
     );
     let mut outgoing = Outgoing::Granted {
+        invocation: None,
         profile: None,
         source: Some(source),
         endpoint,
@@ -792,6 +802,7 @@ async fn wasi_outgoing_rejects_signing_and_distinguishes_subject_mismatch() {
     use wasmtime_wasi_http::{Error, WasiHttpHooks};
 
     let mut outgoing = Outgoing::Granted {
+        invocation: None,
         profile: None,
         source: None,
         endpoint: endpoint(),
@@ -817,5 +828,291 @@ async fn wasi_outgoing_rejects_signing_and_distinguishes_subject_mismatch() {
         } else {
             assert!(matches!(result, Err(Error::HttpRequestDenied)));
         }
+    }
+}
+
+#[tokio::test]
+async fn wasi_p2_checks_authority_before_the_host_can_classify_a_sequence() {
+    let directory = tempfile::tempdir().unwrap();
+    let lib = load(
+        include_bytes!("../../../../fixtures/pishoo-stream-probe.wasm"),
+        directory.path(),
+    );
+    let tasks = TaskTracker::new();
+    for (authority, expected) in [
+        ("team.lab.dhttp.net:443", "team.lab.dhttp.net:443"),
+        ("team.lab.dhttp.net:00443", "team.lab.dhttp.net:00443"),
+        ("team.lab.dhttp.net:65535", "team.lab.dhttp.net:65535"),
+        ("team.lab.dhttp.net:65536", "rejected"),
+        ("team.lab.dhttp.net:2147483647", "rejected"),
+        ("~:65536", "rejected"),
+        ("team.lab~:", "rejected"),
+        ("team.lab~:abc", "rejected"),
+    ] {
+        let response = invoke(lib.clone(), &tasks)
+            .await
+            .execute(request(&format!("/authority?{authority}"), empty()))
+            .await
+            .unwrap();
+        let actual = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(actual, expected, "{authority}");
+    }
+    reaped(&tasks).await;
+}
+
+#[test]
+fn release_mode_selects_a_single_target_before_any_io() {
+    use crate::sandbox::host::target::{Host, Origin, Target, classify};
+    use dhttp_identity::certificate::CertificateSequence;
+    use http::uri::Scheme;
+    use jade_waz::archive::Network;
+
+    let classify_uri =
+        |s: &str, mode| classify(&s.parse().unwrap(), mode, "alice.dhttp.net").unwrap();
+    let cert = |n: u64| Some(CertificateSequence::try_from(n).unwrap());
+    let legacy = &Network::Legacy;
+    let explicit = &Network::V1 { domains: vec![] };
+    let declared = &Network::V1 {
+        domains: vec!["team.lab".into()],
+    };
+    let short = "https://team.lab:443/api?u=~";
+    let full = "https://Team.Lab.dhttp.net:443/api";
+    let peer = Target::Peer("team.lab.dhttp.net".into(), cert(443));
+    assert_eq!(classify_uri(short, legacy), peer);
+    assert_eq!(classify_uri("https://team.lab:00443/", legacy), peer);
+    assert_eq!(classify_uri(full, legacy), peer);
+    assert_eq!(
+        classify_uri("https://catalog/", legacy),
+        Target::Peer("catalog.dhttp.net".into(), None)
+    );
+    for n in [0u64, 65535, 65536, 2147483647] {
+        for mode in [legacy, explicit, declared] {
+            for host in ["team.lab~", "team.lab.dhttp.net"] {
+                assert_eq!(
+                    classify_uri(&format!("https://{host}:{n}/"), mode),
+                    Target::Peer("team.lab.dhttp.net".into(), cert(n))
+                );
+            }
+            assert_eq!(
+                classify_uri(&format!("https://~:{n}/"), mode),
+                Target::Local(cert(n))
+            );
+        }
+    }
+    for mode in [explicit, declared] {
+        for (uri, domain, port) in [
+            (short, "team.lab", 443),
+            ("https://team.lab:00443/", "team.lab", 443),
+            ("https://CaTaLog./", "catalog", 443),
+            ("https://notdhttp.net/~user", "notdhttp.net", 443),
+            (
+                "https://dhttp.net.example:8443/?q=~",
+                "dhttp.net.example",
+                8443,
+            ),
+            (
+                "https://XN--BCHER-KVA.example./",
+                "xn--bcher-kva.example",
+                443,
+            ),
+        ] {
+            assert_eq!(
+                classify_uri(uri, mode),
+                Target::Http(Origin {
+                    scheme: Scheme::HTTPS,
+                    host: Host::Domain(domain.into()),
+                    port
+                })
+            );
+        }
+        for uri in [
+            full,
+            "https://team.lab.dhttp.net:00443/",
+            "https://TEAM.lab~:443/",
+            "https://Team.lab.DHTTP.NET.:443/",
+        ] {
+            assert_eq!(classify_uri(uri, mode), peer);
+        }
+        for uri in ["https://~/", "https://Alice~/", "https://alice.dhttp.net./"] {
+            assert_eq!(classify_uri(uri, mode), Target::Local(None));
+        }
+        assert_eq!(
+            classify_uri("https://~:443/", mode),
+            Target::Local(cert(443))
+        );
+        for (uri, scheme, ip, port) in [
+            ("http://127.0.0.1:8080/", Scheme::HTTP, "127.0.0.1", 8080),
+            ("https://[::1]:8443/", Scheme::HTTPS, "::1", 8443),
+            ("http://[::ffff:127.0.0.1]/", Scheme::HTTP, "127.0.0.1", 80),
+        ] {
+            assert_eq!(
+                classify_uri(uri, mode),
+                Target::Http(Origin {
+                    scheme,
+                    host: Host::Ip(ip.parse().unwrap()),
+                    port
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_reserved_and_ambiguous_targets_never_reach_dns() {
+    use crate::sandbox::host::target::classify;
+    use jade_waz::archive::Network;
+    use wasmtime_wasi_http::Error as HttpError;
+    let local = "alice.dhttp.net";
+    let mode = Network::V1 { domains: vec![] };
+    for suffix in ["", "+1", "abc", "2147483648", "9999999999999999999999"] {
+        for host in ["~", "team.lab~", "alice.dhttp.net"] {
+            let raw = format!("https://{host}:{suffix}/");
+            if let Ok(uri) = raw.parse() {
+                for addressing in [&Network::Legacy, &mode] {
+                    assert!(
+                        matches!(
+                            classify(&uri, addressing, local),
+                            Err(HttpError::HttpRequestUriInvalid)
+                        ),
+                        "{raw} {addressing:?}"
+                    );
+                }
+            }
+        }
+    }
+    for raw in [
+        "https://dhttp.net/",
+        "https://DHTTP.NET./",
+        "https://a.dhttp.net../",
+        "https://a..b/",
+        "https://.dhttp.net/",
+        "https://a~~/",
+        "https://a~b/",
+        "https://~a.dhttp.net/",
+        "https://team.lab.dhttp.net~/",
+        "https://dhttp.net~/",
+        "https://foo.dhttp.net.dhttp.net/",
+        "https://DHTTP.NET.dhttp.net./",
+        "https://team.lab~./",
+        "https://~./",
+        "https://a.~/",
+        "https://abc:65536/",
+        "https://abc:0/",
+        "https://abc:/",
+        "https://abc:ten/",
+        "http://~/",
+        "http://team.lab~/",
+        "http://ALICE.DHTTP.NET./",
+        "ftp://example.org/",
+        "https://a@b/",
+        "https://alice.dhttp.net@domain/",
+        "https://[::1]:999999/",
+        "https://[bad]/",
+        "https://127.0.0.1./",
+        "http://127.1/",
+        "http://0177.0.0.1/",
+        "http://2130706433/",
+        "https://0x7f000001/",
+        "https://127.00.0.1/",
+        "/relative",
+    ] {
+        if let Ok(uri) = raw.parse() {
+            assert!(
+                matches!(
+                    classify(&uri, &mode, local),
+                    Err(HttpError::HttpRequestUriInvalid)
+                ),
+                "{raw}"
+            );
+        }
+    }
+    assert!(matches!(
+        classify(
+            &"http://127.0.0.1/".parse().unwrap(),
+            &Network::Legacy,
+            local
+        ),
+        Err(HttpError::HttpRequestDenied)
+    ));
+    assert!(matches!(
+        classify(
+            &"https://[::1]:8443/".parse().unwrap(),
+            &Network::Legacy,
+            local
+        ),
+        Err(HttpError::HttpRequestUriInvalid)
+    ));
+}
+
+#[tokio::test]
+async fn outgoing_binds_selected_lib_and_never_falls_back_for_explicit_sources() {
+    use crate::package::ReleaseOrigin;
+    use jade_waz::archive::Network;
+    use wasmtime_wasi_http::{Error as HttpError, WasiHttpHooks};
+
+    let temp = tempfile::tempdir().unwrap();
+    let endpoint = endpoint();
+    let mut previous = host_lib(&temp.path().join("previous"));
+    Arc::get_mut(&mut previous).unwrap().release.origin = ReleaseOrigin::Store {
+        publisher: "a".repeat(64),
+        signer: "b".repeat(64),
+    };
+    let mut selected = host_lib(&temp.path().join("selected"));
+    let release = &mut Arc::get_mut(&mut selected).unwrap().release;
+    release.origin = ReleaseOrigin::Development;
+    release.package_sha256 = Some("c".repeat(64));
+    let mut invocation = Invocation::new(
+        selected.clone(),
+        endpoint.clone(),
+        &dhttp::HandshakeSummary {
+            local: endpoint.local_authority().unwrap(),
+            remote: None,
+            alpn: None,
+        },
+        TaskTracker::new(),
+        Outgoing::Granted {
+            invocation: None,
+            endpoint,
+            profile: None,
+            source: Some(previous.clone()),
+            api: axum::Router::new(),
+        },
+    )
+    .unwrap();
+    let Outgoing::Granted {
+        source: Some(bound),
+        ..
+    } = &mut invocation.outgoing
+    else {
+        panic!("missing source")
+    };
+    assert!(Arc::ptr_eq(bound, &selected));
+    assert_eq!(bound.release.origin, ReleaseOrigin::Development);
+    assert_eq!(
+        bound.release.package_sha256.as_deref(),
+        Some("c".repeat(64).as_str())
+    );
+    // A manually substituted Lib has no verified network source or invocation.
+    Arc::get_mut(&mut previous).unwrap().release.network = Network::V1 {
+        domains: Vec::new(),
+    };
+    *bound = previous;
+    for uri in ["https://~/local", "https://team.lab/"] {
+        let request = Request::get(uri)
+            .body(
+                Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
+            .unwrap();
+        assert!(matches!(
+            Box::into_pin(invocation.outgoing.send_request(
+                request,
+                None,
+                Box::new(async { Ok(()) })
+            ))
+            .await,
+            Err(HttpError::HttpRequestDenied)
+        ));
     }
 }

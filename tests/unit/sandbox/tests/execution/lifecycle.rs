@@ -98,6 +98,9 @@ async fn cpu_only_guest_exhausts_fuel() {
 
 const PROBE: &[u8] = include_bytes!("../../../../fixtures/pishoo-stream-probe.wasm");
 
+#[path = "lifecycle/outgoing.rs"]
+mod outgoing;
+
 #[tokio::test]
 async fn unpolled_standard_stream_drop_reaps_guest_waiting_on_timer() {
     let directory = tempfile::tempdir().unwrap();

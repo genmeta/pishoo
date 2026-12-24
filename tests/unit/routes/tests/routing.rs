@@ -47,10 +47,12 @@ fn proxy_preserves_absent_path_and_replaces_explicit_path() {
 async fn proxy_forwards_request_and_response_through_local_http_tcp() {
     use std::convert::Infallible;
 
-    use bytes::Bytes;
-    use http_body_util::Full;
+    use futures::{StreamExt, TryStreamExt};
+    use http_body::Frame;
+    use http_body_util::{Full, StreamBody};
     use hyper::{body::Incoming, service::service_fn};
     use hyper_util::rt::TokioIo;
+    use tokio_util::io::ReaderStream;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -65,8 +67,26 @@ async fn proxy_forwards_request_and_response_through_local_http_tcp() {
             );
             assert_eq!(request.headers()["x-custom"], "hello");
             assert!(!request.headers().contains_key("x-drop"));
-            assert!(!request.headers().contains_key("x-forwarded-host"));
-            let body = request.into_body().collect().await.unwrap().to_bytes();
+            let headers = request.headers();
+            assert_eq!(headers["x-forwarded-host"], "owner.dhttp.net:0");
+            assert_eq!(headers["x-forwarded-proto"], "https");
+            assert_eq!(headers.get_all("x-forwarded-host").iter().count(), 1);
+            assert_eq!(headers.get_all("x-forwarded-proto").iter().count(), 1);
+            for name in [
+                "forwarded",
+                "x-forwarded-for",
+                "x-forwarded-prefix",
+                "x_forwarded_host",
+                "x-forwarded_proto",
+            ] {
+                assert!(!headers.contains_key(name), "{name}");
+            }
+            assert_eq!(headers[header::TRAILER], "x-checksum");
+            let received = request.into_body().collect().await.unwrap();
+            let trailers = received.trailers().unwrap();
+            assert_eq!(trailers.len(), 1);
+            assert_eq!(trailers["x-checksum"], "test");
+            let body = received.to_bytes();
             let mut response = http::Response::builder()
                 .header("connection", "x-response-drop")
                 .header("x-response-drop", "hidden")
@@ -92,18 +112,51 @@ async fn proxy_forwards_request_and_response_through_local_http_tcp() {
             .unwrap()
             .into_parts(),
     };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("payload.bin");
+    let payload = (0..=255u8).cycle().take(128 * 1024 + 1).collect::<Vec<_>>();
+    std::fs::write(&path, &payload).unwrap();
+    let file = tokio::fs::File::open(path).await.unwrap();
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("x-checksum", "test".parse().unwrap());
+    for name in [
+        "forwarded",
+        "x-forwarded-host",
+        "x_forwarded_proto",
+        "x-drop",
+        "upgrade",
+    ] {
+        trailers.insert(name, "forged".parse().unwrap());
+    }
+    let upload = ReaderStream::new(file)
+        .map_ok(Frame::data)
+        .map_err(|e| Box::new(e) as dhttp::BoxError)
+        .chain(futures::stream::iter([Ok(Frame::trailers(trailers))]));
     let request = Request::builder()
         .method(Method::POST)
-        .uri("https://owner.dhttp.net/relay/echo?x=1")
-        .header(header::HOST, "owner.dhttp.net")
-        .header("connection", "x-drop")
+        .uri("https://OWNER.DHTTP.NET.:0/relay/echo?x=1")
+        .extension(dhttp::HandshakeSummary {
+            alpn: None,
+            local: crate::test_support::identity::endpoint("owner")
+                .local_authority()
+                .unwrap(),
+            remote: None,
+        })
+        .header(header::HOST, "forged.example")
+        .header("connection", "x-drop, X-Forwarded-Proto")
+        .header("forwarded", "host=forged.example;proto=http")
+        .header("X-Forwarded-Host", "forged.example")
+        .header("x-forwarded-host", "second.example")
+        .header("x-forwarded-proto", "http")
+        .header("x-forwarded-for", "127.0.0.1")
+        .header("x_forwarded_host", "forged.example")
+        .header("x-forwarded_proto", "http")
+        .header("X-Forwarded-Prefix", "/forged")
+        .header("trailer", "Forwarded, X-Forwarded-Host, X-Checksum")
+        .header("trailer", "x_forwarded_proto, x-drop, upgrade")
         .header("x-drop", "hidden")
         .header("x-custom", "hello")
-        .body(
-            Full::new(Bytes::from_static(b"hello"))
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
+        .body(StreamBody::new(upload).boxed_unsync())
         .unwrap();
     let response = proxy(route, request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -112,9 +165,52 @@ async fn proxy_forwards_request_and_response_through_local_http_tcp() {
     assert_eq!(response.headers().get_all("set-cookie").iter().count(), 2);
     assert_eq!(
         response.into_body().collect().await.unwrap().to_bytes(),
-        "hello"
+        payload
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn proxy_rejects_authorities_that_do_not_match_the_handshake_before_dialing() {
+    let route = ProxyLocation {
+        location: "/".into(),
+        proxy_pass: "http://127.0.0.1:1"
+            .parse::<http::Uri>()
+            .unwrap()
+            .into_parts(),
+    };
+    let local = crate::test_support::identity::endpoint("owner")
+        .local_authority()
+        .unwrap();
+    for uri in [
+        "/",
+        "http://owner.dhttp.net/",
+        "https://other.dhttp.net/",
+        "https://name@owner.dhttp.net/",
+        "https://owner.dhttp.net../",
+        "https://OWNER.DHTTP.NET.:00/",
+        "https://owner.dhttp.net:1/",
+        "https://owner.dhttp.net:65536/",
+        "https://owner.dhttp.net:bad/",
+    ] {
+        let request = Request::builder()
+            .uri(uri)
+            .header(header::HOST, "owner.dhttp.net")
+            .extension(dhttp::HandshakeSummary {
+                alpn: None,
+                local: local.clone(),
+                remote: None,
+            })
+            .body(crate::Body::default())
+            .unwrap();
+        assert!(
+            matches!(
+                proxy(route.clone(), request).await,
+                Err(Error::IdentityMismatch)
+            ),
+            "{uri}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -132,6 +228,9 @@ async fn proxy_streams_response_chunks_before_upload_finishes() {
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let service = service_fn(|request: Request<Incoming>| async move {
+            assert!(!request.headers().contains_key("forwarded"));
+            assert!(!request.headers().contains_key("x-forwarded-host"));
+            assert!(!request.headers().contains_key("x-forwarded-proto"));
             let (reply_tx, reply_rx) = tokio::sync::mpsc::channel(2);
             tokio::spawn(async move {
                 let mut upload = request.into_body();
@@ -171,6 +270,9 @@ async fn proxy_streams_response_chunks_before_upload_finishes() {
     let request = Request::builder()
         .method(Method::POST)
         .uri("https://owner.dhttp.net/stream")
+        .header("forwarded", "proto=https")
+        .header("x-forwarded-host", "forged.example")
+        .header("x-forwarded-proto", "https")
         .body(StreamBody::new(upload).boxed_unsync())
         .unwrap();
     let mut response = tokio::time::timeout(Duration::from_secs(5), proxy(route, request))

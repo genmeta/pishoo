@@ -1,4 +1,4 @@
-//! The fixed RFC 9421 signature profile understood by the two Pishoo HTTP endpoints.
+//! Fixed RFC 9421 profiles. The ordinary signer never signs Owner decisions.
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -22,6 +22,42 @@ pub(crate) const PROOF: &str = "pishoo-operation-proof";
 pub(crate) const VERIFIED: &str = "pishoo-verified-request";
 pub(crate) const SIGN: &str = "pishoo-sign-request";
 pub(crate) const AS: &str = "pishoo-as";
+
+const NETWORK_BODY_LIMIT: usize = 64 * 1024;
+pub(crate) const NETWORK_TAG: &str = "pishoo.network.v1";
+pub(crate) const INSPECT: &str = "/std/sys/network/inspect";
+pub(crate) const COMMIT: &str = "/std/sys/network/commit";
+
+fn network_request(request: &Request<Body>) -> bool {
+    request.method() == Method::POST
+        && matches!(
+            request.uri().path_and_query().map(|p| p.as_str()),
+            Some(INSPECT | COMMIT)
+        )
+}
+
+fn oversized() -> Error {
+    Error::PackagePolicy {
+        code: "payload_too_large",
+        status: http::StatusCode::PAYLOAD_TOO_LARGE,
+    }
+}
+
+async fn network_body(request: &mut Request<Body>) -> Result<Bytes> {
+    use http_body_util::BodyExt;
+    let mut bytes = bytes::BytesMut::new();
+    while let Some(frame) = request.body_mut().frame().await {
+        let data = frame
+            .map_err(|_| Error::BadRequest("invalid network request body".into()))?
+            .into_data()
+            .map_err(|_| Error::Denied)?;
+        if data.len() > NETWORK_BODY_LIMIT - bytes.len() {
+            return Err(oversized());
+        }
+        bytes.extend_from_slice(&data);
+    }
+    Ok(bytes.freeze())
+}
 
 /// Only the verifier can install this fact. A subsequent forward consumes it locally.
 #[derive(Clone)]
@@ -134,16 +170,19 @@ fn base(method: &Method, uri: &Uri, headers: &HeaderMap, params: &str) -> Result
     Ok((format!("op={input}"), lines.join("\n")))
 }
 
-fn params(created: i64, nonce: &str, key: &str, represented: bool) -> String {
-    let tag = if represented {
-        "pishoo.agent.v1"
-    } else {
-        "pishoo.request.v1"
-    };
+fn params(created: i64, nonce: &str, key: &str, tag: &str) -> String {
     format!(
         ";created={created};expires={};nonce=\"{nonce}\";keyid=\"{key}\";tag=\"{tag}\"",
         created + 60
     )
+}
+
+fn ordinary(represented: bool) -> &'static str {
+    if represented {
+        "pishoo.agent.v1"
+    } else {
+        "pishoo.request.v1"
+    }
 }
 
 fn signature(authority: &dhttp::LocalAuthority, input: &[u8]) -> Result<Vec<u8>> {
@@ -261,7 +300,7 @@ pub(crate) fn sign(
         &parts.method,
         &parts.uri,
         &parts.headers,
-        &params(created, &nonce, &subject, represented.is_some()),
+        &params(created, &nonce, &subject, ordinary(represented.is_some())),
     )?;
     let sig = format!(
         "op=:{}:",
@@ -310,6 +349,24 @@ async fn verify(request: &mut Request<Body>, profile: &IdentityProfile) -> Resul
         return Err(Error::Denied);
     }
     let represented = represented.is_some();
+    let network = network_request(request);
+    let tag = if network {
+        if represented
+            || owner != operator
+            || owner_subject != subject
+            || request
+                .extensions()
+                .get::<Arc<crate::sandbox::Lib>>()
+                .is_some()
+            || headers.contains_key("content-encoding")
+            || headers.contains_key("pishoo-package-version")
+        {
+            return Err(Error::Denied);
+        }
+        NETWORK_TAG
+    } else {
+        ordinary(represented)
+    };
     let input = header(headers, "signature-input")?.ok_or(Error::Denied)?;
     let (_, parameters) = input.split_once(");created=").ok_or(Error::Denied)?;
     let (created, _) = parameters.split_once(';').ok_or(Error::Denied)?;
@@ -347,7 +404,7 @@ async fn verify(request: &mut Request<Body>, profile: &IdentityProfile) -> Resul
         request.method(),
         &target,
         headers,
-        &params(created, &nonce, &subject, represented),
+        &params(created, &nonce, &subject, tag),
     )?;
     if input != expected {
         return Err(Error::Denied);
@@ -371,9 +428,15 @@ async fn verify(request: &mut Request<Body>, profile: &IdentityProfile) -> Resul
     }
     let received = header(headers, "content-digest")?.map(str::to_owned);
     let content_type = headers.contains_key("content-type");
-    let body = axum::body::to_bytes(std::mem::take(request.body_mut()), 20 * 1024 * 1024)
-        .await
-        .map_err(|_| Error::BadRequest("invalid signed request body".into()))?;
+    let body = if network {
+        tokio::time::timeout(std::time::Duration::from_secs(15), network_body(request))
+            .await
+            .map_err(|_| Error::Deadline)??
+    } else {
+        axum::body::to_bytes(std::mem::take(request.body_mut()), 20 * 1024 * 1024)
+            .await
+            .map_err(|_| Error::BadRequest("invalid signed request body".into()))?
+    };
     if (received.is_some() || !body.is_empty() || content_type)
         && ((!body.is_empty() && !content_type) || received != Some(digest(&body)))
     {
@@ -404,10 +467,35 @@ async fn verify(request: &mut Request<Body>, profile: &IdentityProfile) -> Resul
         "represented_subject":represented.then_some(owner_subject),"appointment_id":appointment,"method":request.method().as_str(),
         "target_uri":target.to_string(),"signature_input":expected,"signature":wire,"signed_content":signed,"content_digest":received,
         "public_key":STANDARD.encode(public_key),"certificates":certificates,"created":created});
+    let mut proof = proof;
+    if network {
+        proof["tag"] = tag.into();
+        proof["path"] = request.uri().path().into();
+    }
     Ok((proof, known))
 }
 
 pub(crate) async fn ingress(mut request: Request<Body>, next: Next) -> Response {
+    if network_request(&request) {
+        if !crate::package::network_enabled() {
+            return super::reject(Error::RouteNotFound);
+        }
+        if request.headers().contains_key(SIGN)
+            || request.headers().contains_key(AS)
+            || !request.headers().contains_key("signature-input")
+        {
+            return super::reject(Error::Denied);
+        }
+        match header(request.headers(), "content-length") {
+            Ok(Some(raw)) => match raw.parse::<u64>() {
+                Ok(n) if n > NETWORK_BODY_LIMIT as u64 => return super::reject(oversized()),
+                Ok(_) => (),
+                Err(_) => return super::reject(Error::BadRequest("invalid body length".into())),
+            },
+            Ok(None) => (),
+            Err(e) => return super::reject(e),
+        }
+    }
     request.headers_mut().remove("pishoo-member-history");
     request.headers_mut().remove(PROOF);
     request.headers_mut().remove(VERIFIED);
@@ -517,3 +605,5 @@ fn delegated_stream(
 #[cfg(test)]
 #[path = "../../tests/unit/routes/signatures.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::terminal;

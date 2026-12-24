@@ -935,7 +935,7 @@ fn verify_release_at(
     }
     let signature = &metadata["signature"];
     let mut package = super::format::read_package_at(bytes, at)?;
-    super::check_host(package.manifest.release.display.pishoo_version.as_deref())?;
+    package.manifest.release.check_host()?;
     let facts = &package.facts;
     if signature["leaf_fingerprint_sha256"] != facts.leaf_fingerprint_sha256
         || signature["issuer_id"] != facts.issuer_id

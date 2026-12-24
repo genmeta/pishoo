@@ -10,8 +10,13 @@ use bytes::Bytes;
 use clap::Parser;
 use http::header::{CONTENT_TYPE, HeaderValue};
 use http_body_util::Full;
-use hyper::{Request, Response, body::Incoming, server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper::{
+    Request, Response,
+    body::Incoming,
+    server::conn::{http1, http2},
+    service::service_fn,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::{
     RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer},
@@ -53,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // 1. 读取命令行参数
     // 2. 构造要求客户端证书的 TLS ServerConfig
     // 3. 监听 TCP
-    // 4. 对每个连接完成 TLS 握手后交给 hyper HTTP/1.1 服务
+    // 4. 对每个连接按协商结果处理 HTTP/1.1 或 HTTP/2
     let args = Args::parse();
     let server_config = Arc::new(build_server_config(
         &args.server_cert,
@@ -86,11 +91,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
             let service = service_fn(move |req| handle_request(req, response_text.clone()));
 
-            // TLS 之上跑一个最小的 HTTP/1.1 服务，仅用于测试链路是否可达。
-            if let Err(error) = http1::Builder::new()
-                .serve_connection(TokioIo::new(tls_stream), service)
-                .await
-            {
+            let h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            let io = TokioIo::new(tls_stream);
+            let result = if h2 {
+                http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(io, service)
+                    .await
+            } else {
+                http1::Builder::new().serve_connection(io, service).await
+            };
+            if let Err(error) = result {
                 eprintln!("HTTP serving failed for {peer_addr}: {error}");
             }
         });
@@ -214,10 +224,11 @@ fn build_server_config(
     let client_roots = Arc::new(load_root_store(client_ca)?);
     let client_verifier = WebPkiClientVerifier::builder(client_roots).build()?;
 
-    let server_config = ServerConfig::builder()
+    let mut server_config = ServerConfig::builder()
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(load_cert_chain(server_cert)?, load_private_key(server_key)?)?;
 
+    server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(server_config)
 }
 

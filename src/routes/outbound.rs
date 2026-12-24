@@ -45,7 +45,7 @@ pub(crate) async fn forward_dhttp(
             ));
         }
 
-        let (uri, authority) = outbound_uri(request.uri())?;
+        let (uri, authority) = forward_target(&endpoint, &request)?;
         if request.headers().contains_key("pishoo-message-delegation") {
             return Err(Error::Denied);
         }
@@ -205,6 +205,23 @@ pub(super) fn target_authority(target: &str) -> Result<String> {
         }
         None => name,
     })
+}
+
+// A fresh handshake back to this identity would turn an ACL-authorized
+// visitor or Lib into the direct Owner and erase the service boundary.
+// Check the canonical name independently of any certificate sequence.
+fn forward_target(
+    endpoint: &dhttp::Endpoint,
+    request: &Request<AxumBody>,
+) -> Result<(Uri, String)> {
+    let (uri, authority) = outbound_uri(request.uri())?;
+    if uri.host() == endpoint.name() {
+        if request.headers().contains_key(signatures::AS) {
+            return Err(Error::Denied);
+        }
+        crate::package::direct_owner(endpoint, request)?;
+    }
+    Ok((uri, authority))
 }
 
 fn outbound_uri(uri: &Uri) -> Result<(Uri, String)> {

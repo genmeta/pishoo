@@ -40,6 +40,9 @@ tower = { version = "0.5", features = ["util"] }
 cap-std = "4"
 blake3 = "1.8"
 getrandom = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+zeroize = "1"
 rustix = { version = "1", features = ["fs", "process"] }
 form_urlencoded = "1"
 percent-encoding = "2"
@@ -54,11 +57,13 @@ http = "1"
 httpdate = "1"
 http-body = "1"
 http-body-util = "0.1"
+h2 = "0.4"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 futures = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "io-std", "fs", "signal", "net", "process"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 wasmtime = "49.0.4"
 wasmtime-wasi = { version = "49.0.4", features = ["p2"] }
 wasmtime-wasi-http = { version = "49.0.4", default-features = false, features = ["p2"] }
@@ -72,7 +77,7 @@ qprotocol = "0.8.0"
 toml = "0.9"
 zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
-hyper = { version = "1", features = ["server", "http1"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
 tokio = { version = "1", features = ["test-util"] }
 rcgen = "0.14"
 wat = "1"
@@ -88,7 +93,7 @@ exclude = ["xtask", "wit", "tests/tools"]
 
 # Remove this patch and refresh the lockfile once jade-waz 0.1.0 is published.
 [patch.crates-io]
-jade-waz = { git = "https://github.com/genmeta/gmutils.git", rev = "dd3ca0f3815c3819aaae4551e96c0e7c2ac47578" }
+jade-waz = { git = "https://github.com/genmeta/gmutils.git", rev = "7f72d750d0d01a4a21cd50efcdc2553b40349164" }
 
 # Lib installation compiles WASM inside the host. Optimize the compiler hot
 # paths even in development builds, while keeping Pishoo itself debuggable.

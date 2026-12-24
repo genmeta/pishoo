@@ -37,7 +37,7 @@ pub(crate) fn incompatible_db_client() -> Vec<u8> {
 #[path = "tests/multi_version.rs"]
 mod multi_version;
 #[path = "permissions.rs"]
-mod permissions;
+pub(crate) mod permissions;
 #[path = "tests/pkg.rs"]
 mod pkg;
 #[path = "tests/released.rs"]

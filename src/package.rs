@@ -7,12 +7,21 @@ use std::{
 
 use crate::{Error, Result, identity::IdentityProfile, sandbox::Sandbox};
 
+// The minimum signed requirement is stable across future host upgrades.
+// Version negotiation still selects the actual running binary.
+pub(crate) const NETWORK_HOST_FLOOR: semver::Version = semver::Version::new(0, 9, 5);
+
+pub(crate) fn network_enabled() -> bool {
+    version::release(env!("CARGO_PKG_VERSION")).is_some_and(|v| v >= NETWORK_HOST_FLOOR)
+}
+
 mod deploy;
 mod files;
 mod format;
 pub(crate) mod install;
 mod manifest;
 mod model;
+mod network;
 mod plan;
 mod registry;
 mod releases;
@@ -28,16 +37,17 @@ pub(crate) use files::{
 };
 pub(crate) use format::PackageFiles;
 #[cfg(test)]
-pub(crate) use format::read_package;
-#[cfg(test)]
 pub(crate) use format::{package_metadata, package_openapi};
+#[cfg(test)]
+pub(crate) use format::{read_package, signed_by};
 pub(crate) use manifest::{
     ComponentSource, api_path_matches, api_paths_overlap, component_metadata,
 };
 pub use manifest::{validate_lib, validate_openapi};
-pub(crate) use model::Registration;
+pub(crate) use model::{Registration, ReleaseBinding, ReleaseOrigin, digest};
+pub(crate) use network::direct_owner;
 pub(crate) use plan::ReleaseGraph;
-pub(crate) use registry::{catalog, release_snapshot};
+pub(crate) use registry::{catalog, network_binding, release_snapshot};
 #[cfg(test)]
 pub(crate) use store::install_store_package;
 #[cfg(test)]
@@ -147,21 +157,33 @@ fn release_response(
     Ok(manifest)
 }
 
+#[cfg(test)]
 fn installed_catalog(
     profile: &IdentityProfile,
     name: Option<&str>,
     sandbox: Option<&Sandbox>,
 ) -> Result<serde_json::Value> {
+    catalog_view(profile, name, sandbox, false)
+}
+
+fn catalog_view(
+    profile: &IdentityProfile,
+    name: Option<&str>,
+    sandbox: Option<&Sandbox>,
+    owner: bool,
+) -> Result<serde_json::Value> {
     let mut db = crate::setup::open_config(profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = db.transaction()?;
-    let describe = |row: &model::InstalledRelease| match sandbox {
-        Some(sandbox) => row.describe(sandbox),
-        None => row.document(),
+    let describe = |row: &model::InstalledRelease| -> Result<_> {
+        match sandbox {
+            Some(sandbox) => row.network_view(sandbox, &tx, owner),
+            None => Ok(row.document()),
+        }
     };
     match name {
         Some(name) => {
             let row = registry::active_release(&tx, name)?;
-            let mut value = describe(&row);
+            let mut value = describe(&row)?;
             if let Some(lib) = sandbox
                 .and_then(|s| s.active(&row.release.id))
                 .and_then(|slot| slot.lib.as_ref())
@@ -173,7 +195,7 @@ fn installed_catalog(
         None => Ok(registry::active_releases(&tx)?
             .iter()
             .map(describe)
-            .collect::<Vec<_>>()
+            .collect::<Result<Vec<_>>>()?
             .into()),
     }
 }
@@ -188,9 +210,24 @@ pub(crate) fn pkg_management_router(
         let (profile, endpoint, sandbox) = (profile.clone(), endpoint.clone(), sandbox.clone());
         async move {
             let version = crate::routes::ManagementVersion::parse(request.headers());
-            let result = pkg_management_request(profile, endpoint, sandbox, request, version).await;
+            let result = if matches!(
+                request.uri().path(),
+                crate::routes::signatures::INSPECT | crate::routes::signatures::COMMIT
+            ) {
+                network::handle(profile, endpoint, sandbox, request, version).await
+            } else {
+                pkg_management_request(profile, endpoint, sandbox, request, version).await
+            };
             version.respond(result, true)
         }
+    };
+    let network = if network_enabled() {
+        crate::routes::api::native_routes! { apis;
+            crate::routes::signatures::INSPECT => post(handler.clone(), Owner, "Inspect the scope of a network decision");
+            crate::routes::signatures::COMMIT => post(handler.clone(), Owner, "Apply one confirmed network decision");
+        }
+    } else {
+        axum::Router::new()
     };
     crate::routes::api::native_routes! { apis;
         DEPLOY_PATH => post(handler.clone(), Named, "Install or replace unsigned development packages"),
@@ -202,7 +239,7 @@ pub(crate) fn pkg_management_router(
             delete(handler.clone(), Owner, "Remove a batch of packages");
         "/std/sys/pkg/{*name}" => get(handler.clone(), Acl, "Read package details"),
             delete(handler, Acl, "Remove a package");
-    }
+    }.merge(network)
 }
 
 async fn pkg_management_request(
@@ -256,6 +293,7 @@ async fn pkg_management_request(
     if (installing || updates) && sandbox.read().unwrap().tasks.is_closed() {
         return Err(Error::Denied);
     }
+    let owner = !installing && direct_owner(&endpoint, &request).is_ok();
     let expected_id = request.headers().get("expected-package-id").cloned();
     if expected_id.is_some() && (method != Method::DELETE || id.is_none()) {
         return Err(Error::BadRequest(
@@ -316,9 +354,9 @@ async fn pkg_management_request(
         let value = tokio::task::spawn_blocking(move || -> Result<_> {
             let sandbox = sandbox.read().unwrap();
             if all_versions {
-                return releases::detail(&profile, id.as_deref().unwrap(), &sandbox);
+                return releases::detail_view(&profile, id.as_deref().unwrap(), &sandbox, owner);
             }
-            installed_catalog(&profile, id.as_deref(), Some(&sandbox))
+            catalog_view(&profile, id.as_deref(), Some(&sandbox), owner)
         })
         .await??;
         let package_id = value

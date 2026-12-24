@@ -14,6 +14,97 @@ use tokio::{
 
 use crate::{Body, Error, Result, setup::ProxyLocation};
 
+fn external_authority(request: &Request<Body>) -> Result<Option<http::HeaderValue>> {
+    // A local service invocation has no external origin to advertise.
+    let Some(handshake) = request.extensions().get::<dhttp::HandshakeSummary>() else {
+        return Ok(None);
+    };
+    let local = handshake.local.as_ref().ok_or(Error::MissingHandshake)?;
+    let uri = request.uri();
+    let authority = uri.authority().ok_or(Error::IdentityMismatch)?;
+    let host = authority.host();
+    if uri.scheme_str() != Some("https")
+        || authority.as_str().contains('@')
+        || !host
+            .strip_suffix('.')
+            .unwrap_or(host)
+            .eq_ignore_ascii_case(local.name())
+    {
+        return Err(Error::IdentityMismatch);
+    }
+    // The optional suffix pins a DHttp certificate sequence, which can exceed u16.
+    let mut external = local.name().to_owned();
+    if let Some((_, sequence)) = authority.as_str().split_once(':') {
+        let ski =
+            dhttp_identity::identity::extract_dhttp_subject_key_identifier(local.certificates())
+                .map_err(|_| Error::IdentityMismatch)?;
+        let verified = ski.chain().sequence().get().to_string();
+        if sequence != verified {
+            return Err(Error::IdentityMismatch);
+        }
+        external.push(':');
+        external.push_str(&verified);
+    }
+    Ok(Some(external.parse().map_err(|_| Error::IdentityMismatch)?))
+}
+
+fn is_forwarding_field(name: &http::HeaderName) -> bool {
+    // CGI-style upstreams merge underscores and hyphens in field names.
+    let mut parts = name.as_str().splitn(3, ['-', '_']);
+    name == "forwarded"
+        || (parts.next() == Some("x")
+            && parts.next() == Some("forwarded")
+            && parts.next().is_some())
+}
+
+fn prepare_proxy_headers(request: &mut Request<Body>) -> Result<()> {
+    let external = external_authority(request)?;
+    let headers = request.headers_mut();
+    // Hyper's HTTP/1 encoder uses Trailer as an allowlist for outgoing frames.
+    // Keep unrelated end-to-end trailers while excluding forged late headers.
+    if headers.contains_key(header::TRAILER) {
+        let named = field_names(headers, header::CONNECTION)
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        let trailers = field_names(headers, header::TRAILER);
+        headers.remove(header::TRAILER);
+        let allowed = trailers
+            .iter()
+            .filter(|&name| {
+                !is_forwarding_field(name)
+                    && !HOP_FIELDS.contains(&name.as_str())
+                    && !named.contains(name)
+                    && !matches!(
+                        *name,
+                        header::TRAILER | header::HOST | header::CONTENT_LENGTH
+                    )
+            })
+            .map(http::HeaderName::as_str)
+            .collect::<Vec<_>>();
+        if !allowed.is_empty() {
+            let value = allowed
+                .join(", ")
+                .parse()
+                .map_err(|_| Error::BadRequest("invalid trailer declaration".into()))?;
+            headers.insert(header::TRAILER, value);
+        }
+    }
+    clean_hop_headers(headers);
+    let forwarded = headers
+        .keys()
+        .filter(|name| is_forwarding_field(name))
+        .cloned()
+        .collect::<Vec<_>>();
+    for name in forwarded {
+        headers.remove(name);
+    }
+    if let Some(authority) = external {
+        headers.insert("x-forwarded-host", authority);
+        headers.insert("x-forwarded-proto", http::HeaderValue::from_static("https"));
+    }
+    Ok(())
+}
+
 pub(crate) async fn proxy(
     route: ProxyLocation,
     mut request: Request<Body>,
@@ -35,6 +126,7 @@ pub(crate) async fn proxy(
             "WebSocket requires version 13 and no trailers".into(),
         ));
     }
+    prepare_proxy_headers(&mut request)?;
     let offered = websocket.then(|| request.headers().clone());
     let upload = websocket.then(|| std::mem::take(request.body_mut()));
     *request.uri_mut() = proxy_uri(&route, request.uri())?;
@@ -64,7 +156,6 @@ pub(crate) async fn proxy(
         .map_err(|_| Error::BadRequest("invalid upstream path".into()))?;
     *request.uri_mut() = path;
     *request.version_mut() = Version::HTTP_11;
-    clean_hop_headers(request.headers_mut());
     request.extensions_mut().clear();
     request.headers_mut().insert(header::HOST, host);
 
@@ -251,27 +342,32 @@ pub(super) fn proxy_uri(route: &ProxyLocation, uri: &http::Uri) -> Result<http::
     http::Uri::from_parts(parts).map_err(|_| Error::BadRequest("invalid upstream URI".into()))
 }
 
-pub(super) fn clean_hop_headers(headers: &mut http::HeaderMap) {
-    let named = headers
-        .get_all(header::CONNECTION)
+const HOP_FIELDS: [&str; 8] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn field_names(headers: &http::HeaderMap, field: http::HeaderName) -> Vec<http::HeaderName> {
+    headers
+        .get_all(field)
         .iter()
         .filter_map(|h| h.to_str().ok())
         .flat_map(|s| s.split(','))
         .filter_map(|s| s.trim().parse::<http::HeaderName>().ok())
-        .collect::<Vec<_>>();
-    for name in named {
+        .collect()
+}
+
+pub(super) fn clean_hop_headers(headers: &mut http::HeaderMap) {
+    for name in field_names(headers, header::CONNECTION) {
         headers.remove(name);
     }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "transfer-encoding",
-        "upgrade",
-    ] {
+    for name in HOP_FIELDS {
         headers.remove(name);
     }
 }

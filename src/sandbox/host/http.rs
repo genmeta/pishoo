@@ -2,17 +2,17 @@
 use std::time::Duration;
 
 use ::http::{HeaderMap, HeaderValue, Request, header};
-use dhttp_identity::{
-    certificate::{CertificateSequence, OwnerHash},
-    identity::extract_dhttp_subject_key_identifier,
-    name::DhttpName,
-};
+use dhttp_identity::{certificate::OwnerHash, identity::extract_dhttp_subject_key_identifier};
 use http_body_util::{BodyExt, StreamBody};
 use tower::ServiceExt;
 use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiBody, WasiHttpHooks};
 
-use super::super::Outgoing;
+use super::{
+    super::Outgoing,
+    target::{Target, classify},
+};
 use crate::routes::signatures;
+use jade_waz::archive::Network;
 
 impl WasiHttpHooks for Outgoing {
     fn p2_outgoing_body_buffer_chunks(&mut self) -> usize {
@@ -39,48 +39,74 @@ impl WasiHttpHooks for Outgoing {
             > + Send,
     > {
         let resources = match self {
+            #[cfg(test)]
+            Self::Probe(probe) => return probe.send_request(request, options, response_done),
             Self::Granted {
                 endpoint,
                 profile,
                 api,
                 source,
+                invocation,
             } => Some((
                 endpoint.clone(),
                 profile.clone(),
                 api.clone(),
                 source.clone(),
+                invocation.clone(),
             )),
             Self::Denied => None,
         };
         Box::new(async move {
-            let (endpoint, profile, api, source) = resources.ok_or(HttpError::HttpRequestDenied)?;
+            let (endpoint, profile, api, source, invocation) =
+                resources.ok_or(HttpError::HttpRequestDenied)?;
             let config = options.unwrap_or_default();
             let local_name = endpoint.name().ok_or(HttpError::HttpRequestDenied)?;
-            if request.uri().scheme_str() != Some("https") {
-                return Err(HttpError::HttpRequestDenied);
-            }
-            let authority = request
-                .uri()
-                .authority()
-                .ok_or(HttpError::HttpRequestUriInvalid)?;
-            if authority.as_str().contains('@') {
-                return Err(HttpError::HttpRequestUriInvalid);
-            }
-            let host = if authority.host() == "~" {
-                local_name.to_owned()
-            } else {
-                authority.host().replace('~', DhttpName::SUFFIX)
+            let network = match source.as_deref() {
+                Some(lib) => &lib.release.network,
+                // Direct transport fixtures have no guest invocation.
+                #[cfg(test)]
+                None => &Network::Legacy,
+                #[cfg(not(test))]
+                None => return Err(HttpError::HttpRequestDenied),
             };
-            let target =
-                crate::identity::normalize_name(&host).ok_or(HttpError::HttpRequestUriInvalid)?;
-            let canonical = if let Some(sequence) = authority.port() {
-                let sequence = sequence
-                    .as_str()
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|n| CertificateSequence::try_from(n).ok())
-                    .ok_or(HttpError::HttpRequestUriInvalid)?;
-                if target == local_name {
+            if network != &Network::Legacy {
+                // Only the loaded, identity-bound release can use explicit addressing.
+                let bound = source
+                    .as_ref()
+                    .and_then(|lib| lib.network_source.as_ref())
+                    .ok_or(HttpError::HttpRequestDenied)?;
+                if !crate::package::network_enabled()
+                    || bound.profile.name() != local_name
+                    || profile
+                        .as_ref()
+                        .is_none_or(|p| p.path() != bound.profile.path())
+                    || invocation.as_ref().is_none_or(|ctx| {
+                        ctx.cancelled.is_cancelled() || ctx.identity.local.name != local_name
+                    })
+                {
+                    return Err(HttpError::HttpRequestDenied);
+                }
+            }
+            let (target, sequence, local_target) =
+                match classify(request.uri(), network, local_name)? {
+                    Target::Local(seq) => (local_name.to_owned(), seq, true),
+                    Target::Peer(name, seq) => (name, seq, false),
+                    Target::Http(origin) => {
+                        let lib = source.ok_or(HttpError::HttpRequestDenied)?;
+                        let context = invocation.ok_or(HttpError::HttpRequestDenied)?;
+                        let source = lib
+                            .network_source
+                            .as_ref()
+                            .ok_or(HttpError::HttpRequestDenied)?;
+                        return lib
+                            .runtime
+                            .network
+                            .outgoing(source, context, origin, request, config, response_done)
+                            .await;
+                    }
+                };
+            let canonical = if let Some(sequence) = sequence {
+                if local_target {
                     let local = endpoint
                         .local_authority()
                         .map_err(network_error)?
@@ -123,9 +149,7 @@ impl WasiHttpHooks for Outgoing {
                 .filter_map(|value| value.to_str().ok())
                 .any(crate::routes::accepts_events);
             request.extensions_mut().clear();
-            if target == local_name
-                && let Some(source) = source
-            {
+            if local_target && let Some(source) = source {
                 request.extensions_mut().insert(source);
             }
             let waiting = request
@@ -156,7 +180,7 @@ impl WasiHttpHooks for Outgoing {
             let request: Request<WasiBody> =
                 Request::from_parts(parts, StreamBody::new(Box::pin(frames)).boxed_unsync());
 
-            let (response, worker) = if target == local_name {
+            let (response, worker) = if local_target {
                 if let Some(expected) = expected {
                     let local = endpoint
                         .local_authority()

@@ -1,7 +1,9 @@
-//! v4 -> v5. The caller holds the identity lock and a single write transaction.
+//! v4 -> v5 -> v6. The caller holds the identity lock and a single write transaction.
 use super::{Connection, Error, Result};
 use crate::package;
 use rusqlite::Transaction;
+
+pub(super) const NETWORK_SCHEMA: &str = include_str!("../sql/migrations/v6_package_network.sql");
 
 fn invalid() -> Error {
     Error::InvalidConfig("unrecognized or inconsistent package schema".into())
@@ -44,25 +46,36 @@ fn migrate_pins_and_check_catalog(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn upgrade(db: &Transaction<'_>) -> Result<()> {
+fn check_source(db: &Connection, version: i64) -> Result<()> {
     let expected = Connection::open_in_memory()?;
     access_control::init_schema(&expected)?;
     expected.execute_batch(include_str!("../sql/identity.sql"))?;
-    expected.execute_batch(include_str!("../sql/migrations/v4_package.sql"))?;
+    let tables: &[&str] = match version {
+        4 => {
+            expected.execute_batch(include_str!("../sql/migrations/v4_package.sql"))?;
+            &["package", "package_dependency"]
+        }
+        5 => {
+            expected.execute_batch(include_str!("../sql/package.sql"))?;
+            &["package", "package_dependency", "package_release"]
+        }
+        _ => return Err(invalid()),
+    };
     // The caller owns a fresh connection with foreign keys enabled. Reject
     // unknown objects and references that could cascade when dropping v4.
     if objects(db)? != objects(&expected)?
-        || db
-            .prepare(
-                r#"SELECT 1 FROM sqlite_schema s, pragma_foreign_key_list(s.name) fk
+        || version == 4
+            && db
+                .prepare(
+                    r#"SELECT 1 FROM sqlite_schema s, pragma_foreign_key_list(s.name) fk
                WHERE s.type='table' AND s.name!='package_dependency'
                AND fk."table" IN ('package','package_dependency')"#,
-            )?
-            .exists([])?
+                )?
+                .exists([])?
     {
         return Err(invalid());
     }
-    for table in ["package", "package_dependency"] {
+    for table in tables {
         let ddl = |db: &Connection| {
             db.query_row(
                 "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
@@ -77,6 +90,10 @@ pub(super) fn upgrade(db: &Transaction<'_>) -> Result<()> {
             return Err(invalid());
         }
     }
+    Ok(())
+}
+
+fn split_releases(db: &Transaction<'_>) -> Result<()> {
     db.execute_batch(
         "ALTER TABLE package RENAME TO old_package;
          ALTER TABLE package_dependency RENAME TO old_dependency;",
@@ -105,7 +122,18 @@ pub(super) fn upgrade(db: &Transaction<'_>) -> Result<()> {
         }
     }
     db.execute_batch("DROP TABLE old_dependency; DROP TABLE old_package;")?;
-    migrate_pins_and_check_catalog(db)?;
+    Ok(())
+}
+
+pub(super) fn upgrade(db: &Transaction<'_>, version: i64) -> Result<()> {
+    check_source(db, version)?;
+    if version == 4 {
+        split_releases(db)?;
+    }
+    db.execute_batch(NETWORK_SCHEMA)?;
+    if version == 4 {
+        migrate_pins_and_check_catalog(db)?;
+    }
     if db.prepare("PRAGMA foreign_key_check")?.exists([])?
         || db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
     {
