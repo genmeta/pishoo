@@ -29,11 +29,9 @@ pub(crate) const INSPECT: &str = "/std/sys/network/inspect";
 pub(crate) const COMMIT: &str = "/std/sys/network/commit";
 
 fn network_request(request: &Request<Body>) -> bool {
-    request.method() == Method::POST
-        && matches!(
-            request.uri().path_and_query().map(|p| p.as_str()),
-            Some(INSPECT | COMMIT)
-        )
+    // Classify the raw path before normalization. A query must not select
+    // the generic signature profile and its much larger body reader.
+    request.method() == Method::POST && matches!(request.uri().path(), INSPECT | COMMIT)
 }
 
 fn oversized() -> Error {
@@ -494,6 +492,9 @@ pub(crate) async fn ingress(mut request: Request<Body>, next: Next) -> Response 
             },
             Ok(None) => (),
             Err(e) => return super::reject(e),
+        }
+        if request.uri().query().is_some() {
+            return super::reject(Error::Denied);
         }
     }
     request.headers_mut().remove("pishoo-member-history");

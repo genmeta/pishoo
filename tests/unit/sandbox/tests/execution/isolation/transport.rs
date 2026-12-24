@@ -167,6 +167,8 @@ fn repeat(headers: &HeaderMap) {
 mod http1;
 #[path = "transport/http2.rs"]
 mod http2;
+#[path = "transport/reconnect.rs"]
+mod reconnect;
 
 fn upload(permit: &Grant) -> (mpsc::Sender<Frame<Bytes>>, Request<WasiBody>) {
     let (tx, rx) = mpsc::channel(1);

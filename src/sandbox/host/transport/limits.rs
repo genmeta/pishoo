@@ -117,7 +117,7 @@ impl Exchange {
         self.write.send_replace(Some(Instant::now()));
     }
 
-    pub fn uploaded(&self) {
+    pub fn no_pending_write(&self) {
         self.write.send_replace(None);
     }
 
@@ -201,7 +201,7 @@ impl Exchange {
                 }
                 yield frame;
             }
-            exchange.uploaded();
+            exchange.no_pending_write();
         };
         Ok(Request::from_parts(
             parts,

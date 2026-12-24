@@ -8,6 +8,7 @@ use h2::{Reason, SendStream, client::SendRequest};
 use http::{Request, Response};
 use http_body::{Body, Frame};
 use http_body_util::{BodyExt, StreamBody};
+use tokio::sync::oneshot;
 use wasmtime_wasi_http::{Error, Result, WasiBody};
 
 #[cfg(test)]
@@ -15,13 +16,13 @@ use wasmtime_wasi_http::{Error, Result, WasiBody};
 pub struct Blocked(pub tokio::sync::mpsc::Sender<()>);
 
 async fn upload(
-    mut send: SendStream<Bytes>,
-    mut body: WasiBody,
-    exchange: Option<Arc<Exchange>>,
+    send: &mut SendStream<Bytes>,
+    body: &mut WasiBody,
+    exchange: Option<&Exchange>,
     #[cfg(test)] blocked: Option<Blocked>,
 ) -> Result<()> {
     let stopped = async {
-        match &exchange {
+        match exchange {
             Some(exchange) => exchange.stopped.cancelled().await,
             None => std::future::pending().await,
         }
@@ -45,11 +46,7 @@ async fn upload(
                 let _ = send.send_data(Bytes::new(), true);
                 return Ok(());
             }
-            Some(Ok(frame)) => frame,
-            Some(Err(error)) => {
-                send.send_reset(Reason::CANCEL);
-                return Err(error);
-            }
+            Some(frame) => frame?,
         };
         let mut data = match frame.into_data() {
             Ok(data) => data,
@@ -92,7 +89,7 @@ async fn upload(
                 n = capacity => n,
             };
             let Some(n) = capacity else {
-                if exchange.as_ref().is_some_and(|e| e.stopped.is_cancelled()) {
+                if exchange.is_some_and(|e| e.stopped.is_cancelled()) {
                     send.send_reset(Reason::CANCEL);
                 }
                 return Ok(());
@@ -103,8 +100,14 @@ async fn upload(
             {
                 return Ok(());
             }
-            if let Some(exchange) = &exchange {
-                exchange.progress();
+            if let Some(exchange) = exchange {
+                // A duplex guest may wait for the response before producing
+                // another DATA frame. Only outstanding bytes need a write timer.
+                if data.is_empty() {
+                    exchange.no_pending_write();
+                } else {
+                    exchange.progress();
+                }
             }
             #[cfg(test)]
             {
@@ -120,53 +123,56 @@ pub fn dispatch(
 ) -> Result<impl Future<Output = Result<Response<WasiBody>>> + Send + 'static> {
     #[cfg(test)]
     let blocked = request.extensions().get::<Blocked>().cloned();
-    let (mut parts, body) = request.into_parts();
+    let (mut parts, mut body) = request.into_parts();
     let exchange = parts.extensions.remove::<Arc<Exchange>>();
     let empty = body.is_end_stream();
-    let (response, send) = client
+    let (response, mut send) = client
         .send_request(Request::from_parts(parts, ()), empty)
         .map_err(|_| Error::HttpProtocolError)?;
-    let writer = (!empty).then(|| {
-        wasmtime_wasi::runtime::spawn(async move {
+    let mut writer = (!empty).then(|| {
+        let (failed, failure) = oneshot::channel();
+        let task = wasmtime_wasi::runtime::spawn(async move {
             let result = upload(
-                send,
-                body,
-                exchange.clone(),
+                &mut send,
+                &mut body,
+                exchange.as_deref(),
                 #[cfg(test)]
                 blocked,
             )
             .await;
             if let Some(exchange) = exchange {
-                exchange.uploaded();
+                exchange.no_pending_write();
             }
-            result
-        })
+            if let Err(error) = result {
+                // send_reset can wake the response reader on another worker
+                // before this task finishes dropping the request body.
+                let _ = failed.send(error);
+                send.send_reset(Reason::CANCEL);
+            }
+        });
+        (task, failure)
     });
     Ok(async move {
-        let response = match response.await {
-            Ok(response) => response,
-            Err(_) => {
-                if let Some(task) = writer
-                    && task.is_finished()
-                {
-                    task.await?;
-                }
-                return Err(Error::HttpProtocolError);
-            }
+        // Keep the upload handle through the response body. Never wait on a
+        // blocked writer or override a successfully received final response.
+        let mut stream_error = move |_| {
+            writer
+                .as_mut()
+                .and_then(|(_, failure)| failure.try_recv().ok())
+                .unwrap_or(Error::HttpProtocolError)
         };
+        let response = response.await.map_err(&mut stream_error)?;
         let (parts, mut recv) = response.into_parts();
         let frames = async_stream::try_stream! {
-            // Dropping the pending response or its body also drops the upload.
-            let _writer = writer;
             // Read h2 directly. Incoming treats NO_ERROR as EOF even if the
             // last DATA lacked END_STREAM. Keep the final status in either case.
             while let Some(item) = recv.data().await {
-                let bytes = item.map_err(|_| Error::HttpProtocolError)?;
+                let bytes = item.map_err(&mut stream_error)?;
                 recv.flow_control().release_capacity(bytes.len())
-                    .map_err(|_| Error::HttpProtocolError)?;
+                    .map_err(&mut stream_error)?;
                 yield Frame::data(bytes);
             }
-            if let Some(fields) = recv.trailers().await.map_err(|_| Error::HttpProtocolError)? {
+            if let Some(fields) = recv.trailers().await.map_err(stream_error)? {
                 yield Frame::trailers(fields);
             }
         };

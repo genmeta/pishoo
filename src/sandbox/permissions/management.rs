@@ -255,16 +255,40 @@ impl Source {
                 .registrations()
                 .filter(|r| r.name == self.package)
             {
-                let Network::V1 { domains } = row.network()? else {
+                // Only the selected release can authorize this operation.
+                // A quarantined sibling cannot attest a release, but must
+                // not prevent the Owner from reducing access.
+                let binding = match row.binding() {
+                    Ok(binding) => binding,
+                    Err(Error::InvalidConfig(_)) if clears_builds => continue,
+                    Err(Error::InvalidConfig(_)) => return Err(source_denied()),
+                    Err(error) => return Err(error),
+                };
+                let Network::V1 { domains } = &binding.network else {
                     continue;
                 };
-                let other = Release::of(&row.name, row.version.as_str(), &row.binding()?)?;
+                let other = Release::of(&row.name, row.version.as_str(), &binding)?;
                 if clears_builds
                     || (other.publisher_subject == release.publisher_subject
                         && domains.contains(domain))
                 {
                     add("build", &other.package_sha256)?;
                     affected.push(other);
+                }
+            }
+            if clears_builds {
+                // change_domain clears all supplemental allows, including
+                // those whose release metadata can no longer be verified.
+                // Bind every such decision and its policies to the review.
+                let mut stmt = db.prepare(
+                    "SELECT binding FROM package_network_rule
+                     WHERE package_name=?1 AND domain=?2 AND scope='build'
+                       AND effect='allow' ORDER BY binding",
+                )?;
+                for row in
+                    stmt.query_map(params![self.package, domain], |r| r.get::<_, String>(0))?
+                {
+                    add("build", &row?)?;
                 }
             }
         } else {

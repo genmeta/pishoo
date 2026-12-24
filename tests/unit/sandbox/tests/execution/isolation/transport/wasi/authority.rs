@@ -149,3 +149,134 @@ async fn local_service_cannot_borrow_a_managed_connection_from_another_invocatio
     .unwrap();
     host.released(0).await;
 }
+
+// Use the same locked import and connection pool as an Owner operation.
+// The TLS fixture already bound a dedicated CA for this policy.
+fn install_header(host: &HostTest, value: &[u8]) {
+    use crate::sandbox::permissions::management::Owner;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let owner = Owner {
+        name: host.profile.name().into(),
+        subject: OWNER.into(),
+    };
+    let inspect = json!({"name":"test","version":"1.0.0","package_sha256":BUILD,
+        "target":{"domain":"localhost"},"action":"replace_policies"});
+    let mut change = host
+        .sandbox
+        .manage_network(
+            &host.profile,
+            &owner,
+            false,
+            &serde_json::to_vec(&inspect).unwrap(),
+            None,
+        )
+        .unwrap();
+    change["policies"] = change["confirmation"]["current"][0]["policies"].clone();
+    let mut bytes = vec![3; 32];
+    bytes.extend_from_slice(
+        b"{\"policy\":0,\"purpose\":\"header\",\"header_name\":\"x-service-key\"}\n",
+    );
+    bytes.extend_from_slice(value);
+    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let path = host
+        .profile
+        .join(".network-secrets")
+        .join(format!("import-{hash}"));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap()
+        .write_all(&bytes)
+        .unwrap();
+    host.sandbox
+        .manage_network(
+            &host.profile,
+            &owner,
+            true,
+            &serde_json::to_vec(&change).unwrap(),
+            Some(&hash),
+        )
+        .unwrap();
+}
+
+async fn open_authenticated_stream(
+    host: &HostTest,
+    expected: &str,
+) -> (
+    WasiBody,
+    h2::SendStream<Bytes>,
+    wasmtime_wasi::runtime::AbortOnDropJoinHandle<()>,
+) {
+    let source = host
+        .sandbox
+        .lib(ID)
+        .unwrap()
+        .network_source
+        .as_ref()
+        .unwrap();
+    let permit = source
+        .authorize(
+            OWNER,
+            origin(&format!("https://localhost:{}/exchange", host.port)),
+            &Method::POST,
+            &"/exchange".parse().unwrap(),
+        )
+        .unwrap();
+    let client = host.sandbox.runtime.network.send(
+        &permit,
+        &Caller::Anonymous,
+        empty(&permit),
+        &crate::sandbox::host::dial::System,
+        RequestOptions::default(),
+    );
+    let server = async {
+        let mut conn = host.server().await;
+        let (request, mut respond) = conn.accept().await.unwrap().unwrap();
+        assert_eq!(request.headers()["x-service-key"], expected);
+        let mut send = respond.send_response(Response::new(()), false).unwrap();
+        send.send_data(Bytes::from_static(b"start"), false).unwrap();
+        let driver = wasmtime_wasi::runtime::spawn(async move {
+            assert!(
+                conn.accept().await.is_none_or(|r| r.is_err()),
+                "reused a rotated connection"
+            );
+        });
+        (send, driver)
+    };
+    let (response, (send, driver)) = tokio::join!(client, server);
+    let mut body = response.unwrap().into_body();
+    assert_eq!(
+        body.frame().await.unwrap().unwrap().into_data().unwrap(),
+        "start"
+    );
+    (body, send, driver)
+}
+
+#[tokio::test]
+async fn rotation_drains_prior_h2_streams_and_revoke_still_cancels_every_generation() {
+    let host = HostTest::new().await;
+    timeout(LIMIT, async {
+        install_header(&host, b"first");
+        let (first, mut tail, _first_driver) = open_authenticated_stream(&host, "first").await;
+        install_header(&host, b"second");
+        let (mut second, _second_tx, _second_driver) =
+            open_authenticated_stream(&host, "second").await;
+        tail.send_data(Bytes::from_static(b"end"), true).unwrap();
+        assert_eq!(first.collect().await.unwrap().to_bytes(), "end");
+        install_header(&host, b"third");
+        let (mut third, _third_tx, _third_driver) = open_authenticated_stream(&host, "third").await;
+        host.revoke();
+        for body in [&mut second, &mut third] {
+            assert!(matches!(
+                body.frame().await,
+                Some(Err(Error::HttpRequestDenied))
+            ));
+        }
+    })
+    .await
+    .unwrap();
+}

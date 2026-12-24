@@ -434,6 +434,24 @@ async fn owner_signatures_limits_and_replay() {
             .await
             .unwrap();
         assert_eq!(status, 413);
+        // A generic signature over the full URI used to select the 20 MiB
+        // verifier. Even an empty query is invalid and must not poll the body.
+        for suffix in ["?", "?x=1"] {
+            for tag in ["pishoo.request.v1", NETWORK_TAG] {
+                let mut query = signed(&format!("{path}{suffix}"), tag);
+                *query.body_mut() = AxumBody::from_stream(futures::stream::poll_fn(
+                    |_| -> std::task::Poll<Option<std::io::Result<Bytes>>> {
+                        panic!("network management query reached a body reader")
+                    },
+                ));
+                assert_eq!(owner(query).await.0, 403);
+            }
+        }
+        let mut oversized_query = signed(&format!("{path}?x"), "pishoo.request.v1");
+        oversized_query
+            .headers_mut()
+            .insert("content-length", "65537".parse().unwrap());
+        assert_eq!(owner(oversized_query).await.0, 413);
     }
     for alias in [
         "/std/sys/network/%69nspect",

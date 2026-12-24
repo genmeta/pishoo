@@ -269,13 +269,15 @@ pub(super) fn import(
 }
 
 impl Import {
+    /// Return the policy to drain only for a rotation of an existing purpose.
+    /// The management handler has already compared the full, unchanged scope.
     pub(in crate::sandbox::permissions) fn commit(
         self,
         tx: Transaction<'_>,
         source: &Source,
         host: &Host,
         subject: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<i64>> {
         let origin = Origin {
             host: host.clone(),
             scheme: Scheme::HTTPS,
@@ -292,9 +294,10 @@ impl Import {
             policy_id: self.policy_id,
         };
         let old = selection.read(&tx).map_err(material_error)?;
+        let rotation = old.has_purpose(&self.purpose);
         selection
             .change_locked(tx, &old, self.purpose, Some(&self.file[self.offset..]))
             .map_err(material_error)?;
-        Ok(())
+        Ok(rotation.then_some(self.policy_id))
     }
 }

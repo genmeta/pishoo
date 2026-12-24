@@ -8,7 +8,7 @@ use std::{
 
 use http::{Request, Response, StatusCode, uri::Scheme};
 use http_body_util::{BodyExt, StreamBody};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use wasmtime_wasi_http::{Error, RequestOptions, Result, WasiBody};
 
 use super::{
@@ -19,7 +19,7 @@ use super::{
 };
 use crate::sandbox::permissions::{Grant, Source};
 use Error::HttpRequestDenied as Denied;
-use connection::Connection;
+use connection::{Checkout, Connection};
 
 mod connection;
 mod fields;
@@ -83,6 +83,15 @@ pub(in crate::sandbox) struct Pool {
 }
 
 impl Pool {
+    /// Remove idle senders for this identity's rotated policy. Drivers of
+    /// active streams remain attached to the original revocation token.
+    pub(in crate::sandbox) fn retire_policy(&self, source: &Source, policy_id: i64) {
+        self.connections.lock().unwrap().retain(|connection| {
+            let key = &connection.key;
+            key.source.profile.path() != source.profile.path() || key.policy_id != Some(policy_id)
+        });
+    }
+
     fn take(&self, key: &Key) -> Option<Connection> {
         let mut pool = self.connections.lock().unwrap();
         // Remove stale credential snapshots. Dropping just the sender allows
@@ -124,22 +133,35 @@ impl Pool {
         let exchange = async {
             // Exclusive checkout until a stream has been assigned. An
             // interrupted DNS refresh cannot return its sender to the pool.
-            let mut connection = timeout(connect, async {
-                let (mut connection, reused) = match self.take(&key) {
-                    Some(connection) => (connection, true),
-                    None => (
-                        Connection::open(grant, caller, key, resolver, connect).await?,
-                        false,
-                    ),
+            let deadline = Instant::now()
+                .checked_add(connect)
+                .ok_or(Error::ConfigurationError)?;
+            let mut connection = timeout_at(deadline, async {
+                let candidates = if let Some(mut cached) = self.take(&key) {
+                    match cached.checkout(grant, resolver, deadline).await? {
+                        Checkout::Ready => return Ok(cached),
+                        Checkout::Redial(approved) => {
+                            // Drop only the stale sender. Existing HTTP/2
+                            // streams retain their driver until they drain.
+                            drop(cached);
+                            grant.recheck()?;
+                            approved
+                        }
+                    }
+                } else {
+                    None
                 };
-                connection.ready(grant, resolver, connect, reused).await?;
-                Ok::<_, Error>(connection)
+                Connection::open(grant, caller, key, resolver, deadline, candidates).await
             })
             .await
             .map_err(|_| Error::ConnectionTimeout)??;
-            let pending = connection.dispatch(grant, caller, request, framing)?;
-            // Reuse HTTP/2 immediately, without waiting for this response.
-            self.keep(connection);
+            let pending = {
+                let _lock = grant.recheck_for_dispatch()?;
+                let pending = connection.dispatch(grant, caller, request, framing)?;
+                // Rotation can evict this sender as soon as the lock drops.
+                self.keep(connection);
+                pending
+            };
             timeout(first, pending)
                 .await
                 .map_err(|_| Error::HttpResponseTimeout)?

@@ -84,6 +84,66 @@ fn selected_build_decisions_and_affected_set_are_rechecked_under_lock() {
     assert_eq!(f.count("rule"), 0);
 }
 
+#[test]
+fn a_quarantined_sibling_cannot_block_deny_or_revocation_or_hide_an_allow() {
+    let f = Fixture::new();
+    f.commit(&f.domain(OLD, "allow"));
+    f.commit(&f.domain(DEV, "allow"));
+    f.commit(&f.domain(EXTRA, "deny"));
+    let pending = get(f.source(OLD)).unwrap();
+    let dev = get(f.source(DEV)).unwrap();
+    let before = f.domain(OLD, "revoke");
+    // One unverifiable publisher release, one broken development release.
+    // The latter still owns an allow that the signed review must disclose.
+    f.db.execute_batch(
+        "PRAGMA ignore_check_constraints=ON;
+         UPDATE package_release SET signer_fp='bad' WHERE version='1.1.0';
+         UPDATE package_release SET component_sha256=NULL WHERE version='1.3.0';
+         PRAGMA ignore_check_constraints=OFF;",
+    )
+    .unwrap();
+    conflict(f.manage(true, &before, None));
+    assert!(!pending.cancelled.is_cancelled());
+    for version in [NEW, DEV] {
+        let body = json!({"name":"agent","version":version,"package_sha256":f.source(version).archive,
+                         "target":{"domain":"api.example"},"action":"revoke"});
+        assert_eq!(f.manage(false, &body, None).unwrap_err().status(), 403);
+    }
+    for action in ["allow", "replace_policies"] {
+        let body = json!({"name":"agent","version":OLD,"package_sha256":f.source(OLD).archive,
+                         "target":{"domain":"api.example"},"action":action});
+        assert_eq!(f.manage(false, &body, None).unwrap_err().status(), 403);
+    }
+    let revoke = f.domain(OLD, "revoke");
+    let c = &revoke["confirmation"];
+    assert_eq!(c["affected"].as_array().unwrap().len(), 2);
+    assert!(
+        c["current"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["scope"] == "build"
+                && d["binding"] == f.source(DEV).archive
+                && d["effect"] == "allow")
+    );
+    f.db.execute("INSERT INTO package_network_policy(package_name,scope,binding,domain,scheme,port,address_range)
+        VALUES('agent','build',?1,'api.example','https',8443,'public')", [&f.source(DEV).archive]).unwrap();
+    conflict(f.manage(true, &revoke, None));
+    assert!(!pending.cancelled.is_cancelled());
+    let result = f.commit(&f.domain(OLD, "revoke"));
+    assert_eq!(result["current"][0]["effect"], "undecided");
+    assert_eq!(f.count("policy"), 0);
+    assert_eq!(f.count("rule"), 1); // independent build deny
+    assert!(pending.cancelled.is_cancelled() && dev.cancelled.is_cancelled());
+    assert!(matches!(get(f.source(OLD)), Err(Denial::Missing)));
+    let result = f.commit(&f.domain(OLD, "deny"));
+    assert_eq!(result["current"][0]["effect"], "deny");
+    assert!(matches!(
+        get(f.source(OLD)),
+        Err(Denial::Error(HttpError::HttpRequestDenied))
+    ));
+}
+
 fn policy() -> Value {
     json!({"scheme":"https","port":8443,"address_range":"10.0.0.0/8","http2_only":true,
            "method":"POST","path_prefix":"/exchange","limits":{"max_concurrent":2},"materials":[]})
