@@ -80,9 +80,9 @@ impl WasiHttpHooks for Outgoing {
                     || profile
                         .as_ref()
                         .is_none_or(|p| p.path() != bound.profile.path())
-                    || invocation.as_ref().is_none_or(|ctx| {
-                        ctx.cancelled.is_cancelled() || ctx.identity.local.name != local_name
-                    })
+                    || invocation
+                        .as_ref()
+                        .is_none_or(|ctx| ctx.cancelled.is_cancelled())
                 {
                     return Err(HttpError::HttpRequestDenied);
                 }

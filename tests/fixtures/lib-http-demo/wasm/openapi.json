@@ -1,0 +1,23 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "HTTP Demo",
+    "version": "0.1.0",
+    "description": "Fetch the Baidu homepage over HTTPS and count response bytes",
+    "license": { "name": "Apache-2.0" }
+  },
+  "paths": {
+    "/fetch": {
+      "get": {
+        "operationId": "fetch",
+        "summary": "Fetch https://www.baidu.com/ once",
+        "responses": {
+          "200": { "description": "Upstream status and body size" },
+          "403": { "description": "Host denied the request or the upstream returned 403" },
+          "502": { "description": "Transport, body or size error" },
+          "default": { "description": "Other upstream HTTP status" }
+        }
+      }
+    }
+  }
+}

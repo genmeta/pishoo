@@ -17,8 +17,9 @@ async fn accept_h2(
 
 #[tokio::test]
 async fn tls_duplex_keeps_upload_open_and_delivers_trailers() {
-    let (_dir, permit, listener) = setup("https").await;
-    let tls = tls(&permit, HOST, b"h2");
+    let (_dir, permit, listener) = setup().await;
+    let pool = Pool::default();
+    let tls = tls(&pool, &listener, HOST, b"h2");
     let upstream = async {
         let mut server = accept_h2(&listener, &tls).await;
         let (mut request, mut respond) = server.accept().await.unwrap().unwrap();
@@ -45,8 +46,7 @@ async fn tls_duplex_keeps_upload_open_and_delivers_trailers() {
     let client = async {
         let (tx, req) = upload(&permit);
         tx.send(Frame::data(DATA)).await.unwrap();
-        let pool = Pool::default();
-        let dns = Dns::default();
+        let dns = Dns::new(&pool);
         let mut response = send(&pool, &permit, req, &dns).await.unwrap();
         assert_eq!(response.version(), Version::HTTP_2);
         let body = response.body_mut();
@@ -61,6 +61,7 @@ async fn tls_duplex_keeps_upload_open_and_delivers_trailers() {
         repeat(tail.trailers().unwrap());
         assert_eq!(tail.to_bytes(), DATA);
         tx.closed().await;
+        drop(pool);
     };
     timeout(LIMIT, async {
         tokio::join!(upstream, client);
@@ -71,16 +72,16 @@ async fn tls_duplex_keeps_upload_open_and_delivers_trailers() {
 
 #[tokio::test]
 async fn expired_dns_retires_sender_without_interrupting_redirect_body() {
-    let (_dir, permit, listener) = setup("https").await;
+    let (_dir, permit, listener) = setup().await;
     let redirect = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let location = format!("https://{}/other", redirect.local_addr().unwrap());
-    let tls = tls(&permit, HOST, b"h2");
-    bind(&permit, key(), b"test-placeholder");
+    let pool = Pool::default();
+    let tls = tls(&pool, &listener, HOST, b"h2");
     let (finish, checked) = oneshot::channel();
     let upstream = async {
         let mut server = accept_h2(&listener, &tls).await;
         let (request, mut respond) = server.accept().await.unwrap().unwrap();
-        assert_eq!(request.headers()["x-service-key"], "test-placeholder");
+        assert!(!request.headers().contains_key("x-service-key"));
         let response = Response::builder()
             .status(307)
             .header(header::LOCATION, &location)
@@ -99,10 +100,9 @@ async fn expired_dns_retires_sender_without_interrupting_redirect_body() {
         assert!(server.accept().await.is_none());
     };
     let client = async {
-        let pool = Pool::default();
         let dns = Dns {
             expire: true,
-            ..Default::default()
+            ..Dns::new(&pool)
         };
         let mut response = send(&pool, &permit, empty(&permit), &dns).await.unwrap();
         assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
@@ -118,7 +118,7 @@ async fn expired_dns_retires_sender_without_interrupting_redirect_body() {
                 .unwrap(),
             DATA
         );
-        let next = grant(&permit.source, "https", permit.origin.port);
+        let next = destination(&permit.source);
         assert!(matches!(
             send(&pool, &next, empty(&next), &dns).await,
             Err(Error::DnsError { .. })
@@ -129,6 +129,7 @@ async fn expired_dns_retires_sender_without_interrupting_redirect_body() {
             "end"
         );
         assert_eq!(dns.calls.load(Ordering::SeqCst), 2);
+        drop(pool);
     };
     timeout(LIMIT, async {
         tokio::select! {
@@ -142,47 +143,37 @@ async fn expired_dns_retires_sender_without_interrupting_redirect_body() {
 }
 
 #[tokio::test]
-async fn h2_reuses_a_connection_until_rotation_and_refuses_delegated_calls() {
-    let (_dir, permit, listener) = setup("https").await;
-    let tls = tls(&permit, HOST, b"h2");
-    let values = ["first-placeholder", "next-placeholder"];
+async fn h2_reuses_only_live_connections_and_preserves_guest_business_headers() {
+    let (_dir, permit, listener) = setup().await;
+    let pool = Pool::default();
+    let tls = tls(&pool, &listener, HOST, b"h2");
     let server = async {
-        for value in values {
-            let mut connection = accept_h2(&listener, &tls).await;
-            for _ in 0..2 {
-                let (req, mut tx) = connection.accept().await.unwrap().unwrap();
-                assert_eq!(req.headers()["x-service-key"], value);
-                tx.send_response(Response::new(()), true).unwrap();
-            }
-            assert!(
-                connection.accept().await.is_none(),
-                "old authenticated connection reused"
-            );
+        let mut connection = accept_h2(&listener, &tls).await;
+        for value in ["first", "second"] {
+            let (req, mut tx) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(req.headers()["authorization"], value);
+            assert_eq!(req.headers()["x-service-key"], value);
+            tx.send_response(Response::new(()), true).unwrap();
         }
+        assert!(connection.accept().await.is_none());
     };
-    let client = async {
-        let pool = Pool::default();
-        let dns = Dns::default();
-        for (index, value) in values.into_iter().enumerate() {
-            bind(&permit, key(), value.as_bytes());
-            for _ in 0..2 {
-                let next = grant(&permit.source, "https", permit.origin.port);
-                let response = send(&pool, &next, empty(&next), &dns).await.unwrap();
-                assert!(response.status().is_success());
-                response.into_body().collect().await.unwrap();
-                let blocked = pool
-                    .send(
-                        &next,
-                        &delegated_service(),
-                        empty(&next),
-                        &dns,
-                        Default::default(),
-                    )
-                    .await;
-                assert!(matches!(blocked, Err(Error::HttpRequestDenied)));
-            }
-            assert_eq!(dns.calls.load(Ordering::SeqCst), index + 1);
+    let client = async move {
+        let dns = Dns::new(&pool);
+        for value in ["first", "second"] {
+            let mut req = empty(&permit);
+            req.headers_mut()
+                .insert("authorization", value.parse().unwrap());
+            req.headers_mut()
+                .insert("x-service-key", value.parse().unwrap());
+            send(&pool, &permit, req, &dns)
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap();
         }
+        assert_eq!(dns.calls.load(Ordering::SeqCst), 1);
     };
     timeout(LIMIT, async {
         tokio::join!(server, client);
@@ -193,12 +184,11 @@ async fn h2_reuses_a_connection_until_rotation_and_refuses_delegated_calls() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forbidden_announcement_never_dials_and_late_trailers_abort_the_stream() {
-    let (_dir, permit, listener) = setup("https").await;
-    let tls = tls(&permit, HOST, b"h2");
-    bind(&permit, key(), b"test-placeholder");
+    let (_dir, permit, listener) = setup().await;
     let pool = Pool::default();
-    let dns = Dns::default();
-    let fields = ["pishoo-operation-proof", "x_service_key"];
+    let tls = tls(&pool, &listener, HOST, b"h2");
+    let dns = Dns::new(&pool);
+    let fields = ["pishoo-operation-proof", "pishoo_sign_request"];
     for name in fields {
         let mut req = empty(&permit);
         req.headers_mut()
@@ -277,9 +267,9 @@ async fn forbidden_announcement_never_dials_and_late_trailers_abort_the_stream()
 
 #[tokio::test]
 async fn late_forbidden_trailer_reports_denial_on_an_already_delivered_response() {
-    let (_dir, permit, listener) = setup("https").await;
-    let tls = tls(&permit, HOST, b"h2");
+    let (_dir, permit, listener) = setup().await;
     let pool = Pool::default();
+    let tls = tls(&pool, &listener, HOST, b"h2");
     let server = async {
         let mut conn = accept_h2(&listener, &tls).await;
         let (mut req, mut respond) = conn.accept().await.unwrap().unwrap();
@@ -299,7 +289,7 @@ async fn late_forbidden_trailer_reports_denial_on_an_already_delivered_response(
     let client = async {
         let (tx, req) = upload(&permit);
         tx.send(Frame::data(DATA)).await.unwrap();
-        let mut response = send(&pool, &permit, req, &Dns::default()).await.unwrap();
+        let mut response = send(&pool, &permit, req, &Dns::new(&pool)).await.unwrap();
         assert_eq!(response.status(), 200);
         let body = response.body_mut();
         assert_eq!(
@@ -322,9 +312,10 @@ async fn late_forbidden_trailer_reports_denial_on_an_already_delivered_response(
 }
 
 #[tokio::test]
-async fn revocation_stops_multiplexed_upload_and_pending_response() {
-    let (_dir, permit, listener) = setup("https").await;
-    let tls = tls(&permit, HOST, b"h2");
+async fn retirement_stops_multiplexed_upload_and_pending_response() {
+    let (_dir, permit, listener) = setup().await;
+    let pool = Pool::default();
+    let tls = tls(&pool, &listener, HOST, b"h2");
     let (started, pending) = oneshot::channel();
     let server = async {
         let mut server = accept_h2(&listener, &tls).await;
@@ -336,8 +327,7 @@ async fn revocation_stops_multiplexed_upload_and_pending_response() {
         assert!(!matches!(server.accept().await, Some(Ok(_))));
     };
     let client = async {
-        let pool = Pool::default();
-        let dns = Dns::default();
+        let dns = Dns::new(&pool);
         let (tx, req) = upload(&permit);
         let mut response = send(&pool, &permit, req, &dns).await.unwrap();
         assert_eq!(
@@ -351,13 +341,13 @@ async fn revocation_stops_multiplexed_upload_and_pending_response() {
                 .unwrap(),
             DATA
         );
-        let revoke = async {
+        let retire = async {
             pending.await.unwrap();
-            // Same signal fired by the management transaction after COMMIT.
-            permit.cancelled.cancel();
+            // Same signal fired when the selected Lib retires.
+            permit.source.retired.cancel();
         };
         let ((), second, next) = tokio::join!(
-            revoke,
+            retire,
             send(&pool, &permit, empty(&permit), &dns),
             response.body_mut().frame()
         );

@@ -50,7 +50,6 @@ pub(crate) fn initialize_config(profile: &IdentityProfile) -> Result<()> {
             tx.commit()?;
         }
         finish_legacy_migration(profile, &root, database.parent().unwrap())?;
-        super::network_secrets::prune(profile);
         return Ok(());
     }
 

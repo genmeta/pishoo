@@ -356,5 +356,5 @@ async fn root_guest_error_and_cancellation_repair_actual_preopened_directory() {
     }
 }
 
-#[path = "isolation/materials.rs"]
-mod materials;
+#[path = "isolation/transport.rs"]
+mod transport;

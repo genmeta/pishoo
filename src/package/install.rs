@@ -222,7 +222,6 @@ fn commit(
     let mut next = stage.load(profile, sandbox, &definitions, compiled, &replaced)?;
     stage.publish(tx, &previous, &mut next, &replaced)?;
     sandbox.replace_packages(next);
-    crate::setup::network_secrets::prune(profile);
     Ok(())
 }
 
@@ -423,20 +422,7 @@ pub(super) fn remove_targets(
             next.remove(id);
             continue;
         };
-        // Build decisions and IP policies follow the removed release via FK.
-        // Publisher denies outlive declarations, but cannot outlive the last
-        // store release. Prune them before clearing package.author_subject.
         let store = after.highest_store(name);
-        tx.execute(
-            "DELETE FROM package_network_rule AS rule
-             WHERE package_name=?1 AND scope='publisher'
-               AND (?2 OR (effect='allow' AND NOT EXISTS (
-                 SELECT 1 FROM package_network_domain d JOIN package_release r
-                   ON r.name=d.package_name AND r.version=d.package_version
-                 WHERE d.package_name=?1 AND d.domain=rule.domain AND r.signer_fp IS NOT NULL
-               )))",
-            rusqlite::params![name, store.is_none()],
-        )?;
         // Keep the exact saved default if it survived. Only deleting that
         // store release explicitly selects a new highest store version.
         let available =
@@ -480,7 +466,6 @@ pub(super) fn remove_targets(
     })();
     result.map_err(|error| rollback(stage, moves, error))?;
     sandbox.replace_packages(next);
-    crate::setup::network_secrets::prune(profile);
     Ok(())
 }
 

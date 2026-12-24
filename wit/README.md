@@ -4,6 +4,10 @@ The SDK provides guest bindings for the `guest` world in `pishoo:host@1.0.0`.
 Build components for `wasm32-wasip2` and export the standard WASI HTTP incoming
 handler for HTTP services.
 
+For ordinary HTTPS, see [写一个能发 HTTP 请求的 Pishoo Lib](../docs/wasi-http-lib.md).
+The example uses standard WASI bindings on a temporary identity and sends
+a real HTTPS request to the declared domain www.baidu.com.
+
 - `identity::current()` returns one host-verified invocation context. Direct
   callers, delegates, local services and anonymous requests have distinct
   variants. Local services also carry the authenticated origin of their call.

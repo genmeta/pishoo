@@ -36,14 +36,15 @@ fn assert_legacy(db: &Connection, count: i64) {
         .unwrap(),
         count
     );
-    for table in ["domain", "rule", "policy", "material"] {
-        assert!(
-            !db.prepare(&format!("SELECT 1 FROM package_network_{table}"))
-                .unwrap()
-                .exists([])
-                .unwrap()
-        );
-    }
+    assert!(
+        !db.prepare("SELECT 1 FROM package_network_domain")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name LIKE 'package_network_%'", [], |row| row.get::<_, i64>(0)).unwrap(), 1
+    );
     assert!(
         !db.prepare("PRAGMA foreign_key_check")
             .unwrap()
@@ -114,7 +115,7 @@ fn v5_preserves_all_versions_and_only_migrates_on_activation() {
         assert_eq!(
             db.query_row(
                 "SELECT count(*) FROM package_release WHERE name='agent'
-                 AND package_sha256=printf('%064x',1) AND network_build_sha256 IS NULL",
+                 AND package_sha256=printf('%064x',1)",
                 [],
                 |row| row.get::<_, i64>(0),
             )
@@ -158,7 +159,7 @@ fn v5_failed_integrity_check_rolls_back_columns_tables_and_version() {
         !db.prepare(
             "SELECT 1 FROM sqlite_schema WHERE name LIKE 'package_network_%'
          UNION ALL SELECT 1 FROM pragma_table_xinfo('package_release')
-         WHERE name IN ('component_sha256','network_version','network_build_sha256')"
+         WHERE name IN ('component_sha256','network_version')"
         )
         .unwrap()
         .exists([])
@@ -236,7 +237,7 @@ fn explicit_empty_requires_a_lib_and_two_exact_text_digests() {
 }
 
 #[test]
-fn declarations_and_rules_require_canonical_ordinary_domains() {
+fn declarations_require_canonical_ordinary_domains() {
     let (_root, profile) = profile();
     initialize_config(&profile).unwrap();
     let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
@@ -251,209 +252,46 @@ fn declarations_and_rules_require_canonical_ordinary_domains() {
     .unwrap();
     let label = "a".repeat(63);
     let longest = format!("{label}.{label}.{label}.{}", "b".repeat(61));
-    for insert in [
-        "INSERT INTO package_network_domain VALUES('agent','1.0.0',?1)",
-        "INSERT INTO package_network_rule VALUES('agent','build',printf('%064x',1),?1,'allow')",
+    let insert = "INSERT INTO package_network_domain VALUES('agent','1.0.0',?1)";
+    for domain in [
+        "catalog",
+        "notdhttp.net",
+        "xn--bcher-kva.example",
+        "0x7f000001.example",
+        "api.0xhost",
+        &longest,
     ] {
-        for domain in [
-            "catalog",
-            "notdhttp.net",
-            "xn--bcher-kva.example",
-            "0x7f000001.example",
-            "api.0xhost",
-            &longest,
-        ] {
-            db.execute(insert, [domain]).unwrap();
-        }
-        for domain in [
-            "",
-            "dhttp.net",
-            "api.dhttp.net",
-            "a..b",
-            ".a",
-            "a.",
-            "-a",
-            "a-",
-            "a.-b",
-            "a-.b",
-            "API.example",
-            "a\0b",
-            "*.example",
-            "127.0.0.1",
-            "127.1",
-            "2130706433",
-            "0x7f000001",
-            "0x7f.0x1",
-            "api.012",
-            "api.0xabc",
-            &format!("a.{label}a.example"),
-            &format!("{longest}b"),
-        ] {
-            let error = db.execute(insert, [domain]).unwrap_err();
-            assert_eq!(
-                error.sqlite_error_code(),
-                Some(rusqlite::ErrorCode::ConstraintViolation),
-                "{insert}: {domain:?}: {error}"
-            );
-        }
+        db.execute(insert, [domain]).unwrap();
     }
-}
-
-#[test]
-fn build_bindings_require_an_explicit_release_and_end_on_removal() {
-    let (_root, profile) = profile();
-    initialize_config(&profile).unwrap();
-    let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute_batch(
-        "BEGIN;
-         INSERT INTO package(name,installed_at,default_version) VALUES('agent',1,'1.0.0');
-         INSERT INTO package_release(name,version,has_lib,has_app,installed_at,updated_at,
-           network_version,package_sha256,component_sha256)
-         VALUES('agent','1.0.0',1,0,1,2,0,printf('%064x',1),NULL),
-               ('agent','1.1.0',1,0,3,4,1,printf('%064x',2),printf('%064x',3));
-         COMMIT;",
-    )
-    .unwrap();
-    // A legacy digest and an unknown digest cannot anchor either kind of grant.
-    for key in [1, 4] {
-        rejected(
-            &db,
-            &format!(
-                "INSERT INTO package_network_rule
-                 VALUES('agent','build',printf('%064x',{key}),'api.example','allow')"
-            ),
-        );
-        rejected(
-            &db,
-            &format!(
-                "INSERT INTO package_network_policy(package_name,scope,binding,ip,scheme,port,address_range)
-                 VALUES('agent','build',printf('%064x',{key}),'::1','https',443,'::1')"
-            ),
+    for domain in [
+        "",
+        "dhttp.net",
+        "api.dhttp.net",
+        "a..b",
+        ".a",
+        "a.",
+        "-a",
+        "a-",
+        "a.-b",
+        "a-.b",
+        "API.example",
+        "a\0b",
+        "*.example",
+        "127.0.0.1",
+        "127.1",
+        "2130706433",
+        "0x7f000001",
+        "0x7f.0x1",
+        "api.012",
+        "api.0xabc",
+        &format!("a.{label}a.example"),
+        &format!("{longest}b"),
+    ] {
+        let error = db.execute(insert, [domain]).unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation),
+            "{insert}: {domain:?}: {error}"
         );
     }
-    db.execute_batch(
-        "INSERT INTO package_network_rule
-         VALUES('agent','build',printf('%064x',2),'api.example','allow');
-         INSERT INTO package_network_policy(id,package_name,scope,binding,domain,ip,scheme,port,address_range)
-         VALUES(1,'agent','build',printf('%064x',2),'api.example',NULL,'https',443,'10.0.0.0/8'),
-               (2,'agent','build',printf('%064x',2),NULL,'::1','https',443,'::1');
-         INSERT INTO package_network_material VALUES(1,'ca',NULL,printf('%064x',5),1),
-           (2,'ca',NULL,printf('%064x',6),1);",
-    )
-    .unwrap();
-    for statement in [
-        "UPDATE package_release SET package_sha256=printf('%064x',4) WHERE version='1.1.0'",
-        "UPDATE package_release SET network_version=0 WHERE version='1.1.0'",
-        "UPDATE package_release SET network_version=1,package_sha256=printf('%064x',2),
-           component_sha256=printf('%064x',3) WHERE version='1.0.0'",
-    ] {
-        rejected(&db, statement);
-    }
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM package_network_policy p JOIN package_network_material m
-             ON p.id=m.policy_id WHERE p.binding=printf('%064x',2)",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap(),
-        2
-    );
-    db.execute(
-        "DELETE FROM package_release WHERE name='agent' AND version='1.1.0'",
-        [],
-    )
-    .unwrap();
-    assert_legacy(&db, 1);
-}
-
-#[test]
-fn special_policy_and_material_belong_to_the_exact_allow_or_build_ip() {
-    let (_root, profile) = profile();
-    initialize_config(&profile).unwrap();
-    let db = open_config(&profile, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute_batch(
-        "BEGIN;
-         INSERT INTO package(name,author_subject,installed_at,default_version)
-         VALUES('agent',printf('%064x',1),1,'1.0.0');
-         INSERT INTO package_release(name,version,has_lib,has_app,installed_at,updated_at,
-           network_version,package_sha256,component_sha256,signer_fp)
-         VALUES('agent','1.0.0',1,0,1,2,1,printf('%064x',2),printf('%064x',3),printf('%064x',4)),
-               ('agent','1.1.0',1,0,1,2,1,printf('%064x',5),printf('%064x',6),NULL);
-         INSERT INTO package_network_domain VALUES('agent','1.0.0','api.example.com');
-         INSERT INTO package_network_rule VALUES('agent','publisher',printf('%064x',1),'api.example.com','allow'),
-           ('agent','build',printf('%064x',5),'api.example.com','deny');
-         INSERT INTO package_network_policy(id,package_name,scope,binding,domain,scheme,port,address_range,method,path_prefix)
-         VALUES(1,'agent','publisher',printf('%064x',1),'api.example.com','https',8443,'10.0.0.0/8','POST','/exchange'),
-               (2,'agent','publisher',printf('%064x',1),'api.example.com','https',8443,'10.0.0.0/8','GET','/status');
-         INSERT INTO package_network_policy(id,package_name,scope,binding,ip,scheme,port,address_range)
-         VALUES(3,'agent','build',printf('%064x',5),'::1','http',8080,'::1');
-         INSERT INTO package_network_material VALUES(1,'ca',NULL,printf('%064x',7),1),
-           (1,'mtls',NULL,printf('%064x',8),2),(1,'header','X-Token',printf('%064x',9),3);
-         COMMIT;"
-    ).unwrap();
-    for column in [
-        "connect_timeout_ms",
-        "first_byte_timeout_ms",
-        "read_idle_ms",
-        "write_idle_ms",
-        "max_request_bytes",
-        "max_response_bytes",
-        "max_concurrent",
-    ] {
-        let read = || {
-            db.query_row(
-                &format!("SELECT {column} FROM package_network_policy WHERE id=1"),
-                [],
-                |r| r.get::<_, Option<i64>>(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(read(), None);
-        let update =
-            |value: &str| format!("UPDATE package_network_policy SET {column}={value} WHERE id=1");
-        db.execute(&update("1"), []).unwrap();
-        for invalid in ["0", "-1", "1.5", "'invalid'"] {
-            rejected(&db, &update(invalid));
-        }
-        assert_eq!(read(), Some(1));
-        db.execute(&update("NULL"), []).unwrap();
-        assert_eq!(read(), None);
-    }
-    for sql in [
-        "INSERT INTO package_network_policy(package_name,scope,binding,ip,scheme,port,address_range,max_concurrent)
-         VALUES('agent','build',printf('%064x',5),'::1','http',8080,'::1',4)",
-        "UPDATE package SET author_subject=NULL WHERE name='agent'",
-        "UPDATE package_network_rule SET scope='publisher' WHERE scope='build'",
-        "UPDATE package_network_policy SET scope='build',binding=printf('%064x',5) WHERE id=1",
-        "UPDATE package_network_policy SET scope='publisher' WHERE id=3",
-        "UPDATE package_network_policy SET address_range='::/0' WHERE id=3",
-        "UPDATE package_network_policy SET port=65536 WHERE id=1",
-        "UPDATE package_network_policy SET scheme='http' WHERE id=1",
-        "UPDATE package_network_rule SET domain='127.0.0.1' WHERE scope='build'",
-        "INSERT INTO package_network_material VALUES(3,'ca',NULL,printf('%064x',10),1)",
-        "INSERT INTO package_network_material VALUES(1,'header','x-token',printf('%064x',11),1)",
-        "UPDATE package_network_material SET material_ref='not-an-opaque-id'",
-    ] {
-        rejected(&db, sql);
-    }
-    db.execute(
-        "DELETE FROM package_network_rule WHERE scope='publisher'",
-        [],
-    )
-    .unwrap();
-    assert!(
-        !db.prepare("SELECT 1 FROM package_network_material")
-            .unwrap()
-            .exists([])
-            .unwrap()
-    );
-    assert!(
-        db.prepare("SELECT 1 FROM package_network_policy WHERE id=3")
-            .unwrap()
-            .exists([])
-            .unwrap()
-    );
-    db.execute("DELETE FROM package", []).unwrap();
-    assert_legacy(&db, 0);
 }

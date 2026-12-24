@@ -90,6 +90,9 @@ entry points are the URLs in `[docs]`.
 
 ### Network declaration (Pishoo 0.9.5 and later)
 
+The [Rust walkthrough](docs/wasi-http-lib.md) pairs a source manifest with
+a working guest that sends a live HTTPS GET to www.baidu.com.
+
 The host accepts a top-level `[network]` table only in a
 WAZ v2 package with a backend. It requires `version = 1` and an explicit
 `domains` array with at most 100 entries. Each entry is an exact domain.
@@ -103,10 +106,11 @@ example, use `package.pishoo = ">=0.9.5"` in the Jade project. The host
 also checks that its running version satisfies the signed requirement.
 The original signed manifest bytes must be retained.
 
-Installation grants no network access. A direct Owner confirms each target
-in a trusted terminal. The default grant covers public HTTPS on port 443
-for the exact domain. Development and undeclared targets require separate
-build-specific grants. Package publication is controlled separately.
+Both development and signed releases use their own declarations immediately.
+The host allows ordinary requests only to the listed exact names over HTTPS on
+port 443 with public DNS results. Subdomains need their own entries. An empty
+list disables ordinary outbound traffic. To change the list, ship another build.
+The host does not follow redirects. Package publication is controlled separately.
 
 ## Shared database compatibility
 

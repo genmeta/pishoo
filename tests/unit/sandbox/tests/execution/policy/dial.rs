@@ -1,8 +1,8 @@
-//! The resolver is scripted. Only explicitly approved test loopback sockets
-//! are connected. Public and special-purpose IPs are compared in memory.
+//! Scripted DNS answers test public address filtering in memory. Only
+//! dedicated test-only loopback peers create actual sockets.
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -13,7 +13,7 @@ use tokio::{net::TcpListener, time::advance};
 use wasmtime_wasi_http::{Error, Result};
 
 use crate::sandbox::host::{
-    dial::{Answer, Checked, Policy, Resolver, System},
+    dial::{Answer, Checked, Resolver},
     target::{Origin, Target, classify},
 };
 
@@ -21,10 +21,6 @@ use crate::sandbox::host::{
 mod loopback;
 
 const LIMIT: Duration = Duration::from_secs(3);
-const DEFAULT: Policy = Policy::Default {
-    domain: "api.invalid",
-};
-
 fn origin(uri: &Uri) -> Origin {
     let mode = Network::V1 { domains: vec![] };
     let Target::Http(origin) = classify(uri, &mode, "alice.dhttp.net").unwrap() else {
@@ -33,24 +29,23 @@ fn origin(uri: &Uri) -> Origin {
     origin
 }
 
-fn check(url: &str, method: Method, policy: Option<Policy<'_>>) -> Result<Checked> {
+fn check(url: &str, method: Method, declared: &[String]) -> Result<Checked> {
     let uri: Uri = url.parse().unwrap();
-    Checked::new(origin(&uri), &method, uri.path_and_query().unwrap(), policy)
+    Checked::new(
+        origin(&uri),
+        &method,
+        uri.path_and_query().unwrap(),
+        declared,
+    )
 }
 
-fn restricted<'a>(target: &'a Origin, range: &'a str) -> Policy<'a> {
-    Policy::Restricted {
-        origin: target,
-        address_range: range,
-        method: Some("POST"),
-        path_prefix: Some("/exchange"),
-    }
-}
-
-fn approved(host: &str, port: u16, range: &str) -> Checked {
-    let url = format!("https://{host}:{port}/exchange?a=1&a=%2F");
-    let expected = origin(&url.parse().unwrap());
-    check(&url, Method::POST, Some(restricted(&expected, range))).unwrap()
+fn approved() -> Checked {
+    check(
+        "https://api.invalid/exchange?a=1&a=%2F",
+        Method::POST,
+        &["api.invalid".into()],
+    )
+    .unwrap()
 }
 
 struct Dns<F> {
@@ -79,86 +74,61 @@ fn answer(port: u16, ips: &[&str], ttl: Option<Duration>) -> Answer {
             .map(|ip| SocketAddr::new(ip.parse().unwrap(), port))
             .collect(),
         ttl,
+        test_peer: None,
     }
 }
 
-fn local_dns(ttl: Duration) -> impl Resolver {
-    dns(move |call, port| match call {
-        0 => Ok(answer(port, &["::ffff:127.0.0.1"], Some(ttl))),
-        1 => Err(io::ErrorKind::NotFound.into()),
-        _ => panic!("retired connection looked up again"),
+fn local_dns(address: SocketAddr, ttl: Duration) -> impl Resolver {
+    dns(move |call, port| {
+        assert_eq!(port, 443);
+        match call {
+            0 => Ok(Answer {
+                addresses: vec![],
+                ttl: Some(ttl),
+                test_peer: Some(address),
+            }),
+            1 => Err(io::ErrorKind::NotFound.into()),
+            _ => panic!("retired connection looked up again"),
+        }
     })
 }
 
 #[tokio::test]
-async fn denies_before_lookup_and_keeps_only_the_authorized_resource() {
-    let resolver = dns(|_, _| panic!("lookup before permission"));
+async fn denies_before_lookup_and_keeps_only_the_declared_resource() {
+    let resolver = dns(|_, _| panic!("lookup before declaration"));
     let url = "https://api.invalid/exchange";
-    let expected = origin(&url.parse().unwrap());
-    let policy = || Some(restricted(&expected, "public"));
-    for (url, method, grant) in [
-        (url, Method::POST, None),
-        (url, Method::GET, policy()),
-        ("https://api.invalid:8443/exchange", Method::POST, policy()),
-        ("https://sub.api.invalid/exchange", Method::POST, policy()),
-        ("https://api.invalid/exchange-admin", Method::POST, policy()),
-        (
-            "https://api.invalid/other?/exchange",
-            Method::POST,
-            policy(),
-        ),
-        ("http://api.invalid/exchange", Method::POST, Some(DEFAULT)),
-        ("https://api.invalid:8443/", Method::GET, Some(DEFAULT)),
-        ("https://sub.api.invalid/", Method::GET, Some(DEFAULT)),
-        ("https://127.0.0.1/", Method::GET, Some(DEFAULT)),
+    let domains = ["api.invalid".into()];
+    for (url, declared) in [
+        (url, &[][..]),
+        ("https://api.invalid:8443/exchange", &domains),
+        ("https://sub.api.invalid/exchange", &domains),
+        ("https://api.invalid.other/exchange", &domains),
+        ("http://api.invalid/exchange", &domains),
+        ("http://api.invalid:443/exchange", &domains),
+        ("https://127.0.0.1/", &domains),
+        ("https://8.8.8.8/", &domains),
+        ("https://[::ffff:8.8.8.8]/", &domains),
+        ("https://[2606:4700:4700::1111]/", &domains),
     ] {
-        let result = async { check(url, method, grant)?.connect(&resolver, LIMIT).await }.await;
+        let result = async {
+            check(url, Method::GET, declared)?
+                .connect(&resolver, LIMIT)
+                .await
+        }
+        .await;
         assert!(matches!(result, Err(Error::HttpRequestDenied)), "{url}");
     }
     assert!(matches!(
-        check(url, Method::CONNECT, policy()),
+        check(url, Method::CONNECT, &domains),
         Err(Error::HttpRequestMethodInvalid)
     ));
-    for suffix in [
-        "%",
-        "%2",
-        "%q0",
-        "%+A",
-        "%2f",
-        "%2Fadmin",
-        "%3F",
-        "%23",
-        "%5c",
-        "%5C",
-        "%00",
-        "%ff",
-        "../admin",
-        "..%3Bv=1/admin",
-        ".",
-        "file%2Etxt",
-        "%2e%2e",
-        ".%2e/admin",
-        "%252e%252e",
-        "%25%32%46",
-        "%25a%30",
-        "/other",
-        "a\\b",
-    ] {
-        assert!(
-            matches!(
-                check(&format!("{url}/{suffix}"), Method::POST, policy()),
-                Err(Error::HttpRequestUriInvalid)
-            ),
-            "{suffix}"
-        );
-    }
     let valid = check(
         "https://API.invalid.:443/%65xchange/%E4%B8%AD%20%40%25?a=1&a=%2F",
         Method::POST,
-        policy(),
+        &domains,
     )
     .unwrap();
-    assert_eq!(valid.path(), "/%65xchange/%E4%B8%AD%20%40%25");
+    assert_eq!(valid.uri().path(), "/%65xchange/%E4%B8%AD%20%40%25");
     assert_eq!(
         valid.uri(),
         "https://api.invalid/%65xchange/%E4%B8%AD%20%40%25?a=1&a=%2F"
@@ -167,9 +137,53 @@ async fn denies_before_lookup_and_keeps_only_the_authorized_resource() {
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn ordinary_paths_keep_rfc3986_segments_and_opaque_escapes() {
+    let domains = ["api.invalid".into()];
+    for resource in [
+        "/api/v4/projects/group%2Frepo/releases",
+        "/files/a%2Etxt",
+        "/files/100%2520off.txt",
+        "/%3f%23%5C%2f/%25%32%46/%ff",
+        "//other.invalid//item;v=1?raw=%2f&v=1&v=%3F",
+        "/./../%2e%2E/..;parameter/./",
+        "/-._~!$&'()*+,;=:@/AZaz09",
+    ] {
+        let checked = check(
+            &format!("https://api.invalid{resource}"),
+            Method::GET,
+            &domains,
+        )
+        .unwrap();
+        assert_eq!(checked.uri().authority().unwrap(), "api.invalid");
+        assert_eq!(checked.uri().path_and_query().unwrap().as_str(), resource);
+    }
+}
+
+#[test]
+fn ordinary_paths_reject_bad_escapes_controls_and_non_path_characters() {
+    let domains = ["api.invalid".into()];
+    for suffix in [
+        "%", "%2", "%q0", "%+A", "%0g", "%2%2f", "%00", "%09", "%0d%0A", "%1F", "%7f", "%C2%85",
+        "a\\b", "x[y]", "x|y", "{file}", "x^y", "é",
+    ] {
+        assert!(
+            matches!(
+                check(
+                    &format!("https://api.invalid/files/{suffix}"),
+                    Method::POST,
+                    &domains
+                ),
+                Err(Error::HttpRequestUriInvalid)
+            ),
+            "{suffix}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn filters_each_candidate_by_port_family_and_global_unicast() {
-    let request = check("https://api.invalid/", Method::GET, Some(DEFAULT)).unwrap();
+    let request = check("https://api.invalid/", Method::GET, &["api.invalid".into()]).unwrap();
     let mixed = dns(|_, port| {
         let mut result = answer(
             port,
@@ -232,112 +246,23 @@ async fn filters_each_candidate_by_port_family_and_global_unicast() {
 }
 
 #[tokio::test]
-async fn special_ranges_require_canonical_matching_cidrs_and_exact_loopback() {
-    let mixed = dns(|_, port| {
-        Ok(answer(
-            port,
-            &[
-                "8.8.8.8",
-                "10.16.0.1",
-                "::ffff:10.31.255.254",
-                "10.32.0.1",
-                "fd00:8::2",
-                "fd00:9::2",
-                "127.0.0.1",
-                "::1",
-                "fe80::1",
-                "169.254.1.1",
-            ],
-            None,
-        ))
-    });
-    for (range, allowed) in [
-        ("10.16.0.0/12", &["10.16.0.1", "10.31.255.254"][..]),
-        ("fd00:8::/32", &["fd00:8::2"]),
-        ("127.0.0.1", &["127.0.0.1"]),
-        ("::1", &["::1"]),
-    ] {
-        let request = approved("api.invalid", 8443, range);
-        let candidates = request.resolve(&mixed).await.unwrap();
-        assert_eq!(
-            candidates.sockets,
-            allowed
-                .iter()
-                .map(|v| SocketAddr::new(v.parse().unwrap(), 8443))
-                .collect::<Vec<_>>()
-        );
+async fn even_a_declared_localhost_cannot_reach_loopback() {
+    let checked = check("https://localhost/", Method::GET, &["localhost".into()]).unwrap();
+    struct Local;
+    impl Resolver for Local {
+        async fn lookup(&self, name: &str, port: u16) -> io::Result<Answer> {
+            assert_eq!(name, "localhost");
+            assert_eq!(port, 443);
+            Ok(answer(
+                port,
+                &["127.0.0.1", "::1", "::ffff:127.0.0.1"],
+                None,
+            ))
+        }
     }
-    for range in ["169.254.1.1", "fe80::1", "10.2.0.0/16"] {
-        let request = approved("api.invalid", 8443, range);
-        assert!(matches!(
-            request.resolve(&mixed).await,
-            Err(Error::DestinationIpProhibited)
-        ));
-    }
-    let url = "https://api.invalid/exchange";
-    let expected = origin(&url.parse().unwrap());
-    for range in [
-        "127.0.0.0/8",
-        "::1/128",
-        "10.2.0.1/16",
-        "10.0.0.0/33",
-        "fd00::/129",
-        "::ffff:127.0.0.1",
-        "10.0.0.0/08",
-        "private",
-        "",
-    ] {
-        assert!(
-            matches!(
-                check(url, Method::POST, Some(restricted(&expected, range))),
-                Err(Error::HttpRequestDenied)
-            ),
-            "{range}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn literals_require_an_independent_exact_policy_and_never_resolve() {
-    let url = "http://[::ffff:127.0.0.1]:8080/exchange";
-    let literal = origin(&url.parse().unwrap());
-    let named = origin(&"http://api.invalid:8080/".parse().unwrap());
-    for (expected, range) in [
-        (&literal, "public"),
-        (&literal, "127.0.0.2"),
-        (&literal, "0.0.0.0/0"),
-        (&named, "127.0.0.1"),
-    ] {
-        assert!(matches!(
-            check(url, Method::POST, Some(restricted(expected, range))),
-            Err(Error::HttpRequestDenied)
-        ));
-    }
-    let http = check(url, Method::POST, Some(restricted(&literal, "127.0.0.1"))).unwrap();
-    assert_eq!(http.uri(), "http://127.0.0.1:8080/exchange");
-    assert!(http.server_name().is_err());
-    let ipv6 = approved("[::1]", 8443, "::1");
-    assert_eq!(ipv6.uri().authority().unwrap(), "[::1]:8443");
-    assert_eq!(
-        ipv6.server_name().unwrap(),
-        rustls::pki_types::ServerName::from("::1".parse::<IpAddr>().unwrap())
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let direct = approved("127.0.0.1", addr.port(), "127.0.0.1");
-    let (socket, mut peer) = direct.connect(&System, LIMIT).await.unwrap();
-    assert_eq!(socket.peer_addr().unwrap(), addr);
-    let never = dns(|_, _| panic!("unexpected DNS"));
-    peer.recheck(&direct, addr, &never, LIMIT).await.unwrap();
     assert!(matches!(
-        peer.recheck(
-            &approved("api.invalid", addr.port(), "127.0.0.1"),
-            addr,
-            &never,
-            LIMIT
-        )
-        .await,
-        Err(Error::HttpRequestDenied)
+        checked.resolve(&Local).await,
+        Err(Error::DestinationIpProhibited)
     ));
 }
 
@@ -347,15 +272,18 @@ async fn reuse_does_not_extend_the_window_and_rebinding_retires_the_peer() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let resolver = dns(move |count, port| {
-            let ip = match count {
-                0 => "::ffff:127.0.0.1",
-                1 => "127.0.0.1",
-                2 => "10.0.0.2",
+            let ttl = ttl.map(Duration::from_secs);
+            match count {
+                0 | 1 => Ok(Answer {
+                    addresses: vec![],
+                    ttl,
+                    test_peer: Some(address),
+                }),
+                2 => Ok(answer(port, &["10.0.0.2"], ttl)),
                 _ => panic!("resurrected old peer"),
-            };
-            Ok(answer(port, &[ip], ttl.map(Duration::from_secs)))
+            }
         });
-        let request = approved("api.invalid", address.port(), "127.0.0.1");
+        let request = approved();
         let (socket, mut peer) = request.connect(&resolver, LIMIT).await.unwrap();
         assert_eq!(socket.peer_addr().unwrap(), address);
         tokio::time::pause();
@@ -386,9 +314,9 @@ async fn reuse_does_not_extend_the_window_and_rebinding_retires_the_peer() {
 async fn checks_the_actual_socket_on_every_use_and_fails_closed_on_dns_error() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let request = approved("api.invalid", address.port(), "127.0.0.1");
+    let request = approved();
     for mismatch in [false, true] {
-        let resolver = local_dns(Duration::ZERO);
+        let resolver = local_dns(address, Duration::ZERO);
         let (_socket, mut peer) = request.connect(&resolver, LIMIT).await.unwrap();
         if mismatch {
             let wrong = SocketAddr::new(address.ip(), 0);
@@ -419,9 +347,9 @@ async fn a_timed_out_or_cancelled_refresh_never_reopens_the_old_peer() {
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let request = approved("api.invalid", address.port(), "127.0.0.1");
+    let request = approved();
     for cancel in [true, false] {
-        let resolver = local_dns(Duration::ZERO);
+        let resolver = local_dns(address, Duration::ZERO);
         let (_socket, mut peer) = request.connect(&resolver, LIMIT).await.unwrap();
         let refresh = peer.recheck(&request, address, &Stalled, Duration::from_millis(10));
         if cancel {

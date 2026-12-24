@@ -363,8 +363,8 @@ async fn cold_start_isolates_an_explicit_release_without_a_signed_host_floor() {
         [format!("{:x}", Sha256::digest(&bytes))],
     ).unwrap(), 1);
     db.execute_batch(
-        "INSERT INTO package_network_rule
-           SELECT name,'build',package_sha256,'api.example','allow'
+        "INSERT INTO package_network_domain
+           SELECT name,version,'api.example'
            FROM package_release WHERE name='demo/hello';",
     )
     .unwrap();
@@ -389,7 +389,7 @@ async fn cold_start_isolates_an_explicit_release_without_a_signed_host_floor() {
     check(&server, get, 503).await;
     check(&server, upload(&owner, archive(&entry, "new")), 409).await;
     assert!(
-        db.prepare("SELECT 1 FROM package_network_rule WHERE package_name='demo/hello'")
+        db.prepare("SELECT 1 FROM package_network_domain WHERE package_name='demo/hello'")
             .unwrap()
             .exists([])
             .unwrap()
@@ -811,7 +811,7 @@ async fn coexist_rejects_incompatible_development_build_without_touching_the_vol
 }
 
 #[tokio::test]
-async fn uninstall_prunes_only_obsolete_publisher_rules_before_unbinding_the_author() {
+async fn uninstall_only_removes_declarations_of_the_deleted_version() {
     let (_root, server, owner) = fixture().await;
     store_notes(&server, "1.0.0", None).unwrap();
     store_notes(&server, "1.1.0", None).unwrap();
@@ -835,42 +835,13 @@ async fn uninstall_prunes_only_obsolete_publisher_rules_before_unbinding_the_aut
     tx.execute_batch(
         "INSERT INTO package_network_domain VALUES
            ('notes','1.0.0','old.example'),('notes','1.0.0','shared.example'),
-           ('notes','1.1.0','shared.example');
-         INSERT INTO package_network_rule
-           SELECT DISTINCT name,'publisher',author_subject,domain,'allow'
-           FROM package JOIN package_network_domain ON name=package_name WHERE name='notes';
-         INSERT INTO package_network_rule
-           SELECT name,'publisher',author_subject,'denied.example','deny'
-           FROM package WHERE name='notes';
-         INSERT INTO package_network_policy(package_name,scope,binding,domain,scheme,port,address_range)
-           SELECT package_name,scope,binding,domain,'https',443,'public'
-           FROM package_network_rule WHERE package_name='notes' AND effect='allow';",
+           ('notes','1.1.0','shared.example');",
     )
     .unwrap();
-    let store = crate::setup::network_secrets::Store::open(&server.profile, true).unwrap();
-    let pending = ["old.example", "shared.example"].map(|domain| {
-        let file = store.stage(domain.as_bytes(), b"test-only-token").unwrap();
-        let inserted = tx
-            .execute(
-                "INSERT INTO package_network_material(policy_id,purpose,header_name,material_ref,revision)
-                 SELECT id,'header','x-service-key',?1,1 FROM package_network_policy
-                 WHERE package_name='notes' AND domain=?2",
-                [file.id(), domain],
-            )
-            .unwrap();
-        assert_eq!(inserted, 1);
-        file
-    });
     tx.commit().unwrap();
-    let [old, shared] = pending.map(|file| {
-        let path = server.profile.join(".network-secrets").join(file.id());
-        file.commit();
-        assert!(path.is_file());
-        path
-    });
-    let rules = || {
+    let declarations = || {
         db.prepare(
-            "SELECT domain FROM package_network_rule WHERE package_name='notes' ORDER BY domain",
+            "SELECT domain FROM package_network_domain WHERE package_name='notes' ORDER BY domain",
         )
         .unwrap()
         .query_map([], |row| row.get::<_, String>(0))
@@ -887,7 +858,10 @@ async fn uninstall_prunes_only_obsolete_publisher_rules_before_unbinding_the_aut
             &json!({"packages":[{"id":"alice.dhttp.net/notes","version":version}]}).to_string(),
         )
     };
-    assert_eq!(rules(), ["denied.example", "old.example", "shared.example"]);
+    assert_eq!(
+        declarations(),
+        ["old.example", "shared.example", "shared.example"]
+    );
     for version in ["1.0.0", "1.1.0"] {
         let response = server
             .router
@@ -897,13 +871,10 @@ async fn uninstall_prunes_only_obsolete_publisher_rules_before_unbinding_the_aut
             .unwrap();
         assert_eq!(response.status(), 204);
         if version == "1.0.0" {
-            assert_eq!(rules(), ["denied.example", "shared.example"]);
-            assert!(!old.try_exists().unwrap());
-            assert!(shared.is_file());
+            assert_eq!(declarations(), ["shared.example"]);
         }
     }
-    assert!(rules().is_empty());
-    assert!(!shared.try_exists().unwrap());
+    assert!(declarations().is_empty());
     assert!(
         db.prepare("SELECT 1 FROM package WHERE name='notes' AND author_subject IS NULL AND default_version='1.2.0'")
             .unwrap()

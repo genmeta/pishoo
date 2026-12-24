@@ -9,7 +9,7 @@ use std::{
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use http::{HeaderValue, Request, Response, Version, header, uri::Scheme};
+use http::{HeaderValue, Request, Response, Version, header};
 use http_body::Body;
 use http_body_util::BodyExt;
 use hyper::client::conn::http1;
@@ -23,7 +23,7 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use wasmtime_wasi_http::{Error, Result, WasiBody};
 
-use super::{Caller, Grant, Key, credentials, dial, fields, http2};
+use super::{Destination, Key, dial, fields, http2};
 use Error::{HttpProtocolError as Invalid, HttpRequestDenied as Denied};
 
 type Pending = BoxFuture<'static, Result<Response<WasiBody>>>;
@@ -44,7 +44,7 @@ pub(super) struct Connection {
     pub key: Key,
     peer: dial::Peer,
     socket: Weak<Socket>,
-    revoked: CancellationToken,
+    retired: CancellationToken,
     sender: Sender,
     upload: Weak<super::limits::Exchange>,
 }
@@ -66,36 +66,36 @@ fn tls_error(error: io::Error) -> Error {
     }
 }
 
-fn drive(socket: Arc<Socket>, revoked: CancellationToken, protocol: impl Future + Send + 'static) {
+fn drive(socket: Arc<Socket>, retired: CancellationToken, protocol: impl Future + Send + 'static) {
     tokio::spawn(async move {
         tokio::select! {
             biased;
-            _ = revoked.cancelled() => (),
+            _ = retired.cancelled() => (),
             _ = protocol => (),
         }
         drop(socket);
     });
 }
 
-async fn http1<T>(io: T, socket: Arc<Socket>, revoked: CancellationToken) -> Result<Sender>
+async fn http1<T>(io: T, socket: Arc<Socket>, retired: CancellationToken) -> Result<Sender>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (sender, protocol) = http1::handshake(TokioIo::new(io)).await?;
-    drive(socket, revoked, protocol);
+    drive(socket, retired, protocol);
     Ok(Sender::Http1(sender))
 }
 
 impl Connection {
     pub(super) async fn open(
-        grant: &Grant,
-        caller: &Caller,
+        destination: &Destination,
         key: Key,
         resolver: &impl dial::Resolver,
         deadline: Instant,
         candidates: Option<dial::Candidates>,
+        config: Arc<rustls::ClientConfig>,
     ) -> Result<Self> {
-        let checked = &grant.checked;
+        let checked = &destination.checked;
         let (tcp, peer) = match candidates {
             Some(approved) => checked.connect_approved(approved, deadline).await?,
             None => {
@@ -111,50 +111,30 @@ impl Connection {
         let inspect = Arc::new(raw.try_clone().map_err(Error::Connect)?);
         let socket = Arc::downgrade(&inspect);
         let tcp = TcpStream::from_std(raw).map_err(Error::Connect)?;
-        let revoked = grant.cancelled.child_token();
-        grant.recheck()?;
-        let sender = if grant.origin.scheme == Scheme::HTTPS {
-            let name = checked.server_name()?;
-            let config = match (&key.material, grant.selection()) {
-                (Some(p), Some(selection)) => {
-                    let (expected, config) = p
-                        .tls_config(&selection, caller, checked.method(), checked.path())
-                        .map_err(|_| Denied)?;
-                    if expected != name {
-                        return Err(Denied);
-                    }
-                    config
-                }
-                (None, None) => credentials::system_tls().map_err(|_| Error::ConfigurationError)?,
-                _ => return Err(Denied),
-            };
-            let tls = TlsConnector::from(Arc::new(config))
-                .connect(name, tcp)
-                .await
-                .map_err(tls_error)?;
-            match tls.get_ref().1.alpn_protocol() {
-                Some(b"h2") => {
-                    let (sender, protocol) = h2::client::Builder::new()
-                        .enable_push(false)
-                        .handshake(tls)
-                        .await
-                        .map_err(|_| Invalid)?;
-                    drive(inspect, revoked.clone(), protocol);
-                    Sender::Http2(sender)
-                }
-                None | Some(b"http/1.1") if !grant.http2_only => {
-                    http1(tls, inspect, revoked.clone()).await?
-                }
-                _ => return Err(Error::TlsProtocolError),
+        let retired = destination.source.retired.child_token();
+        let name = checked.server_name()?;
+        let tls = TlsConnector::from(config)
+            .connect(name, tcp)
+            .await
+            .map_err(tls_error)?;
+        let sender = match tls.get_ref().1.alpn_protocol() {
+            Some(b"h2") => {
+                let (sender, protocol) = h2::client::Builder::new()
+                    .enable_push(false)
+                    .handshake(tls)
+                    .await
+                    .map_err(|_| Invalid)?;
+                drive(inspect, retired.clone(), protocol);
+                Sender::Http2(sender)
             }
-        } else {
-            http1(tcp, inspect, revoked.clone()).await?
+            None | Some(b"http/1.1") => http1(tls, inspect, retired.clone()).await?,
+            _ => return Err(Error::TlsProtocolError),
         };
         let mut connection = Self {
             key,
             peer,
             socket,
-            revoked,
+            retired,
             sender,
             upload: Weak::new(),
         };
@@ -163,7 +143,7 @@ impl Connection {
     }
 
     pub(super) fn alive(&self) -> bool {
-        !self.revoked.is_cancelled()
+        !self.retired.is_cancelled()
             && self.socket.strong_count() > 0
             && !matches!(&self.sender, Sender::Http1(sender) if sender.is_closed())
     }
@@ -210,9 +190,10 @@ impl Connection {
 
     pub(super) async fn checkout(
         &mut self,
-        grant: &Grant,
+        destination: &Destination,
         resolver: &impl dial::Resolver,
         deadline: Instant,
+        registration: &mut Option<crate::sandbox::network::Registration>,
     ) -> Result<Checkout> {
         if !self.still_ready().await? {
             return Ok(Checkout::Redial(None));
@@ -235,10 +216,14 @@ impl Connection {
             Err(error) => return Err(Error::Connect(error)),
         };
         drop(socket);
+        if self.peer.current(&destination.checked, actual)? {
+            return Ok(Checkout::Ready);
+        }
+        *registration = Some(destination.before_lookup().await?);
         let remaining = deadline.saturating_duration_since(Instant::now());
         match self
             .peer
-            .recheck(&grant.checked, actual, resolver, remaining)
+            .recheck(&destination.checked, actual, resolver, remaining)
             .await?
         {
             dial::Recheck::Current => Ok(Checkout::Ready),
@@ -251,35 +236,20 @@ impl Connection {
 
     pub(super) fn dispatch(
         &mut self,
-        grant: &Grant,
-        caller: &Caller,
-        mut request: Request<WasiBody>,
+        destination: &Destination,
+        request: Request<WasiBody>,
         framing: fields::Framing,
     ) -> Result<Pending> {
-        let checked = &grant.checked;
-        if let Some(p) = &self.key.material {
-            p.inject_after_tls(
-                &grant.selection().ok_or(Denied)?,
-                caller,
-                checked.method(),
-                checked.path(),
-                request.headers_mut(),
-            )
-            .map_err(|_| Denied)?;
-        }
-        if self.revoked.is_cancelled() || grant.cancelled.is_cancelled() {
+        let checked = &destination.checked;
+        if self.retired.is_cancelled() || destination.source.retired.is_cancelled() {
             return Err(Denied);
         }
-        let mut request = fields::checked_body(
-            request,
-            framing,
-            self.key.material.clone(),
-            matches!(self.sender, Sender::Http2(_)),
-        );
+        let mut request =
+            fields::checked_body(request, framing, matches!(self.sender, Sender::Http2(_)));
         if matches!(self.sender, Sender::Http1(_))
             && let Some(exchange) = request.extensions().get::<Arc<super::limits::Exchange>>()
         {
-            exchange.attach(self.revoked.clone())?;
+            exchange.attach(self.retired.clone())?;
             self.upload = Arc::downgrade(exchange);
             if !request.body().is_end_stream() {
                 exchange.progress();

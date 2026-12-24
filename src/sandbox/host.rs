@@ -1,12 +1,12 @@
 //! Host capabilities backed by authenticated invocation context.
 use super::StoreData;
 
-pub(super) mod credentials;
 pub(super) mod db;
 pub(super) mod dial;
 pub(super) mod files;
 mod http;
 pub(super) mod target;
+pub(super) mod tls;
 pub(super) mod transport;
 
 pub(super) mod bindings {

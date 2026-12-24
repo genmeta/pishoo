@@ -1,5 +1,10 @@
 # Development deployments
 
+For projects declaring `[network]`, see the [WASI HTTP Lib tutorial](wasi-http-lib.md).
+The current Jade build gate also applies when deploying directly from
+source. Use the isolated walkthrough to try your code. Deployment of an
+existing, compatible unsigned development WAZ uses `jade deploy --path`.
+
 Start Pishoo with the target identity listening. In a project, use `jade deploy`
 to build and install the application. With no arguments, the project author
 is the caller and target. For another target, use the commands below.
@@ -12,9 +17,12 @@ jade undeploy dev.alex.chen --id bob.lee
 The [Application deployment permission set](../README.md#deploy-a-development-build-directly)
 groups two independently authorized methods on `/std/sys/deploy`. Grant POST
 for installation and replacement, DELETE for removal, or both for the full set.
-The caller needs ordinary DHTTP credentials. Only grant these operations to a
-trusted developer. Reading pages, invoking APIs and managing signed packages
-require the corresponding permissions.
+The caller needs ordinary DHTTP credentials. Grant these operations only to
+trusted developers. A developer with POST access can change a Lib's declared
+domains by deploying a new build, even at the same development version.
+The Lib can immediately reach those exact domains over public HTTPS on port 443.
+Reading pages, invoking APIs and managing signed packages require the
+corresponding permissions.
 
 ## Installation
 

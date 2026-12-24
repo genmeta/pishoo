@@ -219,9 +219,41 @@ fn forward_target(
         if request.headers().contains_key(signatures::AS) {
             return Err(Error::Denied);
         }
-        crate::package::direct_owner(endpoint, request)?;
+        require_direct_owner(endpoint, request)?;
     }
     Ok((uri, authority))
+}
+
+fn require_direct_owner(endpoint: &dhttp::Endpoint, request: &Request<AxumBody>) -> Result<()> {
+    if request
+        .extensions()
+        .get::<std::sync::Arc<crate::sandbox::Lib>>()
+        .is_some()
+        || request
+            .extensions()
+            .get::<signatures::Verified>()
+            .is_some_and(|v| !v.0["represented"].is_null() || !v.0["appointment_id"].is_null())
+    {
+        return Err(Error::Denied);
+    }
+    let handshake = request
+        .extensions()
+        .get::<dhttp::HandshakeSummary>()
+        .ok_or(Error::Denied)?;
+    let local = handshake.local.as_ref().ok_or(Error::Denied)?;
+    let remote = handshake.remote.as_ref().ok_or(Error::Denied)?;
+    super::require_owner(endpoint, request.extensions().get())?;
+    let subject = agents::subject(local)?;
+    let peer =
+        dhttp_identity::identity::extract_dhttp_subject_key_identifier(remote.certificates())
+            .map_err(|_| Error::Denied)?;
+    if remote.name() != local.name()
+        || peer.owner_hash().as_str() != subject
+        || endpoint.name() != Some(local.name())
+    {
+        return Err(Error::Denied);
+    }
+    Ok(())
 }
 
 fn outbound_uri(uri: &Uri) -> Result<(Uri, String)> {

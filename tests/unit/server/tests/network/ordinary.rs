@@ -1,8 +1,9 @@
-//! Isolated standard-WASI application and direct Owner management acceptance.
+//! Run an installed WASI HTTP component through the real router and TLS stack.
 use super::*;
-use crate::routes::signatures::{COMMIT, INSPECT, NETWORK_TAG, terminal};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const ID: &str = "publisher.dhttp.net/agent";
@@ -54,33 +55,9 @@ impl Caller {
         self.json(server, Request::get(path).body(AxumBody::empty()).unwrap())
             .await
     }
-    async fn post(&self, server: &Server, path: &str, input: &Value) -> Value {
-        self.json(
-            server,
-            terminal(
-                &self.local,
-                path,
-                NETWORK_TAG,
-                &serde_json::to_vec(input).unwrap(),
-                None,
-            ),
-        )
-        .await
-    }
-    async fn inspect(&self, server: &Server, version: &str, action: &str, domain: &str) -> Value {
-        let rows = self.get(server, DETAILS).await;
-        let entry = rows["versions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["version"] == version)
-            .unwrap();
-        let input = json!({"name":"agent","version":version,"package_sha256":entry["package_sha256"],"target":{"domain":domain},"action":action});
-        self.post(server, INSPECT, &input).await
-    }
-    async fn probe(&self, server: &Server, owner: bool, version: &str, port: u16) -> String {
+    async fn probe(&self, server: &Server, owner: bool, version: &str, target: &str) -> String {
         let request = Request::get(format!(
-            "https://alice.dhttp.net/agent/network?http://localhost:{port}/test"
+            "https://alice.dhttp.net/agent/network?{target}/test"
         ))
         .header("accept-version", format!("={version}"))
         .body(AxumBody::empty())
@@ -118,8 +95,8 @@ fn probe_files(version: &str, domains: Option<&[&str]>) -> BTreeMap<String, Vec<
     ])
 }
 
-fn install(server: &Server, version: &str) {
-    let files = probe_files(version, Some(&["localhost"]));
+fn install(server: &Server, version: &str, domain: &str) {
+    let files = probe_files(version, Some(&[domain]));
     let component = format!("{:x}", Sha256::digest(&files["wasm/agent.wasm"]));
     let bytes = crate::package::signed_by(
         files,
@@ -143,7 +120,13 @@ fn install(server: &Server, version: &str) {
     let db = crate::setup::open_config(&server.profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .unwrap();
     assert_eq!(
-        crate::package::network_binding(&db, ID, version).unwrap(),
+        crate::package::catalog(&db)
+            .unwrap()
+            .registrations()
+            .find(|r| r.id == ID && r.version.as_str() == version)
+            .unwrap()
+            .binding()
+            .unwrap(),
         lib.release
     );
     assert_eq!(
@@ -160,49 +143,86 @@ fn install(server: &Server, version: &str) {
     );
 }
 
-async fn cli(server: &Server, home: &std::path::Path, binary: std::ffi::OsString) {
-    let peer = qprotocol::Dock::global()
-        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
-        .unwrap();
-    let address = peer.socket().address();
-    let app = server.router.clone();
-    let _listener = server
-        .endpoint
-        .listen(
-            dhttp::Scope::Loopback.into(),
-            tower::service_fn(move |request: Request<Body>| {
-                let app = app.clone();
-                async move { app.oneshot(request.map(AxumBody::new)).await }
-            }),
+const API: &str = "https://api.example.com";
+const MODEL: &str = "https://model.example.com";
+
+struct Upstream {
+    address: std::net::SocketAddr,
+    ca: rustls::pki_types::CertificateDer<'static>,
+    accepted: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Upstream {
+    async fn start() -> Self {
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let issuer = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let leaf =
+            CertificateParams::new(vec!["api.example.com".into(), "model.example.com".into()])
+                .unwrap()
+                .signed_by(&key, &issuer)
+                .unwrap();
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
         )
         .unwrap();
-    println!(
-        "genmeta driver SHA-256={:x} udp={address}",
-        Sha256::digest(std::fs::read(&binary).unwrap())
-    );
-    let home = home.to_owned();
-    let result = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(binary)
-            .args([
-                "--exact",
-                "install::network::tests::loopback::n24_direct_owner",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("N24_HOME", home)
-            .env("N24_UDP", address.to_string())
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    let out = String::from_utf8_lossy(&result.stdout);
-    println!("{out}");
-    assert!(
-        result.status.success() && out.contains("1 passed"),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+        server.alpn_protocols.push(b"http/1.1".to_vec());
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = tcp.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut stream = acceptor.accept(socket).await.unwrap();
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    assert!(bytes.len() < 4096);
+                    bytes.push(stream.read_u8().await.unwrap());
+                }
+                assert!(bytes.starts_with(b"GET /test HTTP/1.1"));
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        Self {
+            address,
+            ca: issuer.der().clone(),
+            accepted,
+            task,
+        }
+    }
+
+    async fn load(&self, profile: IdentityProfile) -> Server {
+        let runtime = Arc::new(WasmRuntime::new().unwrap());
+        runtime.test_https_peer(self.address, self.ca.clone());
+        load_server(profile, runtime).await.unwrap()
+    }
+
+    fn hits(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
 }
 
 #[tokio::test]
@@ -212,36 +232,24 @@ async fn signed_waz_lifecycle() {
     dhttp::init().await.unwrap();
     let caller = Caller::new(root.path()).await;
     let profile = profile(root.path(), "alice");
-    let server = load_server(profile.clone(), Arc::new(WasmRuntime::new().unwrap()))
-        .await
-        .unwrap();
-    install(&server, "1.0.0");
-    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = tcp.local_addr().unwrap().port();
-    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let count = accepted.clone();
-    let task = tokio::spawn(async move {
-        while let Ok((mut socket, _)) = tcp.accept().await {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let mut bytes = vec![0; 4096];
-            let n = socket.read(&mut bytes).await.unwrap();
-            assert!(bytes[..n].starts_with(b"GET /test HTTP/1.1"));
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
-                .await
-                .unwrap();
-        }
-    });
-    let hits = || accepted.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(
-        caller.probe(&server, true, "1.0.0", port).await,
-        "HttpRequestDenied"
-    );
-    let before = caller.get(&server, DETAILS).await;
-    assert_eq!(
-        before["versions"][0]["network"]["owner"]["recent_denials"][0]["count"],
-        1
-    );
+    let upstream = Upstream::start().await;
+    let server = upstream.load(profile.clone()).await;
+    install(&server, "1.0.0", "api.example.com");
+    for target in [
+        MODEL,
+        "https://sub.api.example.com",
+        "http://api.example.com",
+        "https://api.example.com:8443",
+        "https://127.0.0.1",
+    ] {
+        assert_eq!(
+            caller.probe(&server, true, "1.0.0", target).await,
+            "HttpRequestDenied",
+            "{target}"
+        );
+    }
+    assert_eq!(upstream.hits(), 0);
+    assert_eq!(caller.probe(&server, true, "1.0.0", API).await, "200:ok");
     let subject =
         dhttp_identity::identity::extract_dhttp_subject_key_identifier(caller.peer.certificates())
             .unwrap();
@@ -265,8 +273,9 @@ async fn signed_waz_lifecycle() {
             .await
             .unwrap();
     }
+    assert_eq!(caller.probe(&server, false, "1.0.0", API).await, "200:ok");
     assert_eq!(
-        caller.probe(&server, false, "1.0.0", port).await,
+        caller.probe(&server, false, "1.0.0", MODEL).await,
         "HttpRequestDenied"
     );
     let (status, body) = caller
@@ -280,75 +289,41 @@ async fn signed_waz_lifecycle() {
     let guest: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         guest["versions"][0]["network"],
-        json!({"version":1,"domains":["localhost"]})
+        json!({"version":1,"domains":["api.example.com"]})
     );
-    assert_eq!(caller.get(&server, DETAILS).await, before);
-    assert_eq!(hits(), 0);
-    println!("Owner missing -> denied; visitor did not refresh hint or read decisions; TCP=0");
-    if let Some(binary) = std::env::var_os("N24_GENMETA") {
-        cli(&server, root.path(), binary).await;
-    } else {
-        let allow = caller.inspect(&server, "1.0.0", "allow", "localhost").await;
-        caller.post(&server, COMMIT, &allow).await;
-    }
-    let mut change = caller
-        .inspect(&server, "1.0.0", "replace_policies", "localhost")
-        .await;
-    assert_eq!(change["confirmation"]["current"][0]["effect"], "allow");
-    change["policies"] = json!([{"scheme":"http","port":port,"address_range":"127.0.0.1","method":"GET","path_prefix":"/test","http2_only":false,"materials":[]}]);
-    caller.post(&server, COMMIT, &change).await;
-    assert_eq!(hits(), 0);
-    assert_eq!(caller.probe(&server, true, "1.0.0", port).await, "200:ok");
-    assert_eq!(hits(), 1);
-    let stale = caller
-        .inspect(&server, "1.0.0", "revoke", "localhost")
-        .await;
-    install(&server, "1.1.0");
-    let (status, body) = caller
-        .send(
-            &server,
-            terminal(
-                &caller.local,
-                COMMIT,
-                NETWORK_TAG,
-                &serde_json::to_vec(&stale).unwrap(),
-                None,
-            ),
-            true,
-        )
-        .await;
-    assert_eq!(status, 409, "{body:?}");
     assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap()["error"],
-        "network_confirmation_stale"
+        caller.get(&server, DETAILS).await["versions"][0]["network"],
+        guest["versions"][0]["network"]
     );
-    assert_eq!(caller.probe(&server, true, "1.1.0", port).await, "200:ok");
-    println!("fresh request OK; upgrade inherited publisher approval; stale affected set -> 409");
+    install(&server, "1.1.0", "model.example.com");
+    assert_eq!(caller.probe(&server, true, "1.1.0", MODEL).await, "200:ok");
+    assert_eq!(
+        caller.probe(&server, true, "1.1.0", API).await,
+        "HttpRequestDenied"
+    );
     drop(server);
-    let server = load_server(profile.clone(), Arc::new(WasmRuntime::new().unwrap()))
-        .await
-        .unwrap();
+    let server = upstream.load(profile).await;
     assert!(server.sandbox.read().unwrap().no_failures());
-    assert_eq!(caller.probe(&server, true, "1.0.0", port).await, "200:ok");
-    assert_eq!(caller.probe(&server, true, "1.1.0", port).await, "200:ok");
+    assert_eq!(caller.probe(&server, true, "1.0.0", API).await, "200:ok");
+    assert_eq!(
+        caller.probe(&server, true, "1.0.0", MODEL).await,
+        "HttpRequestDenied"
+    );
+    assert_eq!(caller.probe(&server, true, "1.1.0", MODEL).await, "200:ok");
     let detail = caller.get(&server, DETAILS).await;
-    assert!(!detail.to_string().contains("127.0.0.1"));
+    assert_eq!(detail["default_version"], "1.1.0");
+    assert_eq!(
+        detail["versions"][0]["network"],
+        json!({"version":1,"domains":["model.example.com"]})
+    );
+    assert_eq!(
+        detail["versions"][1]["network"],
+        json!({"version":1,"domains":["api.example.com"]})
+    );
     if let Some(path) = std::env::var_os("N24_PK03") {
         std::fs::File::create_new(path)
             .map(|file| serde_json::to_writer_pretty(file, &detail).unwrap())
             .unwrap();
-    }
-    let revoke = caller
-        .inspect(&server, "1.1.0", "revoke", "localhost")
-        .await;
-    let receipt = caller.post(&server, COMMIT, &revoke).await;
-    assert_eq!(receipt["affected"].as_array().unwrap().len(), 2);
-    assert_eq!(receipt["current"][0]["effect"], "undecided");
-    for version in ["1.0.0", "1.1.0"] {
-        assert_eq!(
-            caller.probe(&server, true, version, port).await,
-            "HttpRequestDenied"
-        );
     }
     let request = Request::delete("/std/sys/pkg")
         .header("content-type", "application/json")
@@ -362,239 +337,26 @@ async fn signed_waz_lifecycle() {
         caller.get(&server, DETAILS).await["default_version"],
         "1.0.0"
     );
+
+    assert_eq!(caller.probe(&server, true, "1.0.0", API).await, "200:ok");
     assert_eq!(
-        caller.probe(&server, true, "1.0.0", port).await,
+        caller.probe(&server, true, "1.0.0", MODEL).await,
         "HttpRequestDenied"
     );
-    assert_eq!(hits(), 4);
-    task.abort();
-    println!("cold start both versions OK; revoked both; rollback 1.0.0 denied; total TCP=4");
-}
-
-#[tokio::test]
-#[ignore = "run alone with private TLS roots and a fresh Owner credential"]
-async fn owner_signatures_limits_and_replay() {
-    let root = tempfile::tempdir().unwrap();
-    let caller = Caller::new(root.path()).await;
-    let profile = profile(root.path(), "alice");
-    let server = load_server(profile.clone(), Arc::new(WasmRuntime::new().unwrap()))
-        .await
-        .unwrap();
-    install(&server, "1.0.0");
-    let row = &caller.get(&server, DETAILS).await["versions"][0];
-    let input=json!({"name":"agent","version":"1.0.0","package_sha256":row["package_sha256"],"target":{"domain":"localhost"},"action":"allow"}).to_string();
-    let signed = |path: &str, tag: &str| terminal(&caller.local, path, tag, input.as_bytes(), None);
-    let owner = |request| caller.send(&server, request, true);
-    for path in [INSPECT, COMMIT] {
-        let unsigned = Request::post(path)
-            .body(AxumBody::from(input.clone()))
-            .unwrap();
-        assert_eq!(owner(unsigned).await.0, 403);
-        for tag in ["pishoo.agent.v1", "pishoo.request.v1"] {
-            assert_eq!(owner(signed(path, tag)).await.0, 403);
-        }
-        for key in ["pishoo-sign-request", "pishoo-as"] {
-            let mut request = signed(path, NETWORK_TAG);
-            request.headers_mut().insert(key, "1".parse().unwrap());
-            assert_eq!(owner(request).await.0, 403);
-        }
-        assert_eq!(
-            caller
-                .send(&server, signed(path, NETWORK_TAG), false)
-                .await
-                .0,
-            403
-        );
-        let mut lib = signed(path, NETWORK_TAG);
-        lib.extensions_mut()
-            .insert(server.sandbox.read().unwrap().lib(ID).unwrap().clone());
-        assert_eq!(owner(lib).await.0, 403);
-        let mut tampered = signed(path, NETWORK_TAG);
-        *tampered.body_mut() = AxumBody::from("{}");
-        assert_eq!(owner(tampered).await.0, 403);
-        let mut large = signed(path, NETWORK_TAG);
-        large
-            .headers_mut()
-            .insert("content-length", "65537".parse().unwrap());
-        *large.body_mut() =
-            AxumBody::from_stream(futures::stream::pending::<std::io::Result<Bytes>>());
-        let (status, _) = tokio::time::timeout(Duration::from_secs(1), owner(large))
-            .await
-            .unwrap();
-        assert_eq!(status, 413);
-        let mut streamed = signed(path, NETWORK_TAG);
-        *streamed.body_mut() = AxumBody::from_stream(
-            futures::stream::iter([
-                Ok::<_, std::io::Error>(Bytes::from(vec![b' '; 65536])),
-                Ok(Bytes::from_static(b"x")),
-            ])
-            .chain(futures::stream::pending()),
-        );
-        let (status, _) = tokio::time::timeout(Duration::from_secs(1), owner(streamed))
-            .await
-            .unwrap();
-        assert_eq!(status, 413);
-        // A generic signature over the full URI used to select the 20 MiB
-        // verifier. Even an empty query is invalid and must not poll the body.
-        for suffix in ["?", "?x=1"] {
-            for tag in ["pishoo.request.v1", NETWORK_TAG] {
-                let mut query = signed(&format!("{path}{suffix}"), tag);
-                *query.body_mut() = AxumBody::from_stream(futures::stream::poll_fn(
-                    |_| -> std::task::Poll<Option<std::io::Result<Bytes>>> {
-                        panic!("network management query reached a body reader")
-                    },
-                ));
-                assert_eq!(owner(query).await.0, 403);
-            }
-        }
-        let mut oversized_query = signed(&format!("{path}?x"), "pishoo.request.v1");
-        oversized_query
-            .headers_mut()
-            .insert("content-length", "65537".parse().unwrap());
-        assert_eq!(owner(oversized_query).await.0, 413);
-    }
-    for alias in [
-        "/std/sys/network/%69nspect",
-        "/std/sys/network/inspect?x",
-        "/std/sys/network/inspect/",
-        "/std/sys/pkg",
-        "/std/forward/alice/std/sys/network/inspect",
-    ] {
-        assert_eq!(owner(signed(alias, NETWORK_TAG)).await.0, 403, "{alias}");
-    }
-    for bad in [
-        input.replace("\"localhost\"", "\"localhost\",\"domain\":\"localhost\""),
-        input.replace("\"agent\"", "\"agent\",\"extra\":true"),
-        input.replace("\"agent\"", "null"),
-        input.replace("\"localhost\"", "\"dhttp.net\""),
-        input.replace("\"localhost\"", "\"localhost\",\"ip\":\"::1\""),
-    ] {
-        assert_eq!(
-            owner(terminal(
-                &caller.local,
-                INSPECT,
-                NETWORK_TAG,
-                bad.as_bytes(),
-                None
-            ))
-            .await
-            .0,
-            400,
-            "{bad}"
-        );
-    }
-    let padded = input.clone() + &" ".repeat(65536 - input.len());
-    let inspection = caller
-        .json(
-            &server,
-            terminal(&caller.local, INSPECT, NETWORK_TAG, padded.as_bytes(), None),
-        )
-        .await;
-    let bytes = serde_json::to_vec(&inspection).unwrap();
-    let first = terminal(&caller.local, COMMIT, NETWORK_TAG, &bytes, None);
-    let (parts, body) = first.into_parts();
-    let replay = Request::from_parts(parts.clone(), AxumBody::from(bytes.clone()));
-    // Model an unanswered commit. Do not depend on its receipt to verify success.
-    drop(owner(Request::from_parts(parts, body)).await);
-    let readback = caller.inspect(&server, "1.0.0", "allow", "localhost").await;
-    assert_eq!(readback["confirmation"]["current"][0]["effect"], "allow");
-    assert_eq!(owner(replay).await.0, 403);
-    assert_eq!(
-        owner(terminal(&caller.local, COMMIT, NETWORK_TAG, &bytes, None))
-            .await
-            .0,
-        409
-    );
-    let mut stale = readback.clone();
-    stale["confirmation"]["release"]["package_sha256"] = "1".repeat(64).into();
-    assert_eq!(
-        owner(terminal(
-            &caller.local,
-            COMMIT,
-            NETWORK_TAG,
-            &serde_json::to_vec(&stale).unwrap(),
-            None
-        ))
-        .await
-        .0,
-        409
-    );
-    let mut change = caller
-        .inspect(&server, "1.0.0", "replace_policies", "localhost")
-        .await;
-    change["policies"] = json!([{"scheme":"https","port":443,"address_range":"127.0.0.1","http2_only":false,"materials":[]}]);
-    caller.post(&server, COMMIT, &change).await;
-    let mut request = caller
-        .inspect(&server, "1.0.0", "replace_policies", "localhost")
-        .await;
-    request["policies"] = request["confirmation"]["current"][0]["policies"].clone();
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let _store = crate::setup::network_secrets::Store::open(&profile, true).unwrap();
-    let mut file = vec![3; 32];
-    file.extend_from_slice(
-        br#"{"policy":0,"purpose":"header","header_name":"x-test-credential"}
-isolated-test-value"#,
-    );
-    let hash = format!("{:x}", Sha256::digest(&file));
-    let path = profile
-        .join(".network-secrets")
-        .join(format!("import-{hash}"));
-    std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .unwrap()
-        .write_all(&file)
-        .unwrap();
-    let sign = || {
-        terminal(
-            &caller.local,
-            COMMIT,
-            NETWORK_TAG,
-            &serde_json::to_vec(&request).unwrap(),
-            Some(&hash),
-        )
-    };
-    let mut unsigned = sign();
-    unsigned.headers_mut().remove("if-match");
-    assert_eq!(owner(unsigned).await.0, 403);
-    assert!(path.exists());
-    let receipt = caller.json(&server, sign()).await;
-    assert!(!path.exists());
-    assert_eq!(
-        receipt["current"][0]["policies"][0]["materials"][0]["revision"],
-        1
-    );
-    assert!(!receipt.to_string().contains("isolated-test-value"));
-    let view = caller.get(&server, DETAILS).await;
-    assert_eq!(
-        view["versions"][0]["network"]["owner"]["decisions"][0]["managed"]["managed_headers"],
-        true
-    );
-    for hidden in [
-        "x-test-credential",
-        "material_ref",
-        "isolated-test-value",
-        "127.0.0.1",
-    ] {
-        assert!(!view.to_string().contains(hidden));
-    }
-    println!("local import precondition required; stored revision 1; catalog redacted");
+    assert_eq!(upstream.hits(), 6);
     println!(
-        "direct Owner only, label separation and aliases, 65536 OK / 65537 -> 413, readback, replay -> 403, stale -> 409"
+        "Exact domains enforced on first call, visitor, upgrade, restart and rollback. HTTPS connections = 6"
     );
 }
 
 #[tokio::test]
 #[ignore = "run alone with private TLS roots and a temporary development release"]
-async fn deployment_rechecks_the_reviewed_archive_and_does_not_inherit_grants() {
+async fn development_replacement_uses_only_current_declarations() {
     let root = tempfile::tempdir().unwrap();
     let caller = Caller::new(root.path()).await;
     let profile = profile(root.path(), "alice");
-    let server = load_server(profile.clone(), Arc::new(WasmRuntime::new().unwrap()))
-        .await
-        .unwrap();
+    let upstream = Upstream::start().await;
+    let server = upstream.load(profile.clone()).await;
     let legacy = crate::package::signed_by(
         probe_files("0.9.0", None),
         &crate::package::tests::publisher("publisher.dhttp.net", 'a'),
@@ -606,9 +368,7 @@ async fn deployment_rechecks_the_reviewed_archive_and_does_not_inherit_grants() 
         &mut server.sandbox.write().unwrap(),
     )
     .unwrap();
-    install(&server, "1.0.0");
-    let grant = caller.inspect(&server, "1.0.0", "allow", "localhost").await;
-    caller.post(&server, COMMIT, &grant).await;
+    install(&server, "1.0.0", "api.example.com");
     let subject =
         dhttp_identity::identity::extract_dhttp_subject_key_identifier(caller.peer.certificates())
             .unwrap();
@@ -631,7 +391,8 @@ async fn deployment_rechecks_the_reviewed_archive_and_does_not_inherit_grants() 
         .await
         .unwrap();
     let a = jade_waz::archive::write_v2(&probe_files("1.2.0", Some(&[]))).unwrap();
-    let b = jade_waz::archive::write_v2(&probe_files("1.2.0", Some(&["other.example"]))).unwrap();
+    let b =
+        jade_waz::archive::write_v2(&probe_files("1.2.0", Some(&["model.example.com"]))).unwrap();
     println!(
         "non-Owner deployment A={:x} B={:x}",
         Sha256::digest(&a),
@@ -649,52 +410,46 @@ async fn deployment_rechecks_the_reviewed_archive_and_does_not_inherit_grants() 
     };
     let (status, body) = deploy(&a).await;
     assert_eq!(status, 200, "{body:?}");
-    let dev = caller.inspect(&server, "1.2.0", "allow", "localhost").await;
-    assert_eq!(dev["confirmation"]["scope"], "build");
-    assert_eq!(dev["confirmation"]["current"][0]["effect"], "undecided");
-    let payload = serde_json::to_vec(&dev).unwrap();
-    let request = || terminal(&caller.local, COMMIT, NETWORK_TAG, &payload, None);
-    assert_eq!(caller.send(&server, request(), false).await.0, 403);
-    caller.post(&server, COMMIT, &dev).await;
-    let old = caller.inspect(&server, "1.2.0", "deny", "localhost").await;
-    assert_eq!(deploy(&b).await.0, 200);
-    let (status, body) = caller
-        .send(
-            &server,
-            terminal(
-                &caller.local,
-                COMMIT,
-                NETWORK_TAG,
-                &serde_json::to_vec(&old).unwrap(),
-                None,
-            ),
-            true,
-        )
-        .await;
-    assert_eq!(status, 409, "{body:?}");
     assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap()["error"],
-        "network_confirmation_stale"
+        caller.probe(&server, true, "1.2.0", API).await,
+        "HttpRequestDenied"
     );
+    assert_eq!(
+        caller.probe(&server, true, "1.2.0", MODEL).await,
+        "HttpRequestDenied"
+    );
+    assert_eq!(deploy(&b).await.0, 200);
+    assert_eq!(
+        caller.probe(&server, true, "1.2.0", API).await,
+        "HttpRequestDenied"
+    );
+    assert_eq!(caller.probe(&server, true, "1.2.0", MODEL).await, "200:ok");
     assert_eq!(deploy(&a).await.0, 200);
+    assert_eq!(
+        caller.probe(&server, true, "1.2.0", MODEL).await,
+        "HttpRequestDenied"
+    );
     drop(server);
-    let server = load_server(profile, Arc::new(WasmRuntime::new().unwrap()))
-        .await
-        .unwrap();
+    let server = upstream.load(profile).await;
     assert!(server.sandbox.read().unwrap().no_failures());
     let details = caller.get(&server, DETAILS).await;
     let versions = &details["versions"];
-    assert_eq!(versions[0]["network"]["domains"], json!([]));
-    assert_eq!(versions[0]["network"]["owner"]["channel"], "development");
-    assert_eq!(versions[0]["network"]["owner"]["decisions"], json!([]));
+    assert_eq!(versions[0]["network"], json!({"version":1,"domains":[]}));
     assert_eq!(
-        versions[1]["network"]["owner"]["decisions"][0]["effect"],
-        "allow"
+        versions[1]["network"],
+        json!({"version":1,"domains":["api.example.com"]})
     );
     assert_eq!(versions[2]["network"], json!({"version":0}));
-    let dev = caller.inspect(&server, "1.2.0", "allow", "localhost").await;
-    assert_eq!(dev["confirmation"]["current"][0]["effect"], "undecided");
+    assert_eq!(
+        caller.probe(&server, true, "1.2.0", MODEL).await,
+        "HttpRequestDenied"
+    );
+    assert_eq!(caller.probe(&server, true, "1.0.0", API).await, "200:ok");
+    assert_eq!(upstream.hits(), 2);
     println!(
-        "non-Owner deployed but cannot approve; same-version A->B stale 409; B->A cold load undecided; legacy, explicit empty and publisher modes distinct"
+        "Development [] -> model.example.com -> [] and cold load OK. Store and legacy versions kept separate"
     );
 }
+
+#[path = "ordinary/tutorial.rs"]
+mod tutorial;

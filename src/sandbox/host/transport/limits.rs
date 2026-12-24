@@ -17,11 +17,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use wasmtime_wasi_http::{Error, RequestOptions, Result, WasiBody};
 
-use super::{Caller, Grant, Origin, Pool, Source, dial, fields, limit};
-use crate::sandbox::{
-    HttpInvocation,
-    permissions::{Denial, Host, MAX_LIMITS},
-};
+use super::{Destination, Origin, Pool, Source, limit};
+use crate::sandbox::HttpInvocation;
 use Error::HttpRequestDenied as Denied;
 
 type Completion = Box<dyn Future<Output = Result<()>> + Send>;
@@ -32,9 +29,29 @@ struct Target {
     subject: String,
     package: String,
     origin: Origin,
-    // Includes the publisher/build scope and binding. Multiple releases
-    // sharing the same publisher policy share its concurrency limit.
-    policy: Vec<u8>,
+}
+
+// These bounds apply to every release. A guest can only shorten timeouts.
+pub(in crate::sandbox) struct Limits {
+    pub first_byte: Duration,
+    pub read_idle: Duration,
+    pub write_idle: Duration,
+    pub max_request: u64,
+    pub max_response: u64,
+    pub max_concurrent: i64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            first_byte: Duration::from_secs(30),
+            read_idle: Duration::from_secs(30),
+            write_idle: Duration::from_secs(30),
+            max_request: 20 << 20,
+            max_response: 1 << 30,
+            max_concurrent: 16,
+        }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -71,25 +88,16 @@ pub(super) struct Exchange {
 }
 
 impl Slots {
-    fn reserve(&self, grant: &Grant) -> Result<Arc<Exchange>> {
-        if grant
-            .limits
-            .iter()
-            .zip(MAX_LIMITS)
-            .any(|(value, max)| value.is_some_and(|v| v < 1 || v > max))
-        {
-            return Err(Error::ConfigurationError);
-        }
+    fn reserve(&self, destination: &Destination, limits: &Limits) -> Result<Arc<Exchange>> {
         let target = Target {
-            identity: grant.source.profile.path().to_owned(),
-            subject: grant.subject.clone(),
-            package: grant.source.package.clone(),
-            origin: grant.origin.clone(),
-            policy: grant.policy_key().to_owned(),
+            identity: destination.source.profile.path().to_owned(),
+            subject: destination.subject.clone(),
+            package: destination.source.package.clone(),
+            origin: destination.origin.clone(),
         };
         let mut slots = self.0.lock().unwrap();
         let count = slots.entry(target.clone()).or_default();
-        if *count >= grant.limits[6].unwrap_or(16) {
+        if *count >= limits.max_concurrent {
             return Err(Error::ConnectionLimitReached);
         }
         *count += 1;
@@ -102,7 +110,7 @@ impl Slots {
             stopped: CancellationToken::new(),
             error: Mutex::new(None),
             write: watch::channel(None).0,
-            max_request: grant.limits[4].unwrap_or(20 << 20) as u64,
+            max_request: limits.max_request,
         }))
     }
 }
@@ -141,7 +149,7 @@ impl Exchange {
         self.error.lock().unwrap().take().unwrap_or(Denied)
     }
 
-    async fn watch(&self, cancel: &CancellationToken, revoked: &CancellationToken, idle: Duration) {
+    async fn watch(&self, cancel: &CancellationToken, retired: &CancellationToken, idle: Duration) {
         let mut writes = self.write.subscribe();
         loop {
             let deadline = (*writes.borrow_and_update()).map(|t| t + idle);
@@ -149,7 +157,7 @@ impl Exchange {
                 biased;
                 _ = self.stopped.cancelled() => return,
                 _ = cancel.cancelled() => break,
-                _ = revoked.cancelled() => break,
+                _ = retired.cancelled() => break,
                 _ = writes.changed() => (),
                 _ = async {
                     match deadline {
@@ -216,62 +224,48 @@ impl Pool {
         source: &Arc<Source>,
         context: Arc<HttpInvocation>,
         origin: Origin,
-        mut request: Request<WasiBody>,
+        request: Request<WasiBody>,
         options: RequestOptions,
         done: Completion,
     ) -> Result<(Response<WasiBody>, Completion)> {
         let started = Instant::now();
-        let owner = &context.identity.local;
-        let caller = &context.identity.caller;
         let resource = request
             .uri()
             .path_and_query()
             .ok_or(Error::HttpRequestUriInvalid)?;
         let method = request.method().clone();
-        let channel = if source.publisher.is_some() {
-            "store"
-        } else {
-            "development"
-        };
-        let grant = match source.authorize(&owner.subject, origin.clone(), &method, resource) {
-            Ok(grant) => grant,
-            Err(denial) => {
-                if matches!(denial, Denial::Missing)
-                    && let Host::Domain(domain) = &origin.host
-                    && matches!(caller, Caller::Direct(actor)
-                        if owner.name == actor.name && owner.subject == actor.subject)
-                    && !context.cancelled.is_cancelled()
-                    && fields::framing(&mut request).is_ok()
-                {
-                    source.record_missing(domain);
-                }
-                tracing::debug!(identity = owner.name, package = source.package, version = source.version,
-                    channel, target = ?origin, %method, missing = matches!(denial, Denial::Missing),
-                    elapsed_ms = started.elapsed().as_millis(), "ordinary request denied before DNS");
-                return Err(denial.into());
-            }
-        };
-        let exchange = self.slots.reserve(&grant)?;
+        let channel = source.channel;
+        let destination = source.prepare(&context.subject, origin.clone(), &method, resource)
+            .inspect_err(|_| {
+                tracing::debug!(identity = source.profile.name(), package = source.package, version = source.version,
+                    channel, target = ?origin, %method, elapsed_ms = started.elapsed().as_millis(),
+                    "ordinary request rejected before DNS");
+            })?;
+        let exchange = self.slots.reserve(&destination, &self.limits)?;
         let guard = scopeguard::guard(exchange.clone(), |e| e.release(false));
         let idle = options.between_bytes_timeout;
-        let read = limit(grant.limits[2], idle, 30);
-        let write = limit(grant.limits[3], idle, 30);
-        let max = grant.limits[5].unwrap_or(1 << 30) as u64;
+        let read = limit(idle, self.limits.read_idle);
+        let write = limit(idle, self.limits.write_idle);
+        let max = self.limits.max_response;
         let request = exchange.bound_request(request)?;
+        #[cfg(test)]
+        let resolver = self;
+        #[cfg(not(test))]
+        let resolver = &super::dial::System;
         let response = tokio::select! {
             biased;
-            _ = exchange.watch(&context.cancelled, &grant.cancelled, write) => return Err(exchange.error()),
-            response = self.send(&grant, caller, request, &dial::System, options) => {
+            _ = exchange.watch(&context.cancelled, &destination.source.retired, write) => return Err(exchange.error()),
+            response = self.send(&destination, request, resolver, options) => {
                 if exchange.stopped.is_cancelled() { return Err(exchange.error()); }
                 response?
             }
         };
-        tracing::debug!(identity = owner.name, package = source.package, version = source.version,
+        tracing::debug!(identity = source.profile.name(), package = source.package, version = source.version,
             channel, target = ?origin, %method, status = response.status().as_u16(),
             elapsed_ms = started.elapsed().as_millis(), "ordinary response");
         let (parts, mut body) = response.into_parts();
         let cancelled = context.cancelled.clone();
-        let revoked = grant.cancelled.clone();
+        let retired = destination.source.retired.clone();
         let frames = async_stream::try_stream! {
             let exchange = guard;
             let mut left = max;
@@ -280,7 +274,7 @@ impl Pool {
                     biased;
                     _ = exchange.stopped.cancelled() => Some(Err(exchange.error())),
                     _ = cancelled.cancelled() => Some(Err(Denied)),
-                    _ = revoked.cancelled() => Some(Err(Denied)),
+                    _ = retired.cancelled() => Some(Err(Denied)),
                     frame = timeout(read, body.frame()) => frame.unwrap_or(Some(Err(Error::ConnectionReadTimeout))),
                 };
                 let Some(frame) = frame else { break };
@@ -295,7 +289,7 @@ impl Pool {
         };
         let done: Completion = Box::new(async move {
             exchange
-                .watch(&context.cancelled, &grant.cancelled, write)
+                .watch(&context.cancelled, &destination.source.retired, write)
                 .await;
             Box::into_pin(done).await
         });

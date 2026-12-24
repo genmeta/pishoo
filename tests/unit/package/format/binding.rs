@@ -37,19 +37,15 @@ fn candidate(domains: &[&str], wasm: &[u8]) -> store::Release {
     store::Release::development(files, manifest, Some(api), true)
 }
 
-fn counts(db: &Connection) -> [i64; 4] {
-    ["domain", "rule", "policy", "material"].map(|name| {
-        db.query_row(
-            &format!("SELECT count(*) FROM package_network_{name}"),
-            [],
-            |r| r.get(0),
-        )
-        .unwrap()
+fn domain_count(db: &Connection) -> i64 {
+    db.query_row("SELECT count(*) FROM package_network_domain", [], |r| {
+        r.get(0)
     })
+    .unwrap()
 }
 
 #[test]
-fn same_version_build_replacement_is_atomic_and_does_not_revive_grants() {
+fn same_version_replacement_switches_declarations_atomically() {
     let dir = tempfile::tempdir().unwrap();
     let profile = IdentityProfile::try_from(dir.path().join("alice")).unwrap();
     initialize_config(&profile).unwrap();
@@ -88,7 +84,7 @@ fn same_version_build_replacement_is_atomic_and_does_not_revive_grants() {
         live.release.component_sha256,
         a[0].registration().component_sha256
     );
-    assert_eq!(counts(&db), [2, 0, 0, 0]);
+    assert_eq!(domain_count(&db), 2);
     let a = a[0].registration();
     let b = b[0].registration();
     let digest = format!("{:x}", Sha256::digest(&wasm));
@@ -115,18 +111,8 @@ fn same_version_build_replacement_is_atomic_and_does_not_revive_grants() {
             domains: vec!["api.example".into(), "z.example".into()]
         }
     );
-    db.execute_batch(
-        "INSERT INTO package_network_rule
-           SELECT name,'build',package_sha256,'api.example','allow' FROM package_release;
-         INSERT INTO package_network_policy(id,package_name,scope,binding,domain,scheme,port,address_range)
-           SELECT 1,name,'build',package_sha256,'api.example','https',443,'public' FROM package_release;
-         INSERT INTO package_network_policy(id,package_name,scope,binding,ip,scheme,port,address_range)
-           SELECT 2,name,'build',package_sha256,'192.0.2.1','https',443,'192.0.2.1' FROM package_release;
-         INSERT INTO package_network_material(policy_id,purpose,material_ref,revision)
-           SELECT id,'ca',printf('%064x',id),1 FROM package_network_policy;"
-    ).unwrap();
     save(&db, a);
-    assert_eq!(counts(&db), [2, 1, 2, 2]);
+    assert_eq!(domain_count(&db), 2);
     let before = registry::catalog(&db).unwrap();
     db.execute_batch(
         "CREATE TABLE fault (name TEXT REFERENCES package(name) DEFERRABLE INITIALLY DEFERRED);
@@ -134,17 +120,17 @@ fn same_version_build_replacement_is_atomic_and_does_not_revive_grants() {
     ).unwrap();
     let tx = db.transaction().unwrap();
     registry::save_package(&tx, b, true).unwrap();
-    assert_eq!(counts(&tx), [0; 4]);
+    assert_eq!(domain_count(&tx), 0);
     assert_eq!(registry::catalog(&tx).unwrap().active("demo").unwrap(), b);
     assert!(tx.commit().is_err());
     assert_eq!(registry::catalog(&db).unwrap(), before);
-    assert_eq!(counts(&db), [2, 1, 2, 2]);
+    assert_eq!(domain_count(&db), 2);
     db.execute_batch("DROP TRIGGER fail_change").unwrap();
     save(&db, b);
-    assert_eq!(counts(&db), [0; 4]);
+    assert_eq!(domain_count(&db), 0);
     assert_eq!(registry::catalog(&db).unwrap().active("demo").unwrap(), b);
     save(&db, a);
-    assert_eq!(counts(&db), [2, 0, 0, 0]);
+    assert_eq!(domain_count(&db), 2);
     assert_eq!(
         registry::catalog(&db)
             .unwrap()

@@ -1,53 +1,57 @@
-//! Exercise non-loopback rotation in memory without allowing a loopback CIDR.
+//! Only these isolated fixtures may replace a DNS answer with a local peer.
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub(super) fn test_peer(answer: &Answer, until: Instant) -> Option<Candidates> {
+    let address = answer.test_peer?;
+    assert!(answer.addresses.is_empty());
+    assert!(address.ip().is_loopback() && address.port() != 0);
+    Some(Candidates {
+        sockets: vec![address],
+        until,
+    })
+}
+
 #[tokio::test]
-async fn rotation_returns_only_approved_replacements_and_permanently_retires_the_old_peer() {
+async fn rotation_returns_only_public_replacements_and_permanently_retires_the_old_peer() {
     struct Rotating(AtomicUsize);
     impl Resolver for Rotating {
         async fn lookup(&self, name: &str, port: u16) -> io::Result<Answer> {
             assert_eq!(name, "api.invalid");
-            assert_eq!(port, 8443);
+            assert_eq!(port, 443);
             assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), 0);
             Ok(Answer {
                 addresses: [
-                    "10.0.0.1:443",
-                    "127.0.0.1:8443",
-                    "192.168.1.1:8443",
-                    "[::ffff:10.0.0.2]:8443",
-                    "10.0.0.2:8443",
-                    "10.0.0.3:8443",
+                    "1.1.1.1:8443",
+                    "127.0.0.1:443",
+                    "192.168.1.1:443",
+                    "[::ffff:8.8.8.8]:443",
+                    "8.8.8.8:443",
+                    "8.8.4.4:443",
                 ]
                 .map(|s| s.parse().unwrap())
                 .into(),
                 ttl: Some(Duration::from_secs(5)),
+                test_peer: None,
             })
         }
     }
-    let origin = Origin {
-        scheme: Scheme::HTTPS,
-        host: Host::Domain("api.invalid".into()),
-        port: 8443,
-    };
     let checked = Checked::new(
-        origin.clone(),
+        Origin {
+            scheme: Scheme::HTTPS,
+            host: Host::Domain("api.invalid".into()),
+            port: 443,
+        },
         &Method::POST,
         &"/request".parse().unwrap(),
-        Some(Policy::Restricted {
-            origin: &origin,
-            address_range: "10.0.0.0/8",
-            method: None,
-            path_prefix: None,
-        }),
+        &["api.invalid".into()],
     )
     .unwrap();
-    let actual = "10.0.0.1:8443".parse().unwrap();
+    let actual = "1.1.1.1:443".parse().unwrap();
     let mut peer = Peer {
-        origin,
-        range: checked.range,
+        domain: checked.domain.clone(),
         selected: actual,
-        until: Some(Instant::now()),
+        until: Instant::now(),
         retired: false,
     };
     let resolver = Rotating(AtomicUsize::new(0));
@@ -61,9 +65,9 @@ async fn rotation_returns_only_approved_replacements_and_permanently_retires_the
     };
     assert_eq!(
         candidates.sockets,
-        ["10.0.0.2:8443", "10.0.0.3:8443"].map(|s| s.parse::<SocketAddr>().unwrap())
+        ["8.8.8.8:443", "8.8.4.4:443"].map(|s| s.parse::<SocketAddr>().unwrap())
     );
-    assert!(candidates.until.unwrap() <= Instant::now() + Duration::from_secs(5));
+    assert!(candidates.until <= Instant::now() + Duration::from_secs(5));
     assert!(matches!(
         peer.recheck(&checked, actual, &resolver, budget).await,
         Err(Denied)
