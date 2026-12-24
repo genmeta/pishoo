@@ -155,6 +155,10 @@ pub struct Status {
 }
 
 impl Binding {
+    pub(in crate::sandbox) fn has_purpose(&self, purpose: &Purpose) -> bool {
+        self.materials.iter().any(|m| &m.purpose == purpose)
+    }
+
     pub fn status(&self) -> Status {
         Status {
             private_ca: self.materials.iter().any(|m| m.purpose == Purpose::Ca),

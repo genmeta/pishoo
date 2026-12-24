@@ -2,7 +2,21 @@ use super::*;
 
 #[tokio::test]
 async fn duplex_second_chunk_depends_on_first_response_and_upload_finish_allows_tail() {
+    duplex(Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn duplex_waits_for_slow_response_headers_and_data_without_a_pending_write() {
+    duplex(Duration::from_millis(240)).await;
+}
+
+async fn duplex(delay: Duration) {
     let host = HostTest::new().await;
+    if !delay.is_zero() {
+        database(&host.profile)
+            .execute("UPDATE package_network_policy SET write_idle_ms=90,first_byte_timeout_ms=2000,read_idle_ms=2000", [])
+            .unwrap();
+    }
     timeout(LIMIT, async {
         let call = host.call("/network/duplex");
         let serve = async {
@@ -12,7 +26,9 @@ async fn duplex_second_chunk_depends_on_first_response_and_upload_finish_allows_
             assert_eq!(req.method(), Method::POST);
             let exchange = async {
                 assert_eq!(req.body_mut().data().await.unwrap().unwrap(), "first");
+                tokio::time::sleep(delay).await;
                 let mut send = respond.send_response(Response::new(()), false).unwrap();
+                tokio::time::sleep(delay).await;
                 send.send_data(Bytes::from_static(b"Z"), false).unwrap();
                 assert_eq!(req.body_mut().data().await.unwrap().unwrap(), "Z+");
                 while let Some(data) = req.body_mut().data().await {

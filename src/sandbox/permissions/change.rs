@@ -96,21 +96,26 @@ impl Sandbox {
                 }
             }
         };
-        if let Some(import) = import {
+        let rotated_policy = if let Some(import) = import {
             let Action::ReplacePolicies { subject } = action else {
                 return Err(Error::Denied);
             };
-            import.commit(tx, source, host, subject)?;
+            import.commit(tx, source, host, subject)?
         } else if let Some((subject, before)) = replacement {
             let after = source.materials(&tx, host, scope, subject)?;
             credentials::replacement::commit(&source.profile, tx, &before, &after)
                 .map_err(material_error)?;
+            None
         } else {
             tx.commit()?;
-        }
+            None
+        };
         // The lock remains held through notification. Only retire tokens
         // after successful COMMIT, never on stale confirmation or rollback.
         if changed {
+            if let Some(id) = rotated_policy {
+                self.runtime.network.retire_policy(source, id);
+            }
             let package_wide =
                 scope.kind == "publisher" && matches!(action, Action::Deny | Action::Revoke);
             for current in self
@@ -119,7 +124,11 @@ impl Sandbox {
             {
                 if current.id == source.id && (package_wide || current.scope(host) == scope) {
                     current.clear_prompt(host);
-                    if let Some(token) = current.targets.lock().unwrap().remove(host) {
+                    // Keep the original token registered through rotation so
+                    // a later revoke still stops streams on the drained sender.
+                    if rotated_policy.is_none()
+                        && let Some(token) = current.targets.lock().unwrap().remove(host)
+                    {
                         token.cancel();
                     }
                 }

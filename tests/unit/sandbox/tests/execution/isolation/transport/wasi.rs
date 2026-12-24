@@ -205,11 +205,16 @@ async fn target_limits_cover_incremental_sizes_first_byte_and_both_idle_directio
             "/network",
             "ErrorCode::HttpResponseTimeout",
         ),
+        (
+            "first_byte_timeout_ms=240,write_idle_ms=90",
+            "/network/stall",
+            "ErrorCode::HttpResponseTimeout",
+        ),
         ("read_idle_ms=90", "/network", "200:a:body-error"),
         ("read_idle_ms=10000", "/network/short", "200:a:body-error"),
         (
             "write_idle_ms=90",
-            "/network/stall",
+            "/network/early",
             "ErrorCode::ConnectionWriteTimeout",
         ),
     ] {
@@ -231,6 +236,14 @@ async fn target_limits_cover_incremental_sizes_first_byte_and_both_idle_directio
                         Some(send)
                     } else {
                         if column.starts_with("write_idle") {
+                            // Exhaust the send window without returning capacity.
+                            // The probe still has data queued, unlike /network/duplex.
+                            let mut received = 0;
+                            while received < 65_535 {
+                                received += recv.data().await.unwrap().unwrap().len();
+                            }
+                            assert_eq!(received, 65_535);
+                        } else if column.contains("write_idle") {
                             assert_eq!(recv.data().await.unwrap().unwrap(), "first");
                         }
                         None

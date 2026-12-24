@@ -191,7 +191,7 @@ async fn h2_reuses_a_connection_until_rotation_and_refuses_delegated_calls() {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forbidden_announcement_never_dials_and_late_trailers_abort_the_stream() {
     let (_dir, permit, listener) = setup("https").await;
     let tls = tls(&permit, HOST, b"h2");
@@ -232,6 +232,20 @@ async fn forbidden_announcement_never_dials_and_late_trailers_abort_the_stream()
     let client = async move {
         for name in fields {
             let (tx, req) = upload(&permit);
+            // Hold the writer in request-body cleanup after it triggers CANCEL.
+            // A response error must not depend on the writer task having exited.
+            let (resume, hold) = std::sync::mpsc::channel();
+            let (dropping, dropped) = oneshot::channel();
+            let req = req.map(|mut body| {
+                let frames = async_stream::stream! {
+                    let _cleanup = scopeguard::guard(hold, |hold| {
+                        let _ = dropping.send(());
+                        let _ = hold.recv_timeout(LIMIT);
+                    });
+                    while let Some(frame) = body.frame().await { yield frame; }
+                };
+                StreamBody::new(Box::pin(frames)).boxed_unsync()
+            });
             let feed = async {
                 tx.send(Frame::data(DATA)).await.unwrap();
                 observed.recv().await.unwrap();
@@ -241,12 +255,64 @@ async fn forbidden_announcement_never_dials_and_late_trailers_abort_the_stream()
                 tx.send(Frame::trailers(trailers)).await.unwrap();
                 observed.recv().await.unwrap();
             };
-            let ((), result) = tokio::join!(feed, send(&pool, &permit, req, &dns));
+            let call = async {
+                let result = send(&pool, &permit, req, &dns).await;
+                dropped.await.unwrap();
+                resume.send(()).expect("response waited for writer cleanup");
+                result
+            };
+            let ((), result) = tokio::join!(feed, call);
             assert!(
                 matches!(result, Err(Error::HttpRequestDenied)),
                 "{result:?}"
             );
         }
+    };
+    timeout(LIMIT, async {
+        tokio::join!(server, client);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn late_forbidden_trailer_reports_denial_on_an_already_delivered_response() {
+    let (_dir, permit, listener) = setup("https").await;
+    let tls = tls(&permit, HOST, b"h2");
+    let pool = Pool::default();
+    let server = async {
+        let mut conn = accept_h2(&listener, &tls).await;
+        let (mut req, mut respond) = conn.accept().await.unwrap().unwrap();
+        let exchange = async {
+            assert_eq!(req.body_mut().data().await.unwrap().unwrap(), DATA);
+            let mut response = respond.send_response(Response::new(()), false).unwrap();
+            response.send_data(DATA, false).unwrap();
+            let reset = req.body_mut().data().await.unwrap().unwrap_err();
+            assert_eq!(reset.reason(), Some(h2::Reason::CANCEL));
+        };
+        tokio::select! {
+            biased;
+            _ = exchange => (),
+            _ = conn.accept() => panic!("unexpected second exchange"),
+        }
+    };
+    let client = async {
+        let (tx, req) = upload(&permit);
+        tx.send(Frame::data(DATA)).await.unwrap();
+        let mut response = send(&pool, &permit, req, &Dns::default()).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.body_mut();
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            DATA
+        );
+        let mut trailers = HeaderMap::new();
+        trailers.insert("pishoo-as", "forbidden".parse().unwrap());
+        tx.send(Frame::trailers(trailers)).await.unwrap();
+        assert!(matches!(
+            body.frame().await,
+            Some(Err(Error::HttpRequestDenied))
+        ));
     };
     timeout(LIMIT, async {
         tokio::join!(server, client);

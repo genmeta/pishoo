@@ -182,6 +182,17 @@ impl Source {
         method: &Method,
         resource: &PathAndQuery,
     ) -> std::result::Result<Grant, Denial> {
+        self.authorize_and_lock(subject, origin, method, resource)
+            .map(|(grant, _lock)| grant)
+    }
+
+    fn authorize_and_lock(
+        self: &Arc<Self>,
+        subject: &str,
+        origin: Origin,
+        method: &Method,
+        resource: &PathAndQuery,
+    ) -> std::result::Result<(Grant, std::fs::File), Denial> {
         if !digest(subject) {
             return Err(denied(()));
         }
@@ -189,7 +200,7 @@ impl Source {
             return Err(Denial::Error(HttpError::HttpRequestMethodInvalid));
         }
         dial::check_path(resource.path(), None).map_err(Denial::Error)?;
-        let _lock = identity_lock(&self.profile, FlockOperation::LockShared).map_err(denied)?;
+        let lock = identity_lock(&self.profile, FlockOperation::LockShared).map_err(denied)?;
         let mut db =
             open_config(&self.profile, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(denied)?;
         let tx = db.transaction().map_err(denied)?;
@@ -226,7 +237,7 @@ impl Source {
         if cancelled.is_cancelled() {
             return Err(denied(()));
         }
-        Ok(Grant {
+        let grant = Grant {
             checked,
             origin,
             subject: subject.to_owned(),
@@ -236,7 +247,8 @@ impl Source {
             limits: restriction.map_or([None; 7], |r| r.limits),
             key,
             cancelled,
-        })
+        };
+        Ok((grant, lock))
     }
 }
 
@@ -346,10 +358,16 @@ impl Grant {
     }
 
     pub fn recheck(&self) -> wasmtime_wasi_http::Result<()> {
+        self.recheck_for_dispatch().map(drop)
+    }
+
+    /// Keep the same reader lock from the final check through synchronous
+    /// credential injection and dispatch. Never hold it across network I/O.
+    pub fn recheck_for_dispatch(&self) -> wasmtime_wasi_http::Result<std::fs::File> {
         if self.cancelled.is_cancelled() {
             return Err(HttpError::HttpRequestDenied);
         }
-        let current = self.source.authorize(
+        let (current, lock) = self.source.authorize_and_lock(
             &self.subject,
             self.origin.clone(),
             self.checked.method(),
@@ -361,6 +379,6 @@ impl Grant {
         if self.cancelled.is_cancelled() || current.key != self.key {
             return Err(HttpError::HttpRequestDenied);
         }
-        Ok(())
+        Ok(lock)
     }
 }

@@ -27,6 +27,10 @@ use address::{Range, canonical_socket};
 
 mod address;
 
+#[cfg(test)]
+#[path = "../../../tests/unit/sandbox/host/dial_rotation.rs"]
+mod rotation;
+
 const MAX_AGE: Duration = Duration::from_secs(60);
 
 pub(in crate::sandbox) fn validate_range(raw: &str) -> Result<()> {
@@ -202,6 +206,16 @@ impl Checked {
         let candidates = timeout_at(deadline, self.resolve(resolver))
             .await
             .map_err(|_| Error::DnsTimeout)??;
+        self.connect_approved(candidates, deadline).await
+    }
+
+    // A DNS refresh can already have selected replacements. A second lookup
+    // would discard both the approved addresses and their original TTL.
+    pub(super) async fn connect_approved(
+        &self,
+        candidates: Candidates,
+        deadline: Instant,
+    ) -> Result<(TcpStream, Peer)> {
         let mut last = Error::DestinationUnavailable;
         for (index, selected) in candidates.sockets.into_iter().enumerate() {
             if index > 0 && candidates.until.is_some_and(|end| Instant::now() >= end) {
@@ -315,6 +329,12 @@ pub struct Candidates {
     until: Option<Instant>,
 }
 
+pub enum Recheck {
+    Current,
+    Renewed(Candidates),
+    Rotated(Candidates),
+}
+
 /// One per physical connection, independent of ongoing exchanges. The pool
 /// must separately partition by release, policy and credential snapshot.
 pub struct Peer {
@@ -336,7 +356,7 @@ impl Peer {
         actual: SocketAddr,
         resolver: &impl Resolver,
         budget: Duration,
-    ) -> Result<()> {
+    ) -> Result<Recheck> {
         if self.retired || self.origin != current.origin || self.range != current.range {
             return Err(Denied);
         }
@@ -350,11 +370,12 @@ impl Peer {
                 .await
                 .map_err(|_| Error::DnsTimeout)??;
             if !fresh.sockets.contains(&self.selected) {
-                return Err(Prohibited);
+                return Ok(Recheck::Rotated(fresh));
             }
             self.until = fresh.until;
             self.retired = false;
+            return Ok(Recheck::Renewed(fresh));
         }
-        Ok(())
+        Ok(Recheck::Current)
     }
 }
