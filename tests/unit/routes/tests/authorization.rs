@@ -1201,3 +1201,65 @@ async fn only_owner_and_appointed_group_service_can_change_acl_rules() {
             .is_empty()
     );
 }
+
+#[test]
+fn task_topic_scope_is_canonical_and_never_a_legacy_topic() {
+    use crate::routes::resource::canonical;
+    for root in ["/std/comm/message", "/std/comm/group"] {
+        let addr = format!("{root}/alice~%24login.api");
+        assert_eq!(canonical(&addr).unwrap(), addr);
+        assert_ne!(canonical(&addr.replace("%24", "%23")).unwrap(), addr);
+        #[cfg(feature = "compat-wire")]
+        assert!(
+            crate::compat::provider(&Method::GET, addr.strip_prefix("/std").unwrap()).is_none()
+        );
+        for bad in [
+            "alice~%2524x",
+            "alice~%24x..a",
+            "alice~%24x.y.z",
+            "alice~%24x_a",
+            "alice~$login",
+            "alice~%24a%23b",
+        ] {
+            assert!(canonical(&format!("{root}/{bad}")).is_err(), "{bad}");
+        }
+    }
+    assert!(canonical("/std/contact/alice~%24login").is_err());
+    let acl = "/std/acl/rule/bob.dhttp.net/GET/std/comm/message/alice~%24login";
+    assert_eq!(canonical(acl).unwrap(), acl);
+}
+
+#[test]
+fn task_group_scope_only_manages_the_verified_peer_on_the_same_task() {
+    use crate::routes::TaskGroupCall;
+    let actor = "bob.dhttp.net";
+    let room = "alice~%24api.qa";
+    let submit =
+        TaskGroupCall::from_request(&Method::POST, &format!("/comm/group/{room}/task")).unwrap();
+    assert!(
+        TaskGroupCall::from_request(&Method::GET, &format!("/comm/group/{room}/task")).is_none()
+    );
+    assert!(TaskGroupCall::from_request(&Method::POST, "/comm/group/alice~%23api/task").is_none());
+    assert!(TaskGroupCall::from_request(&Method::POST, "/comm/group/alice~%24api/other").is_none());
+    assert!(submit.permits(actor, "bob.dhttp.net/GET/std/comm/group/alice~%24api.tests"));
+    assert!(!submit.permits(
+        actor,
+        "bob.dhttp.net/GET/std/comm/group/alice~%24apis.tests"
+    ));
+    assert!(!submit.permits(
+        actor,
+        "other.dhttp.net/GET/std/comm/group/alice~%24api.tests"
+    ));
+    assert!(!submit.permits(actor, "bob.dhttp.net/GET/std/task/alice~%24api"));
+    let incoming =
+        TaskGroupCall::from_request(&Method::PUT, &format!("/comm/group/{room}/member/bob"))
+            .unwrap();
+    assert!(incoming.permits(
+        "alice.dhttp.net",
+        "alice.dhttp.net/POST/std/comm/group/alice~%24api.qa/task"
+    ));
+    assert!(!incoming.permits(
+        "alice.dhttp.net",
+        "alice.dhttp.net/POST/std/comm/group/alice~%24api.dev/task"
+    ));
+}

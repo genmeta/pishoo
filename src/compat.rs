@@ -250,7 +250,7 @@ pub(crate) fn provider(method: &Method, path: &str) -> Option<&'static str> {
 fn group_edge<'a>(method: &Method, path: &'a str) -> Option<(&'a str, &'a str)> {
     let group = path.strip_prefix("/comm/group/")?;
     let (topic, tail) = group.split_once('/').unwrap_or((group, ""));
-    if topic.is_empty() {
+    if topic.is_empty() || topic.contains("~%24") {
         return None;
     }
     let member_profile = tail

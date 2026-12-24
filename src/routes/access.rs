@@ -47,8 +47,18 @@ fn group_acl_rule(local: &str, mutation: &Method, tail: &str) -> Option<()> {
         Some((base == GROUP, tail))
     })?;
     let (group, suffix) = tail.split_once('/').unwrap_or((tail, ""));
-    let (owner, _) = group.split_once("~%23")?;
-    if owner != local_short || conversation(group, &[]).ok()? != group {
+    let (owner, _) = group
+        .split_once("~%23")
+        .or_else(|| group.split_once("~%24"))?;
+    if conversation(group, &[]).ok()? != group {
+        return None;
+    }
+    // Task collaboration is a single group-scoped operation. The reverse
+    // grant lets the bound authority deliver an assignment to this member.
+    if is_group && group.contains("~%24") && rule_method == Method::POST && suffix == "task" {
+        return (owner == local_short || owner == grantee_short).then_some(());
+    }
+    if owner != local_short {
         return None;
     }
 
@@ -65,6 +75,68 @@ fn group_acl_rule(local: &str, mutation: &Method, tail: &str) -> Option<()> {
         _ => false,
     };
     allowed.then_some(())
+}
+
+// Only attached by the runtime to a local call made by the standard Group
+// package. A caller cannot set this scope with a request header.
+#[derive(Clone)]
+pub(crate) enum TaskGroupCall {
+    Collaborate(String),
+    Membership(String),
+}
+
+impl TaskGroupCall {
+    pub(crate) fn from_request(method: &Method, path: &str) -> Option<Self> {
+        // At guest invocation the standard mount has already been removed.
+        let (room, suffix) = path.strip_prefix("/comm/group/")?.split_once('/')?;
+        if !room.contains("~%24") || conversation(room, &[]).ok()? != room {
+            return None;
+        }
+        match (method, suffix) {
+            (&Method::POST, "task") => Some(Self::Collaborate(room.to_owned())),
+            (&Method::PUT | &Method::PATCH, s)
+                if s.strip_prefix("member/")
+                    .is_some_and(|name| !name.is_empty() && !name.contains('/')) =>
+            {
+                Some(Self::Membership(room.to_owned()))
+            }
+            _ => None,
+        }
+    }
+
+    // group_acl_rule has already validated the method, suffix and owner.
+    pub(super) fn permits(&self, caller: &str, tail: &str) -> bool {
+        let Some((target, grant)) = tail.split_once('/') else {
+            return false;
+        };
+        if target != caller {
+            return false;
+        }
+        match self {
+            Self::Membership(room) => {
+                grant == format!("POST{GROUP}/{room}/task")
+                    && room
+                        .split_once("~%24")
+                        .is_some_and(|(host, _)| caller == format!("{host}.dhttp.net"))
+            }
+            Self::Collaborate(room) => {
+                let Some((_, path)) = grant.split_once('/') else {
+                    return false;
+                };
+                let Some(target) = path
+                    .strip_prefix("std/comm/group/")
+                    .or_else(|| path.strip_prefix("std/comm/message/"))
+                else {
+                    return false;
+                };
+                let Some((owner, task)) = room.split_once("~%24") else {
+                    return false;
+                };
+                let root = task.split('.').next().unwrap_or_default();
+                target.starts_with(&format!("{owner}~%24{root}."))
+            }
+        }
+    }
 }
 
 // Authorization failures must not outlive the policy decision in a cache.
@@ -242,7 +314,12 @@ pub(crate) async fn authorize(
             {
                 return reject(Error::Denied);
             }
-            if is_owner {
+            if is_owner
+                || request
+                    .extensions()
+                    .get::<TaskGroupCall>()
+                    .is_some_and(|scope| scope.permits(visitor.name(), tail))
+            {
                 return next.run(request).await;
             }
             let Some(appointment) = request
@@ -268,6 +345,18 @@ pub(crate) async fn authorize(
     let standard_read = service.is_some_and(|lib| standard(&lib.id))
         && request.method() == http::Method::GET
         && request.uri().path().starts_with("/std/");
+    let group_task_write = matches!(
+        request.extensions().get::<TaskGroupCall>(),
+        Some(TaskGroupCall::Collaborate(_))
+    ) && request.method() == Method::POST
+        && request.uri().path() == "/std/task"
+        && service.is_some_and(|lib| {
+            standard(&lib.id)
+                && lib
+                    .id
+                    .split_once('/')
+                    .is_some_and(|(_, pkg)| pkg == "std/comm/group")
+        });
     if !probe
         && service.is_some()
         && request.extensions().get::<dhttp::Endpoint>().is_some()
@@ -279,6 +368,13 @@ pub(crate) async fn authorize(
         match selected {
             Ok(selection)
                 if standard_read && standard(&selection.lib.id)
+                    || group_task_write
+                        && standard(&selection.lib.id)
+                        && selection
+                            .lib
+                            .id
+                            .split_once('/')
+                            .is_some_and(|(_, pkg)| pkg == "std/task")
                     || selection
                         .lib
                         .openapi
