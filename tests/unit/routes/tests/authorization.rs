@@ -1263,3 +1263,51 @@ fn task_group_scope_only_manages_the_verified_peer_on_the_same_task() {
         "alice.dhttp.net/POST/std/comm/group/alice~%24api.dev/task"
     ));
 }
+
+#[test]
+fn task_member_is_neither_a_contact_nor_a_topic() {
+    use crate::routes::resource::canonical;
+    let path = "/std/comm/group/alice~%24login.api/member/bob~%24impl";
+    assert_eq!(canonical(path).unwrap(), path);
+    for invalid in [
+        path.replace("group/", "message/"),
+        path.replace("alice~%24", "alice~%23"),
+        format!("{path}.topic"),
+        format!("{path}/profile"),
+        path.replace("bob~%24", "bob~%2524"),
+    ] {
+        assert!(canonical(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn task_private_grants_stop_at_the_fixed_conversation() {
+    use crate::routes::TaskGroupCall;
+    let actor = "bob.dhttp.net";
+    let scope =
+        TaskGroupCall::from_request(&Method::POST, "/comm/group/alice~%24api/private").unwrap();
+    assert!(
+        TaskGroupCall::from_request(&Method::POST, "/comm/group/alice~%24api.one/private")
+            .is_none()
+    );
+    for suffix in [
+        "GET/std/comm/group/alice~%24dm.1",
+        "GET/std/comm/message/alice~%24dm.1",
+        "POST/std/comm/message/alice~%24dm.1",
+        "HEAD/std/comm/message/alice~%24dm.1/file",
+    ] {
+        assert!(scope.permits(actor, &format!("{actor}/{suffix}")));
+        assert!(!scope.permits(actor, &format!("carol.dhttp.net/{suffix}")));
+    }
+    for suffix in [
+        "GET/std/comm/group/alice~%24dm.0",
+        "GET/std/comm/group/alice~%24dm.01",
+        "GET/std/comm/group/carol~%24dm.1",
+        "GET/std/comm/group/alice~%24api",
+        "POST/std/comm/group/alice~%24dm.1/task",
+        "PUT/std/comm/group/alice~%24dm.1/member/bob",
+        "GET/std/task/alice~%24api",
+    ] {
+        assert!(!scope.permits(actor, &format!("{actor}/{suffix}")));
+    }
+}

@@ -83,6 +83,7 @@ fn group_acl_rule(local: &str, mutation: &Method, tail: &str) -> Option<()> {
 pub(crate) enum TaskGroupCall {
     Collaborate(String),
     Membership(String),
+    Private(String),
 }
 
 impl TaskGroupCall {
@@ -93,6 +94,10 @@ impl TaskGroupCall {
             return None;
         }
         match (method, suffix) {
+            (&Method::POST, "private") => {
+                let (owner, slug) = room.split_once("~%24")?;
+                (!slug.contains('.')).then(|| Self::Private(owner.to_owned()))
+            }
             (&Method::POST, "task") => Some(Self::Collaborate(room.to_owned())),
             (&Method::PUT | &Method::PATCH, s)
                 if s.strip_prefix("member/")
@@ -113,6 +118,32 @@ impl TaskGroupCall {
             return false;
         }
         match self {
+            Self::Private(owner) => {
+                // Remote contact may receive only read and delivery rights
+                // for the fixed conversation created by this Group call.
+                let Some((method, path)) = grant.split_once('/') else {
+                    return false;
+                };
+                let Some((service, resource)) = path
+                    .strip_prefix("std/comm/")
+                    .and_then(|p| p.split_once('/'))
+                else {
+                    return false;
+                };
+                let (group, suffix) = resource.split_once('/').unwrap_or((resource, ""));
+                let Some(number) = group.strip_prefix(&format!("{owner}~%24dm.")) else {
+                    return false;
+                };
+                !number.is_empty()
+                    && !number.starts_with('0')
+                    && number.bytes().all(|b| b.is_ascii_digit())
+                    && matches!(
+                        (method, service, suffix),
+                        ("GET", "group", "")
+                            | ("GET" | "POST", "message", "")
+                            | ("HEAD", "message", "file")
+                    )
+            }
             Self::Membership(room) => {
                 grant == format!("POST{GROUP}/{room}/task")
                     && room
