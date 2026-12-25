@@ -142,6 +142,16 @@ pub(crate) fn store_files(
     files
 }
 
+pub(crate) fn communication_files(
+    dir: &Path,
+) -> impl Iterator<Item = (&'static str, PackageFiles)> {
+    UPDATE
+        .iter()
+        .copied()
+        .filter(|(_, name, _)| name.starts_with("std/comm/"))
+        .map(|archive| (archive.1, verified(dir, archive).files))
+}
+
 pub(crate) fn workspace_files(dir: &Path, version: &'static str) -> PackageFiles {
     verified(dir, ("workspace", "workspace", version)).files
 }

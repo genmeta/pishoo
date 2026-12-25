@@ -143,11 +143,19 @@ pub(crate) fn canonical(path: &str) -> Result<String> {
         return Ok(format!("{prefix}{base}"));
     }
     let mut parts: Vec<_> = tail.split('/').map(segment).collect::<Result<_>>()?;
-    if parts
-        .iter()
-        .enumerate()
-        .any(|(i, p)| p.contains("%24") && (i != 0 || base == CONTACT || !p.contains("~%24")))
-    {
+    // A Task can occur as a member only in a task group. A member
+    // address must be the identity itself, never one of its topics.
+    let task_member = base == GROUP
+        && parts.len() == 3
+        && parts[0].contains("~%24")
+        && parts[1] == "member"
+        && parts[2]
+            .split_once("~%24")
+            .is_some_and(|(_, slug)| !slug.contains('.'));
+    if parts.iter().enumerate().any(|(i, p)| {
+        p.contains("%24")
+            && !(i == 0 && base != CONTACT && p.contains("~%24") || i == 2 && task_member)
+    }) {
         return Err(invalid());
     }
     match base {
@@ -159,7 +167,9 @@ pub(crate) fn canonical(path: &str) -> Result<String> {
             if parts[0].contains("%23") || parts[0].contains("%24") {
                 parts[0] = conversation(&parts[0], &[])?;
             }
-            if parts.len() >= 3 && parts[1] == "member" && parts[2] != "list" {
+            if task_member {
+                parts[2] = conversation(&parts[2], &[])?;
+            } else if parts.len() >= 3 && parts[1] == "member" && parts[2] != "list" {
                 parts[2] = identity_segment(
                     &parts[2],
                     if parts[0].contains("~%23") || parts[0].contains("~%24") {
