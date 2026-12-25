@@ -121,108 +121,175 @@ async fn wasi_outgoing_streams_finite_responses_and_respects_idle_deadlines() {
 }
 
 #[tokio::test]
-async fn local_service_admission_uses_the_bound_provider_authorization_declaration() {
+async fn local_service_admission_requires_two_standard_libs_and_keeps_version_pins() {
     use tower::ServiceExt;
     let root = tempfile::tempdir().unwrap();
     let endpoint = endpoint();
     let (access, _) = native(&endpoint).await;
-    let mut target = host_lib(&root.path().join("target"));
-    Arc::get_mut(&mut target).unwrap().id = "dev.genmeta.tech.dhttp.net/std/comm/message".into();
-    Arc::get_mut(&mut target).unwrap().openapi = serde_json::from_value(json!({
+    let mut state = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let id = "dev.genmeta.tech.dhttp.net/std/comm/message";
+    let mut legacy = host_lib(&root.path().join("legacy"));
+    Arc::get_mut(&mut legacy).unwrap().id = id.into();
+    Arc::get_mut(&mut legacy).unwrap().openapi = serde_json::from_value(json!({
         "openapi":"3.1.0","info":{"title":"Message","version":"2.0.0"},
         "paths":{"/comm/message/list":{"get":{}}},"x-pishoo-service-authorization":true
     }))
     .unwrap();
-    let mut older = host_lib(&root.path().join("older"));
-    Arc::get_mut(&mut older).unwrap().id = target.id.clone();
-    Arc::get_mut(&mut older).unwrap().openapi = serde_json::from_value(json!({
-        "openapi":"3.1.0","info":{"title":"Message","version":"1.0.0"},
-        "paths":{"/comm/message/list":{"get":{}}}
-    }))
-    .unwrap();
-    let mut standard = host_lib(&root.path().join("standard"));
-    Arc::get_mut(&mut standard).unwrap().id = target.id.clone();
-    Arc::get_mut(&mut standard).unwrap().openapi = serde_json::from_value(json!({
+    let mut current = host_lib(&root.path().join("current"));
+    Arc::get_mut(&mut current).unwrap().id = id.into();
+    Arc::get_mut(&mut current).unwrap().openapi = serde_json::from_value(json!({
         "openapi":"3.1.0","info":{"title":"Message","version":"3.0.0"},
         "paths":{
             "/comm/message/list":{"get":{}},
-            "/comm/message/{topic}/photo":{"get":{},"delete":{}}
+            "/comm/message/{topic}/photo":{"get":{},"post":{},"put":{},"patch":{},"delete":{}}
         }
     }))
     .unwrap();
-    let mut state = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
-    state.insert_lib(target.id.clone(), target.clone());
-    let sandbox = Arc::new(std::sync::RwLock::new(state));
+    // A dependency can select a nondefault release. An older provider's
+    // service authorization extension must never confer trust on its caller.
+    for lib in [&legacy, &current] {
+        state.put(
+            id,
+            &lib.openapi.info.version,
+            "2.0.0",
+            ReleaseSlot {
+                lib: Some(lib.clone()),
+                ..Default::default()
+            },
+        );
+    }
+    let mut other = host_lib(&root.path().join("other"));
+    Arc::get_mut(&mut other).unwrap().id = "dev.example.dhttp.net/example/other".into();
+    state.insert_lib(other.id.clone(), other);
+    let sandbox = Arc::new(RwLock::new(state));
     let router = axum::Router::new()
-        .fallback(axum::routing::any(|| async { "provider checks grants" }))
+        .fallback(axum::routing::any(
+            |request: Request<axum::body::Body>| async move {
+                assert!(!request.headers().contains_key("pishoo-source-lib"));
+                let provider = request.extensions().get::<AuthorizedProvider>().unwrap();
+                provider.0.openapi.info.version.clone()
+            },
+        ))
         .layer(axum::middleware::from_fn_with_state(
             access,
             crate::routes::authorize,
         ));
-    let ordinary = "dev.example.dhttp.net/example/source";
-    let group = "dev.genmeta.tech.dhttp.net/std/comm/group";
-    for (provider, source_id, method, path, expected) in [
-        (None, ordinary, "GET", "list?channel=example", 403),
-        (Some(target), ordinary, "GET", "list?channel=example", 200),
-        (Some(older), ordinary, "GET", "list?channel=example", 403),
-        (Some(standard.clone()), group, "GET", "genmeta/photo", 200),
+    let source = |name: &str, package: &str, pin: Option<&str>| {
+        let mut lib = host_lib(&root.path().join(name));
+        let caller = Arc::get_mut(&mut lib).unwrap();
+        caller.id = package.into();
+        if let Some(pin) = pin {
+            caller
+                .dependencies
+                .insert("std/comm/message".into(), (id.into(), pin.into()));
+        }
+        lib
+    };
+    let group = source(
+        "group",
+        "dev.genmeta.tech.dhttp.net/std/comm/group",
+        Some("=3.0.0"),
+    );
+    let calendar = source("calendar", "std.dhttp.net/std/calendar", None);
+    let ordinary = source("ordinary", "dev.example.dhttp.net/example/source", None);
+    let forged = source(
+        "forged",
+        "dev.example.dhttp.net/std/comm/group",
+        Some("=3.0.0"),
+    );
+    let untrusted_name = source("app", "dev.genmeta.tech.dhttp.net/example", Some("=3.0.0"));
+    let list = "/std/comm/message/list?channel=example";
+    let photo = "/std/comm/message/genmeta/photo";
+    for (caller, method, path, version, expected) in [
+        (Some(&calendar), "GET", list, None, 200),
+        (Some(&group), "GET", photo, None, 200),
+        (Some(&group), "POST", photo, None, 200),
+        (Some(&group), "PUT", photo, None, 200),
+        (Some(&group), "PATCH", photo, None, 200),
+        (Some(&group), "DELETE", photo, None, 200),
+        (Some(&calendar), "POST", photo, Some("=3.0.0"), 200),
+        (Some(&group), "GET", photo, Some("=2.0.0"), 409),
+        (Some(&group), "DELETE", photo, Some("=2.0.0"), 409),
+        (Some(&group), "PATCH", photo, Some("bad"), 400),
+        (Some(&ordinary), "GET", list, None, 403),
+        (Some(&ordinary), "POST", photo, Some("=3.0.0"), 403),
+        (Some(&forged), "GET", photo, None, 403),
+        (Some(&forged), "POST", photo, None, 403),
+        (Some(&untrusted_name), "POST", photo, None, 403),
+        (None, "GET", list, None, 403),
+        (None, "DELETE", photo, Some("=3.0.0"), 403),
+        (Some(&group), "POST", "/example/other/read", None, 403),
+        (Some(&group), "POST", crate::package::DEPLOY_PATH, None, 403),
         (
-            Some(standard.clone()),
-            group,
-            "DELETE",
-            "genmeta/photo",
+            Some(&calendar),
+            "PUT",
+            "/std/acl/rule/bob.dhttp.net/GET/std/comm/message/list",
+            None,
             403,
         ),
-        (
-            Some(standard.clone()),
-            ordinary,
-            "GET",
-            "genmeta/photo",
-            403,
-        ),
-        (
-            Some(standard.clone()),
-            "dev.example.dhttp.net/std/comm/group",
-            "GET",
-            "genmeta/photo",
-            403,
-        ),
-        (None, group, "GET", "genmeta/photo", 403),
     ] {
-        let mut request = Request::builder()
+        let mut builder = Request::builder()
             .method(method)
-            .uri(format!("https://alice.dhttp.net/std/comm/message/{path}"))
-            .header("pishoo-source-lib", "forged/source")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        request.extensions_mut().insert(dhttp::HandshakeSummary {
-            alpn: None,
-            local: Some(endpoint.local_authority().unwrap().unwrap()),
-            remote: None,
-        });
-        request.extensions_mut().insert(endpoint.clone());
-        if provider
-            .as_ref()
-            .is_some_and(|provider| provider.openapi.info.version == "3.0.0")
-        {
-            sandbox
-                .write()
-                .unwrap()
-                .insert_lib(standard.id.clone(), standard.clone());
+            .uri(format!("https://alice.dhttp.net{path}"))
+            .header("pishoo-source-lib", &group.id)
+            .extension(dhttp::HandshakeSummary {
+                alpn: None,
+                local: Some(endpoint.local_authority().unwrap().unwrap()),
+                remote: None,
+            })
+            .extension(endpoint.clone())
+            .extension(sandbox.clone());
+        if let Some(version) = version {
+            builder = builder.header(crate::test_support::SELECT_VERSION, version);
         }
-        request.extensions_mut().insert(sandbox.clone());
-        if let Some(provider) = provider {
-            let mut source = host_lib(&root.path().join(format!("source-{expected}")));
-            Arc::get_mut(&mut source).unwrap().id = source_id.into();
-            Arc::get_mut(&mut source).unwrap().dependencies.insert(
-                "std/comm/message".into(),
-                (provider.id.clone(), provider.openapi.info.version.clone()),
-            );
-            request.extensions_mut().insert(source);
+        if let Some(caller) = caller {
+            builder = builder.extension(caller.clone());
         }
+        let request = builder.body(axum::body::Body::empty()).unwrap();
         let response = router.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status().as_u16(), expected);
+        assert_eq!(
+            response.status().as_u16(),
+            expected,
+            "{:?} {method} {path} {version:?}",
+            caller.map(|c| &c.id)
+        );
+        if expected == 200 {
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(bytes, if path == list { "2.0.0" } else { "3.0.0" });
+        }
     }
+
+    // Access probes check the visitor's ACL even between two trusted Libs.
+    let local = || dhttp::HandshakeSummary {
+        alpn: None,
+        local: Some(endpoint.local_authority().unwrap().unwrap()),
+        remote: None,
+    };
+    let probe = Request::get(list)
+        .extension(local())
+        .extension(endpoint.clone())
+        .extension(sandbox.clone())
+        .extension(current)
+        .header("pishoo-check-access", "1")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(router.clone().oneshot(probe).await.unwrap().status(), 403);
+
+    // A delegated call needs a current appointment even on the local hop.
+    let profile = crate::identity::IdentityProfile::try_from(root.path().join("alice")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let delegated = Request::post(photo)
+        .extension(local())
+        .extension(endpoint)
+        .extension(sandbox)
+        .extension(group)
+        .extension(profile)
+        .extension(crate::routes::signatures::Verified(
+            json!({"appointment_id":"inactive"}),
+        ))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(router.oneshot(delegated).await.unwrap().status(), 403);
 }
 
 #[tokio::test]
