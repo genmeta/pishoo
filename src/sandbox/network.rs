@@ -1,4 +1,4 @@
-//! Bind ordinary HTTPS to the declarations of the exact loaded release.
+//! Bind ordinary HTTP and HTTPS to the declarations of the exact loaded release.
 use std::{fs::File, sync::Arc};
 
 use http::{Method, uri::PathAndQuery};
@@ -104,12 +104,7 @@ impl Destination {
         finish: impl FnOnce(Registration, File) -> T + Send + 'static,
     ) -> HttpResult<T> {
         let source = self.source.clone();
-        let domain = self
-            .checked
-            .uri()
-            .host()
-            .ok_or(HttpError::HttpRequestDenied)?
-            .to_owned();
+        let domain = self.checked.declaration().to_owned();
         tokio::task::spawn_blocking(move || -> Result<T> {
             if source.retired.is_cancelled() {
                 return Err(Error::Denied);

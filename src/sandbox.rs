@@ -145,6 +145,15 @@ impl RuntimePackages {
         })
     }
 
+    // The sandbox write lock excludes new invocations. Detached database
+    // cleanup can still hold an admission after the old Lib was released.
+    pub(crate) fn replacement_busy(&self, id: &str, version: &str) -> bool {
+        self.in_use(id, version)
+            || self
+                .lib_at(id, version)
+                .is_some_and(|lib| lib.database.is_paused() || lib.database.has_admissions())
+    }
+
     pub(crate) fn put(&mut self, id: &str, version: &str, default: &str, slot: ReleaseSlot) {
         let package = self.by_id.entry(id.into()).or_default();
         package.default = default.into();

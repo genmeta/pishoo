@@ -6,6 +6,69 @@ use std::convert::Infallible;
 use super::*;
 
 #[tokio::test]
+async fn direct_ip_uses_the_declared_port_and_separates_http_from_https() {
+    let (_dir, original, listener) = setup().await;
+    let address = listener.local_addr().unwrap();
+    let profile = &original.source.profile;
+    let pool = Pool::default();
+    let tls = tls(&pool, &listener, "127.0.0.1", b"http/1.1");
+    for scheme in ["http", "https"] {
+        database(profile)
+            .execute(
+                "INSERT INTO package_network_domain(package_name,package_version,domain)
+                 VALUES('agent','1.0.0',?1)",
+                [format!("{scheme}://{address}")],
+            )
+            .unwrap();
+    }
+    let source = source(profile, "1.0.0");
+    let service = |label: &'static str| {
+        service_fn(move |request: Request<hyper::body::Incoming>| async move {
+            assert_eq!(request.version(), Version::HTTP_11);
+            assert_eq!(request.uri().to_string(), PATH);
+            assert_eq!(request.headers()[header::HOST], address.to_string());
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                label.as_bytes(),
+            ))))
+        })
+    };
+    let upstream = async {
+        let (plain, _) = listener.accept().await.unwrap();
+        let http = Builder::new().serve_connection(TokioIo::new(plain), service("http"));
+        let https = async {
+            let secure = tls
+                .accept(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert_eq!(secure.get_ref().1.server_name(), None);
+            Builder::new()
+                .serve_connection(TokioIo::new(secure), service("https"))
+                .await
+        };
+        tokio::try_join!(http, https).unwrap();
+    };
+    let client = async {
+        let dns = Dns::new(&pool);
+        for scheme in ["http", "https", "http", "https"] {
+            let target = origin(&format!("{scheme}://{address}{PATH}"));
+            let permit = source
+                .prepare(OWNER, target, &Method::POST, &PATH.parse().unwrap())
+                .unwrap();
+            let response = send(&pool, &permit, empty(&permit), &dns).await.unwrap();
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                scheme
+            );
+        }
+        assert_eq!(dns.calls.load(Ordering::SeqCst), 0);
+        drop(pool);
+    };
+    timeout(LIMIT, async { tokio::join!(upstream, client) })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn http1_reuses_only_checked_sockets_and_preserves_business_responses() {
     let (_dir, permit, listener) = setup().await;
     let pool = Pool::default();

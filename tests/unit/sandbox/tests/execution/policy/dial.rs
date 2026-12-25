@@ -137,6 +137,80 @@ async fn denies_before_lookup_and_keeps_only_the_declared_resource() {
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn explicit_origins_bind_scheme_address_and_port() {
+    let resolver = dns(|_, port| {
+        assert_eq!(port, 8443);
+        Ok(answer(port, &["8.8.8.8", "192.168.1.1", "127.0.0.1"], None))
+    });
+    for (key, socket) in [
+        ("http://192.168.1.20:8080", "192.168.1.20:8080"),
+        ("http://10.0.0.12", "10.0.0.12:80"),
+        ("https://172.16.0.1:80", "172.16.0.1:80"),
+        ("http://[fd12::1]:65535", "[fd12::1]:65535"),
+        ("https://[::1]", "[::1]:443"),
+        ("https://8.8.8.8:443", "8.8.8.8:443"),
+    ] {
+        let canonical = jade_waz::archive::network_target(key).unwrap();
+        let checked = check(
+            &format!("{key}/files"),
+            Method::GET,
+            std::slice::from_ref(&canonical),
+        )
+        .unwrap();
+        assert_eq!(checked.declaration(), canonical);
+        let candidates = checked.resolve(&resolver).await.unwrap();
+        assert_eq!(candidates.sockets, [socket.parse::<SocketAddr>().unwrap()]);
+    }
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
+    for wrong in [
+        "http://192.168.1.20",
+        "https://192.168.1.20:8080",
+        "http://192.168.1.21:8080",
+    ] {
+        assert!(matches!(
+            check(
+                &format!("{wrong}/"),
+                Method::GET,
+                &["http://192.168.1.20:8080".into()]
+            ),
+            Err(Error::HttpRequestDenied)
+        ));
+    }
+    let checked = check(
+        "http://api.invalid:8443/files",
+        Method::GET,
+        &["http://api.invalid:8443".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        checked.resolve(&resolver).await.unwrap().sockets,
+        ["8.8.8.8:8443".parse::<SocketAddr>().unwrap()]
+    );
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn special_ip_ranges_are_never_dialed_even_for_declared_origins() {
+    let resolver = dns(|_, _| panic!("literal address must never use DNS"));
+    for ip in [
+        "0.0.0.0",
+        "169.254.169.254",
+        "224.0.0.1",
+        "255.255.255.255",
+        "[::]",
+        "[fe80::1]",
+        "[ff02::1]",
+    ] {
+        let key = format!("http://{ip}");
+        let checked = check(&format!("{key}/"), Method::GET, &[key]).unwrap();
+        assert!(matches!(
+            checked.resolve(&resolver).await,
+            Err(Error::DestinationIpProhibited)
+        ));
+    }
+}
+
 #[test]
 fn ordinary_paths_keep_rfc3986_segments_and_opaque_escapes() {
     let domains = ["api.invalid".into()];

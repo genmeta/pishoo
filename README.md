@@ -28,7 +28,7 @@ Pishoo takes its name from Pixiu (貔貅), an auspicious creature in ancient Chi
 Pishoo 0.9 uses per-identity SQLite configuration, name-based access control,
 and WASM components. See the [Pishoo documentation](https://docs.dhttp.net/en/docs/core-components/pishoo) for configuration and usage.
 
-This development branch supports independent package upgrades and retains previous store versions. See the [release notes](CHANGELOG.md#unreleased) and [package format](WAZ.md).
+This development branch supports independent package upgrades and retains compatible store versions. See the [release notes](CHANGELOG.md#unreleased) and [package format](WAZ.md).
 
 ### Local development build
 
@@ -250,8 +250,10 @@ certificate and key, restart the host or disable and re-enable that identity.
 
 Pishoo 0.9.5 introduces [explicit WASI HTTP addressing](WAZ.md#network-declaration-pishoo-095-and-later).
 Legacy packages keep DHttp addressing. An installed Lib with a network
-declaration can immediately reach the exact domains listed in its own
-version over public HTTPS on port 443. An empty list blocks ordinary
+declaration can reach the exact origins listed in its own version. Bare
+domains allow public HTTPS on port 443. For plain HTTP, IP addresses or
+custom ports declare an explicit origin such as `http://192.168.1.20:8080`.
+An empty list blocks ordinary
 outbound requests. To change the list, deploy a new build. Workspace
 shows each version's declaration in its package details.
 
@@ -349,7 +351,9 @@ To try ordinary HTTP without a running service, follow
 
 Online installation/update/removal publishes runtime changes immediately. `pishoo reload` is for identity/configuration reconciliation and is not an extra package activation step.
 
-A `.waz` (Wasm Archive Zip) is a standard ZIP archive. WAZ v2 stores the signed `manifest.toml`, optional `wasm/<name>.wasm`, frontend `web/` and documentation `docs/`. Installation writes each backend to `lib/<name>.wasm.<version>` and each frontend to `app/<name>.<version>/`. Standard names such as `std/comm/message` map directly into these directories. The host opens the active frontend directory directly from the package registry. Standard App paths omit the leading `std/`. Store installations and updates retain previous versions until explicit removal. Users can uninstall specific versions or the entire package. Each package's versions share its private business volume. Historical WAZ v1 signatures and legacy runtime filenames remain readable.
+A `.waz` (Wasm Archive Zip) is a standard ZIP archive. WAZ v2 stores the signed `manifest.toml`, optional `wasm/<name>.wasm`, frontend `web/` and documentation `docs/`. Installation writes each backend to `lib/<name>.wasm.<version>` and each frontend to `app/<name>.<version>/`. Standard names such as `std/comm/message` map directly into these directories. The host opens the active frontend directory directly from the package registry. Standard App paths omit the leading `std/`. Store updates retain compatible releases. Users can uninstall specific versions or the entire package. Each package's versions share its private business volume. Historical WAZ v1 signatures and legacy runtime filenames remain readable.
+
+An owner upgrade replaces older Lib versions that cannot share the target database. An older caller losing its last compatible provider also retires if a newer version of the same package is already active or included in the update. A current caller without a replacement blocks the update. Busy versions stay active and the entire request fails. This uses the existing upgrade request and preserves business data, attachments and ACLs. The updated Lib runs its own schema migration when it opens the volume.
 
 Requests use `/app/<name>/` for the active frontend and the existing business API paths for Lib execution. Standard APIs are dispatched through the selected Lib's embedded OpenAPI paths after removing `/std`. Local WASI HTTP requests are constrained by the caller’s declared dependencies. Compiled resources are indexed by complete package identity and version.
 

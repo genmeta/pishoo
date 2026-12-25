@@ -59,7 +59,7 @@ domains = ["www.baidu.com"]
 - 省略整个 `[network]` 会保留旧版 DHttp 寻址。普通主机名可能被解释成 DHttp 身份。空列表 `domains = []` 才表示显式寻址且没有预先声明的域名。
 - 域名精确匹配，最多 100 个。不要填 URL、路径、端口、通配符、IP 或 DHttp 保留名。大小写、IDNA 和末尾根点规范化后不能重复。
 - 源项目只写 `domains`。打包工具在 [WAZ v2 清单](../WAZ.md#network-declaration-pishoo-095-and-later)中生成 `network.version = 1` 和 `package.pishoo-version`。不要手改已签名的包。
-- 只允许访问声明的精确域名，使用 HTTPS 443 和系统信任根，解析结果必须有可用的公网地址。`baidu.com` 不包括 `www.baidu.com`。不支持明文 HTTP、其他端口、内网或 IP 直连。
+- 裸域名仅允许公网 HTTPS 443。明文 HTTP、其他端口或直接 IP 必须写成完整来源，例如 `http://192.168.1.20:8080`、`https://[fd00::8]:8443`。端口为 1–65535，不含路径。内网和回环服务可直接声明 IP。HTTPS 按域名或 IP 校验证书，明文 HTTP 不提供传输加密。
 - 正式版和开发版各自使用当前执行版本的声明。升级、回退或开发版同版本替换后，以实际执行的包为准。安装和部署权限应只交给可信主体。入站 ACL 继续决定谁可以调用 Lib。
 - 域名声明覆盖该主机的不同路径和常规 HTTP 方法。示例只发 GET 是组件自身的选择。不要把它做成接收任意 URL 的转发接口。
 

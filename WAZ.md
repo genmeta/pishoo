@@ -95,9 +95,13 @@ a working guest that sends a live HTTPS GET to www.baidu.com.
 
 The host accepts a top-level `[network]` table only in a
 WAZ v2 package with a backend. It requires `version = 1` and an explicit
-`domains` array with at most 100 entries. Each entry is an exact domain.
-The reader rejects IP addresses, wildcards, DHttp names, unknown fields and
-duplicates after normalization. An empty array selects explicit addressing.
+`domains` array with at most 100 entries. A bare domain permits public
+HTTPS on port 443. Explicit origins such as `http://192.168.1.20:8080`,
+`https://[fd00::1]:8443` or `http://api.example.com` select one scheme,
+host and TCP port (1–65535). Default ports are omitted in the canonical
+form. HTTPS on a DNS name at port 443 is stored as the bare domain.
+The reader rejects bare IPs, wildcards, credentials, paths, queries, fragments,
+DHttp names, unknown fields and duplicates after normalization. An empty array selects explicit addressing.
 Omitting the table preserves legacy addressing.
 
 With this table, `package.pishoo-version` must admit a stable host, exclude
@@ -107,8 +111,11 @@ also checks that its running version satisfies the signed requirement.
 The original signed manifest bytes must be retained.
 
 Both development and signed releases use their own declarations immediately.
-The host allows ordinary requests only to the listed exact names over HTTPS on
-port 443 with public DNS results. Subdomains need their own entries. An empty
+Each origin needs its own entry. DNS targets require public answers, except
+an explicit localhost origin restricted to loopback. Literal IPs can target
+public, private IPv4, unique-local IPv6 and loopback addresses. Link-local,
+unspecified and multicast addresses remain blocked. TLS verifies the original
+name or IP. Plain HTTP provides no transport encryption. An empty
 list disables ordinary outbound traffic. To change the list, ship another build.
 The host does not follow redirects. Package publication is controlled separately.
 

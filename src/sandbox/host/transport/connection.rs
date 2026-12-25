@@ -93,9 +93,19 @@ impl Connection {
         resolver: &impl dial::Resolver,
         deadline: Instant,
         candidates: Option<dial::Candidates>,
-        config: Arc<rustls::ClientConfig>,
+        pool: &super::Pool,
     ) -> Result<Self> {
         let checked = &destination.checked;
+        // Select the wire protocol before dialing. Only an explicitly checked
+        // HTTP origin can use a plain socket, including after a pool refresh.
+        let tls = match checked.uri().scheme_str() {
+            Some("https") => Some((
+                TlsConnector::from(pool.tls_config()?),
+                checked.server_name()?,
+            )),
+            Some("http") => None,
+            _ => return Err(Denied),
+        };
         let (tcp, peer) = match candidates {
             Some(approved) => checked.connect_approved(approved, deadline).await?,
             None => {
@@ -112,23 +122,23 @@ impl Connection {
         let socket = Arc::downgrade(&inspect);
         let tcp = TcpStream::from_std(raw).map_err(Error::Connect)?;
         let retired = destination.source.retired.child_token();
-        let name = checked.server_name()?;
-        let tls = TlsConnector::from(config)
-            .connect(name, tcp)
-            .await
-            .map_err(tls_error)?;
-        let sender = match tls.get_ref().1.alpn_protocol() {
-            Some(b"h2") => {
-                let (sender, protocol) = h2::client::Builder::new()
-                    .enable_push(false)
-                    .handshake(tls)
-                    .await
-                    .map_err(|_| Invalid)?;
-                drive(inspect, retired.clone(), protocol);
-                Sender::Http2(sender)
+        let sender = if let Some((connector, name)) = tls {
+            let stream = connector.connect(name, tcp).await.map_err(tls_error)?;
+            match stream.get_ref().1.alpn_protocol() {
+                Some(b"h2") => {
+                    let (sender, protocol) = h2::client::Builder::new()
+                        .enable_push(false)
+                        .handshake(stream)
+                        .await
+                        .map_err(|_| Invalid)?;
+                    drive(inspect, retired.clone(), protocol);
+                    Sender::Http2(sender)
+                }
+                None | Some(b"http/1.1") => http1(stream, inspect, retired.clone()).await?,
+                _ => return Err(Error::TlsProtocolError),
             }
-            None | Some(b"http/1.1") => http1(tls, inspect, retired.clone()).await?,
-            _ => return Err(Error::TlsProtocolError),
+        } else {
+            http1(tcp, inspect, retired.clone()).await?
         };
         let mut connection = Self {
             key,

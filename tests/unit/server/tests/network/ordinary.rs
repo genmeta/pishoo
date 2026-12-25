@@ -226,6 +226,51 @@ impl Upstream {
 }
 
 #[tokio::test]
+#[ignore = "isolated WAZ and loopback TCP, run alone"]
+async fn signed_http_origin_survives_restart_and_denies_other_ports() {
+    let root = tempfile::tempdir().unwrap();
+    dhttp::init().await.unwrap();
+    let caller = Caller::new(root.path()).await;
+    let profile = profile(root.path(), "alice");
+    let load = || load_server(profile.clone(), Arc::new(WasmRuntime::new().unwrap()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let target = format!("http://{addr}");
+    let server = load().await.unwrap();
+    install(&server, "1.0.0", &target);
+    drop(server);
+    let server = load().await.unwrap();
+    assert!(server.sandbox.read().unwrap().no_failures());
+    for other in [format!("https://{addr}"), "http://127.0.0.1:1".to_owned()] {
+        assert_eq!(
+            caller.probe(&server, true, "1.0.0", &other).await,
+            "HttpRequestDenied"
+        );
+    }
+    let upstream = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut data = Vec::new();
+        while !data.ends_with(b"\r\n\r\n") {
+            data.push(stream.read_u8().await.unwrap());
+            assert!(data.len() < 8192);
+        }
+        let head = String::from_utf8(data).unwrap().to_lowercase();
+        assert!(head.starts_with("get /test http/1.1\r\n"));
+        assert!(head.contains(&format!("\r\nhost: {addr}\r\n")));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    };
+    let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(upstream, caller.probe(&server, true, "1.0.0", &target))
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, "200:ok");
+}
+
+#[tokio::test]
 #[ignore = "isolated test roots and loopback TCP/UDP, run alone"]
 async fn signed_waz_lifecycle() {
     let root = tempfile::tempdir().unwrap();

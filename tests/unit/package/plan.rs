@@ -138,6 +138,7 @@ fn recheck_distinguishes_rebound_publishers_and_dependencies_from_root_promotion
     };
     let original = installed(package("provider", "0.3.9", &[]));
     let mut baseline = Baseline {
+        retired: BTreeSet::new(),
         installed: catalog(vec![original.clone()]),
         reused: BTreeSet::from([("provider".into(), "0.3.9".into())]),
     };
@@ -178,6 +179,7 @@ fn recheck_detects_a_default_change_even_without_any_row_change() {
         releases: entries.iter().cloned().map(installed).collect(),
     };
     let baseline = Baseline {
+        retired: BTreeSet::new(),
         installed: snapshot("0.3.9"),
         reused: BTreeSet::new(),
     };

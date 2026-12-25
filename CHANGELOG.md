@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- Accept explicitly declared HTTP and HTTPS origins with custom ports, IPv4 and IPv6, including private and loopback services. Bare domains retain public HTTPS on port 443.
+
 - Allow local calls between trusted standard Libs for all business methods. The selected Lib checks the caller and origin. The host ignores the former OpenAPI service authorization flag.
 - Keep WAZ v1 dependencies exact across installation and restart. Interpret bare WAZ v2 requirements, including historical releases, using Cargo compatibility rules.
-- Resolve installation dependencies on the host. Discover update candidates from Registry metadata, verify them on installation and retain prior store releases.
+- Resolve installation dependencies on the host. Discover update candidates from Registry metadata, verify them on installation and retain compatible store releases. An owner upgrade retires incompatible database readers and superseded callers that lose their last provider in the same transaction.
 - Preserve the concrete Lib pins sent by the published Workspace 0.4.2 and Introduction 0.1.7 frontends when importing their signed archives with `compat-wire`.
 - Report Registry policy refusals without suggesting a retry for a publisher conflict.
 - Provide a mounted App with its selected Lib versions on the authorized entry HEAD. Visitors need no access to the package catalog.
