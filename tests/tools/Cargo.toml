@@ -9,7 +9,7 @@ autobins = false
 
 # This standalone workspace must use the same pre-release source as the host.
 [patch.crates-io]
-jade-waz = { git = "https://github.com/genmeta/gmutils.git", rev = "7f72d750d0d01a4a21cd50efcdc2553b40349164" }
+jade-waz = { git = "https://github.com/genmeta/gmutils.git", rev = "663b16f9338dc5090f993b4635ec115d004af142" }
 
 [[bin]]
 name = "pishoo-client"

@@ -73,6 +73,20 @@ pub(crate) fn publisher(name: &str, owner: char) -> dhttp::LocalAuthority {
     .unwrap()
 }
 
+pub(crate) fn database_backend(requirements: &[&str]) -> Vec<u8> {
+    let mut wasm =
+        include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm").to_vec();
+    let name = b"pishoo:db-lib-versions";
+    for raw in requirements {
+        let len = 1 + name.len() + raw.len();
+        assert!(len < 128);
+        wasm.extend([0, len as u8, name.len() as u8]);
+        wasm.extend(name);
+        wasm.extend(raw.as_bytes());
+    }
+    wasm
+}
+
 pub(crate) fn package_fixture(
     document: &Value,
     backend: &[u8],

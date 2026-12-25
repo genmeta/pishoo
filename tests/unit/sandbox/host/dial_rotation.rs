@@ -1,5 +1,6 @@
 //! Only these isolated fixtures may replace a DNS answer with a local peer.
 use super::*;
+use http::uri::Scheme;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) fn test_peer(answer: &Answer, until: Instant) -> Option<Candidates> {

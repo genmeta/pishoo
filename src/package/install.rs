@@ -151,8 +151,10 @@ fn commit(
         }
     }
 
+    // Only after the CRL checks: a rejection above can commit its cache.
+    // The catalog lock and sandbox write lock span retirement and activation.
+    let mut replaced = retire_incompatible(&root, &tx, &previous, baseline, packages, sandbox)?;
     let mut stage = InstallStage::new(profile, &root)?;
-    let mut replaced = Vec::new();
     let mut routes = BTreeMap::new();
     for candidate in packages {
         let metadata = candidate.registration();
@@ -218,10 +220,121 @@ fn commit(
         register_routes(&mut routes, &lib.id, &lib.openapi)?;
     }
     let definitions = stage.verify(&tx, profile, &storage, &sandbox.runtime)?;
-    // Store upgrades retain every installed version until explicit removal.
+    if !baseline.retired.is_empty() {
+        check_rebindings(&root, &previous, &definitions, &replaced, packages, sandbox)?;
+    }
     let mut next = stage.load(profile, sandbox, &definitions, compiled, &replaced)?;
     stage.publish(tx, &previous, &mut next, &replaced)?;
     sandbox.replace_packages(next);
+    Ok(())
+}
+
+// save_package sets a new default before the deferred FK is checked.
+// An already upgraded caller keeps its current default. InstallStage
+// retires the same files and runtime slots as the catalog transaction.
+fn retire_incompatible<'a>(
+    root: &File,
+    tx: &rusqlite::Transaction<'_>,
+    previous: &'a registry::Catalog,
+    baseline: &Baseline,
+    packages: &[Release],
+    sandbox: &Sandbox,
+) -> Result<Vec<&'a Registration>> {
+    if baseline.retired.is_empty() {
+        return Ok(Vec::new());
+    }
+    let targets: Vec<_> = packages
+        .iter()
+        .filter(|candidate| candidate.request_index.is_some() && !candidate.is_development())
+        .map(Release::registration)
+        .collect();
+    let conflict = || super::conflict("package_version_conflict");
+    if super::plan::retirements(previous, &targets)? != baseline.retired {
+        return Err(conflict());
+    }
+    let mut retired = Vec::with_capacity(baseline.retired.len());
+    for (name, version) in &baseline.retired {
+        let old = previous.get(name, version).ok_or_else(conflict)?;
+        let (new, bound) = if let Some(candidate) = packages
+            .iter()
+            .find(|p| p.request_index.is_some() && p.registration().name == *name)
+        {
+            (
+                candidate.registration(),
+                candidate.previous().unwrap_or(old),
+            )
+        } else {
+            // Only an obsolete caller can lose a provider outside the batch.
+            // Its replacement must already be installed, loaded and usable.
+            let active = previous.active(name).ok_or_else(conflict)?;
+            if !sandbox.release_ready(root, active)? {
+                return Err(signing::policy(
+                    "package_load_failed",
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                ));
+            }
+            (active, old)
+        };
+        if bound.id != old.id
+            || bound.version != old.version
+            || bound.author_owner_hash != new.author_owner_hash
+            || !matches!(new.binding()?.origin, super::ReleaseOrigin::Store { .. })
+        {
+            return Err(super::conflict("publisher_ownership_conflict"));
+        }
+        if sandbox.replacement_busy(&old.id, version) {
+            return Err(super::conflict("package_busy"));
+        }
+        if tx.execute(
+            "DELETE FROM package_release WHERE name=?1 AND version=?2",
+            [name, version],
+        )? != 1
+        {
+            return Err(conflict());
+        }
+        retired.push(old);
+    }
+    Ok(retired)
+}
+
+// A retained caller may select an older compatible provider after the
+// previous highest match is retired. Verify that provider's actual files
+// and its transitive dependencies, excluding the newly staged artifacts.
+fn check_rebindings(
+    root: &File,
+    previous: &registry::Catalog,
+    definitions: &registry::Catalog,
+    retired: &[&Registration],
+    packages: &[Release],
+    sandbox: &Sandbox,
+) -> Result<()> {
+    let before = super::ReleaseGraph::installed(previous.registrations());
+    let after = super::ReleaseGraph::installed(definitions.registrations());
+    let mut replacements = Vec::new();
+    for edge in definitions.registrations().flat_map(|r| &r.dependencies) {
+        if before
+            .provider(edge)
+            .is_some_and(|old| retired.contains(&old))
+        {
+            replacements.push(
+                after
+                    .provider(edge)
+                    .ok_or_else(|| super::conflict("dependency_version_conflict"))?,
+            );
+        }
+    }
+    for row in after.closure(replacements)?.into_values() {
+        if !packages
+            .iter()
+            .any(|p| p.registration().id == row.id && p.registration().version == row.version)
+            && !sandbox.release_ready(root, row)?
+        {
+            return Err(signing::policy(
+                "package_load_failed",
+                http::StatusCode::SERVICE_UNAVAILABLE,
+            ));
+        }
+    }
     Ok(())
 }
 

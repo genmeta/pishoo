@@ -63,7 +63,10 @@ async fn joined_task_discussion_over_h3() {
         );
     }
     if let Some(fixtures) = std::env::var_os("PISHOO_RELEASE_FIXTURES") {
-        exercise_store_upgrade(&zero, &Path::new(&fixtures).join("new")).await;
+        let dir = Path::new(&fixtures).join("new");
+        // Both upgrade orders must keep ordinary conversations usable.
+        exercise_store_upgrade(&zero, &dir, false).await;
+        exercise_store_upgrade(&alice, &dir, true).await;
     }
     let (subject, bob_subject) = approve_contacts(&alice, &bob).await;
     let (a, b) = (&alice.endpoint, &bob.endpoint);
@@ -727,13 +730,14 @@ async fn collaborate(
 
 // Seed a real released volume, switch only the components, then read the
 // same history. A local Task development build is never the release baseline.
-async fn exercise_store_upgrade(server: &Server, dir: &Path) {
+async fn exercise_store_upgrade(server: &Server, dir: &Path, message_first: bool) {
     for (id, files) in released::communication_files(dir) {
         load_guest(server, id, jade_waz::archive::waz_backend(&files).unwrap());
     }
     let own = &server.endpoint;
-    let group = "/std/comm/group/zero.ai~%23archive";
-    let path = "/std/comm/message/zero.ai~%23archive";
+    let name = server.name().strip_suffix(".dhttp.net").unwrap();
+    let group = &format!("/std/comm/group/{name}~%23archive");
+    let path = &format!("/std/comm/message/{name}~%23archive");
     let room = json_request(
         own,
         server,
@@ -756,22 +760,49 @@ async fn exercise_store_upgrade(server: &Server, dir: &Path) {
     .await;
     let previous = json_request(own, server, Method::GET, path, Value::Null, StatusCode::OK).await;
     assert_eq!(original["seq"], 1);
-    for (id, key) in [
+    let mut upgrades = [
         ("std/comm/group", "PISHOO_GROUP_WAZ"),
         ("std/comm/message", "PISHOO_MESSAGE_WAZ"),
-    ] {
+    ];
+    if message_first {
+        upgrades.reverse();
+    }
+    for (i, (id, key)) in upgrades.into_iter().enumerate() {
         let waz = std::fs::read(std::env::var_os(key).unwrap()).unwrap();
         let files = jade_waz::archive::waz_read(&waz).unwrap();
         load_guest(server, id, jade_waz::archive::waz_backend(&files).unwrap());
+        let upgraded =
+            json_request(own, server, Method::GET, group, Value::Null, StatusCode::OK).await;
+        assert_eq!(upgraded["etag"], room["etag"]);
+        assert_eq!(
+            json_request(own, server, Method::GET, path, Value::Null, StatusCode::OK).await,
+            previous
+        );
+        let replay = json_request(
+            own,
+            server,
+            Method::PUT,
+            path,
+            draft.clone(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(replay, original);
+        if message_first && i == 0 {
+            // The base dependency admits the published Group, but the Task
+            // operation must fail negotiation before the old list runs.
+            let (status, _, _) = send(
+                own,
+                server,
+                Method::GET,
+                "/std/comm/message/list?task=self",
+                &[],
+                b"",
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
+        }
     }
-    let upgraded = json_request(own, server, Method::GET, group, Value::Null, StatusCode::OK).await;
-    assert_eq!(upgraded["etag"], room["etag"]);
-    assert_eq!(
-        json_request(own, server, Method::GET, path, Value::Null, StatusCode::OK).await,
-        previous
-    );
-    let replay = json_request(own, server, Method::PUT, path, draft, StatusCode::OK).await;
-    assert_eq!(replay, original);
     let after = json_request(
         own,
         server,

@@ -120,12 +120,26 @@ pub(super) async fn prepare(
         let (package, proof) = download_release(endpoint, author, &old.name, version, None).await?;
         let mut release = Release::new(package, &proof, Some(index));
         release.bind_publisher(endpoint, catalog).await?;
-        // A batch cannot make an otherwise blocked single upgrade eligible.
-        if requests.len() > 1 {
-            check(baseline, std::slice::from_ref(&release))?;
-        }
         releases.push(release);
     }
+    let targets = releases
+        .iter()
+        .map(Release::registration)
+        .collect::<Vec<_>>();
+    let retired = package::plan::retirements(catalog, &targets)?;
+    // Only replacements and their superseded callers need a joint decision.
+    // Unrelated updates still have to work against the original snapshot.
+    if requests.len() > 1 {
+        for release in &releases {
+            if !retired
+                .iter()
+                .any(|(name, _)| name == &release.registration().name)
+            {
+                check(baseline, std::slice::from_ref(release))?;
+            }
+        }
+    }
+    baseline.retired = retired;
     baseline.reused = check(baseline, &releases)?;
     Ok(releases)
 }
@@ -147,23 +161,13 @@ async fn latest(
     if old.is_development() || old.package_sha256.is_none() && !old.has_bound_publisher() {
         return Ok(None);
     }
-    let allowed = catalog
-        .versions(name)
-        .iter()
-        .filter(|row| old.has_lib && row.release.has_lib)
-        .filter_map(|row| row.release.display.db_lib_versions.as_deref())
-        .map(|raw| {
-            package::version::Requirement::dependency(raw).ok_or_else(|| {
-                crate::Error::InvalidConfig("invalid shared database requirement".into())
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // A shared database constraint can require replacing the old Lib.
+    // Only the verified archive supplies the new release's constraint.
     for candidate in discovery::history(endpoint, name, author, Some(version)).await? {
-        if !allowed.iter().all(|req| req.accepts(&candidate.version))
-            || !candidate
-                .dependencies
-                .iter()
-                .all(|edge| available.provider(edge).is_some())
+        if !candidate
+            .dependencies
+            .iter()
+            .all(|edge| available.provider(edge).is_some())
         {
             continue;
         }

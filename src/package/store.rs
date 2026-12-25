@@ -713,6 +713,16 @@ async fn acquire(
             pending.push((author, name.to_owned(), version));
         }
     }
+    // Older Workspace releases submit owner upgrades on the install route.
+    // Dependencies acquired implicitly must never remove installed releases.
+    if !deploying {
+        let roots = resources
+            .iter()
+            .filter(|r| r.request_index.is_some())
+            .map(Release::registration)
+            .collect::<Vec<_>>();
+        baseline.retired = super::plan::retirements(&baseline.installed, &roots)?;
+    }
     baseline.validate(&resources)?;
     publish(profile, sandbox, baseline, resources).await
 }

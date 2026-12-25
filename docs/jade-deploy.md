@@ -19,8 +19,11 @@ groups two independently authorized methods on `/std/sys/deploy`. Grant POST
 for installation and replacement, DELETE for removal, or both for the full set.
 The caller needs ordinary DHTTP credentials. Grant these operations only to
 trusted developers. A developer with POST access can change a Lib's declared
-domains by deploying a new build, even at the same development version.
-The Lib can immediately reach those exact domains over public HTTPS on port 443.
+destinations by deploying a new build, even at the same development version.
+A bare domain permits public HTTPS on port 443. An explicit HTTP or HTTPS
+origin can also select a port, a private IP or a loopback service.
+Review the [network declaration](../WAZ.md#network-declaration-pishoo-095-and-later)
+before granting deployment access.
 Reading pages, invoking APIs and managing signed packages require the
 corresponding permissions.
 

@@ -1,4 +1,4 @@
-//! The WASI adapter checks the selected release for every HTTPS request.
+//! The WASI adapter checks the selected release for every HTTP(S) request.
 //! The pool never follows a Location, retries a request, or resolves a URI.
 use std::{
     collections::VecDeque,
@@ -123,15 +123,7 @@ impl Pool {
                 if registration.is_none() {
                     registration = Some(destination.before_lookup().await?);
                 }
-                Connection::open(
-                    destination,
-                    key,
-                    resolver,
-                    deadline,
-                    candidates,
-                    self.tls_config()?,
-                )
-                .await
+                Connection::open(destination, key, resolver, deadline, candidates, self).await
             })
             .await
             .map_err(|_| Error::ConnectionTimeout)??;

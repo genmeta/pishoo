@@ -11,7 +11,7 @@ ALTER TABLE package_release ADD COLUMN network_version INTEGER NOT NULL DEFAULT 
     instr(component_sha256,char(0))=0 AND component_sha256 NOT GLOB '*[^0-9a-f]*'
   ));
 
--- The shared reader supplies canonical domain names. The extra key keeps
+-- The shared reader supplies canonical DNS names and origins. The extra key keeps
 -- declarations attached only to explicit releases, even during replacement.
 -- Domain keys exclude empty/malformed labels, the DHttp namespace
 -- and numeric final labels (including 0x-prefixed IPv4). The generated GLOB
@@ -20,14 +20,21 @@ CREATE UNIQUE INDEX release_network_mode ON package_release(name,version,network
 CREATE TABLE package_network_domain (
   package_name TEXT NOT NULL,
   package_version TEXT NOT NULL,
-  domain TEXT NOT NULL CHECK(length(domain) BETWEEN 1 AND 253 AND instr(domain,char(0))=0
+  domain TEXT NOT NULL CHECK(instr(domain,char(0))=0 AND (
+    (length(domain) BETWEEN 1 AND 253
     AND domain NOT GLOB '*[^a-z0-9.-]*'
     AND domain <> 'dhttp.net' AND domain NOT GLOB '*.dhttp.net'
     AND domain NOT GLOB '[.-]*' AND domain NOT GLOB '*[.-]'
     AND instr(domain,'..')=0 AND instr(domain,'.-')=0 AND instr(domain,'-.')=0
     AND (length(domain)<=63 OR domain NOT GLOB ('*'||replace(printf('%064d',0),'0','[^.]')||'*'))
     AND substr(rtrim('.'||domain,'0123456789'),-1) <> '.'
-    AND substr(rtrim('.'||domain,'0123456789abcdef'),-3) <> '.0x'),
+    AND substr(rtrim('.'||domain,'0123456789abcdef'),-3) <> '.0x')
+    OR (length(domain) BETWEEN 8 AND 267
+        AND (domain GLOB 'http://?*' OR domain GLOB 'https://?*')
+        AND instr(substr(domain,instr(domain,'://')+3),'/')=0
+        AND replace(replace(domain,'[',''),']','') NOT GLOB '*[^a-z0-9.:/-]*'
+        AND instr(domain,'@')=0 AND instr(domain,'?')=0 AND instr(domain,'#')=0)
+  )),
   network_version INTEGER AS (1),
   PRIMARY KEY(package_name,package_version,domain),
   FOREIGN KEY(package_name,package_version,network_version)

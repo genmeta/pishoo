@@ -14,11 +14,123 @@ fn conflict() -> Error {
     super::conflict("dependency_version_conflict")
 }
 
+fn permits_database(row: &Registration, version: &Version) -> Result<bool> {
+    let Some(raw) = row.display.db_lib_versions.as_deref() else {
+        return Ok(true);
+    };
+    let requirement = Requirement::dependency(raw).ok_or_else(|| {
+        Error::InvalidConfig(format!(
+            "invalid database version requirement for {}",
+            row.id
+        ))
+    })?;
+    Ok(requirement.accepts(version))
+}
+
+fn key(row: &Registration) -> (String, String) {
+    (row.name.clone(), row.version.as_str().to_owned())
+}
+
+// Only an owner-authorized upgrade can retire a release. First remove the
+// incompatible readers of each updated volume. Then discard old callers
+// only if they lost their last provider and a newer release takes over
+// (in this batch or already installed as the current default).
+pub(super) fn retirements(
+    catalog: &Catalog,
+    targets: &[&Registration],
+) -> Result<BTreeSet<(String, String)>> {
+    let mut retired = BTreeSet::new();
+    let mut replaceable = BTreeSet::new();
+    for &new in targets {
+        let Some(default) = catalog.active(&new.name) else {
+            continue;
+        };
+        let version = new.version.parsed().ok_or_else(conflict)?;
+        if new.is_development()
+            || default.is_deployed_waz()
+            || default.version.parsed().is_none_or(|v| v >= version)
+        {
+            continue;
+        }
+        for installed in catalog.versions(&new.name) {
+            let old = &installed.release;
+            let previous = old.version.parsed().ok_or_else(conflict)?;
+            if previous >= version || old.is_deployed_waz() {
+                continue;
+            }
+            if old.id != new.id
+                || (old.author_owner_hash.is_some()
+                    && old.author_owner_hash != new.author_owner_hash)
+            {
+                return Err(super::conflict("publisher_ownership_conflict"));
+            }
+            if old.has_lib && !new.has_lib || old.has_app && !new.has_app {
+                return Err(super::conflict("package_resource_conflict"));
+            }
+            if old.has_lib
+                && (!permits_database(new, previous)? || !permits_database(old, version)?)
+            {
+                retired.insert(key(old));
+            }
+            replaceable.insert(key(old));
+        }
+    }
+    if retired.is_empty() {
+        return Ok(retired);
+    }
+
+    let before = ReleaseGraph::installed(catalog.registrations());
+    loop {
+        let remaining = || {
+            catalog
+                .registrations()
+                .filter(|r| !retired.contains(&key(r)))
+        };
+        let after = ReleaseGraph::installed(remaining().chain(targets.iter().copied()));
+        let mut lost = Vec::new();
+        let mut blocked = Vec::new();
+        for old in remaining() {
+            if old
+                .dependencies
+                .iter()
+                .any(|edge| before.provider(edge).is_some() && after.provider(edge).is_none())
+            {
+                let upgraded = catalog.active(&old.name).is_some_and(|current| {
+                    current.id == old.id
+                        && old.has_bound_publisher()
+                        && old.author_owner_hash == current.author_owner_hash
+                        && old
+                            .version
+                            .parsed()
+                            .zip(current.version.parsed())
+                            .is_some_and(|(a, b)| a < b)
+                        && (!old.has_app || current.has_app)
+                        && (!old.has_lib || current.has_lib)
+                });
+                if replaceable.contains(&key(old)) || upgraded {
+                    lost.push(key(old));
+                } else {
+                    blocked.push((old.id.clone(), old.version.as_str().to_owned()));
+                }
+            }
+        }
+        if !blocked.is_empty() {
+            return Err(Error::PackageInUse(blocked));
+        }
+        if lost.is_empty() {
+            return Ok(retired);
+        }
+        retired.extend(lost);
+    }
+}
+
 // Retain only local facts from the beginning of the request. In particular,
 // a store response cannot claim that another release was installed already.
 pub(super) struct Baseline {
     pub(super) installed: Catalog,
     pub(super) reused: BTreeSet<(String, String)>,
+    // Derived from verified store releases, never supplied by a request.
+    pub(super) retired: BTreeSet<(String, String)>,
 }
 
 impl Baseline {
@@ -26,6 +138,7 @@ impl Baseline {
         Ok(Self {
             installed: super::registry::release_snapshot(profile)?,
             reused: BTreeSet::new(),
+            retired: BTreeSet::new(),
         })
     }
 
@@ -56,6 +169,7 @@ impl Baseline {
             self.installed
                 .registrations()
                 .filter(|row| !replaced.contains(row.name.as_str()) || !row.is_development())
+                .filter(|row| self.retired.is_empty() || !self.retired.contains(&key(row)))
                 .map(|r| proven.get(r.name.as_str()).copied().unwrap_or(r)),
             releases.iter().map(super::store::Release::registration),
         )
@@ -71,6 +185,7 @@ impl Baseline {
     ) -> Result<()> {
         let mut affected: BTreeMap<_, _> = changes.map(|name| (name, false)).collect();
         affected.extend(self.reused.iter().map(|(name, _)| (name.as_str(), true)));
+        affected.extend(self.retired.iter().map(|(name, _)| (name.as_str(), false)));
         for (key, reused) in affected {
             let before = self.installed.versions(key);
             let after = current.versions(key);
@@ -138,18 +253,11 @@ impl<'a> ReleaseGraph<'a> {
             let Some(raw) = row.display.db_lib_versions.as_deref() else {
                 continue;
             };
-            let requirement = Requirement::dependency(raw).ok_or_else(|| {
-                Error::InvalidConfig(format!(
-                    "invalid database version requirement for {}",
-                    row.id
-                ))
-            })?;
-            // Cargo requirements intersect into a single interval of stable releases.
-            if let Some(version) = [*oldest, newest]
-                .into_iter()
-                .find(|v| !requirement.accepts(v))
-            {
-                return Err(self.database_conflict(row, raw, version));
+            // A Cargo requirement on stable releases describes one interval.
+            for v in [*oldest, newest] {
+                if !permits_database(row, v)? {
+                    return Err(self.database_conflict(row, raw, v));
+                }
             }
         }
         Ok(())

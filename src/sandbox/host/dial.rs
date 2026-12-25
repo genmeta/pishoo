@@ -1,4 +1,4 @@
-//! Preserve the declared DNS name through HTTPS, without following
+//! Preserve the exact declared origin through HTTP and HTTPS, without following
 //! redirects, using proxies, or doing a second lookup when dialing.
 use std::{
     collections::HashSet,
@@ -7,10 +7,7 @@ use std::{
     time::Duration,
 };
 
-use http::{
-    Method, Uri,
-    uri::{PathAndQuery, Scheme},
-};
+use http::{Method, Uri, uri::PathAndQuery};
 use rustls::pki_types::ServerName;
 use tokio::{
     net::{TcpStream, lookup_host},
@@ -36,7 +33,10 @@ const MAX_AGE: Duration = Duration::from_secs(60);
 /// The selected component supplies only the request. The declaration
 /// belongs to the exact release the host loaded.
 pub struct Checked {
+    // Canonical declaration key, also checked in the installed catalog.
     domain: String,
+    host: Host,
+    port: u16,
     method: Method,
     uri: Uri,
 }
@@ -48,15 +48,24 @@ impl Checked {
         resource: &PathAndQuery,
         domains: &[String],
     ) -> Result<Self> {
-        let Host::Domain(domain) = origin.host else {
-            return Err(Denied);
+        let default = match origin.scheme.as_str() {
+            "https" => 443,
+            "http" => 80,
+            _ => return Err(Denied),
         };
-        if origin.scheme != Scheme::HTTPS
-            || origin.port != 443
-            || !domains.contains(&domain)
-            || !jade_waz::archive::network_domain(&domain)
-                .is_ok_and(|canonical| canonical == domain)
-        {
+        let host = match &origin.host {
+            Host::Domain(name) => name.clone(),
+            Host::Ip(std::net::IpAddr::V4(ip)) => ip.to_string(),
+            Host::Ip(std::net::IpAddr::V6(ip)) => format!("[{ip}]"),
+        };
+        let authority = if origin.port == default {
+            host
+        } else {
+            format!("{host}:{}", origin.port)
+        };
+        let domain = jade_waz::archive::network_target(&format!("{}://{authority}", origin.scheme))
+            .map_err(|_| Denied)?;
+        if !domains.contains(&domain) {
             return Err(Denied);
         }
         if method == Method::CONNECT {
@@ -64,13 +73,15 @@ impl Checked {
         }
         check_path(resource.path())?;
         let uri = Uri::builder()
-            .scheme(Scheme::HTTPS)
-            .authority(domain.as_str())
+            .scheme(origin.scheme)
+            .authority(authority)
             .path_and_query(resource.clone())
             .build()
             .map_err(|_| Invalid)?;
         Ok(Self {
             domain,
+            host: origin.host,
+            port: origin.port,
             method: method.clone(),
             uri,
         })
@@ -84,14 +95,33 @@ impl Checked {
         &self.uri
     }
 
+    pub(in crate::sandbox) fn declaration(&self) -> &str {
+        &self.domain
+    }
+
     pub fn server_name(&self) -> Result<ServerName<'static>> {
-        self.domain.clone().try_into().map_err(|_| Invalid)
+        match &self.host {
+            Host::Domain(domain) => domain.clone().try_into().map_err(|_| Invalid),
+            Host::Ip(ip) => Ok(ServerName::IpAddress((*ip).into())),
+        }
     }
 
     pub async fn resolve(&self, resolver: &impl Resolver) -> Result<Candidates> {
+        let name = match &self.host {
+            Host::Domain(name) => name,
+            Host::Ip(ip) => {
+                if !address::literal(*ip) {
+                    return Err(Prohibited);
+                }
+                return Ok(Candidates {
+                    sockets: vec![SocketAddr::new(*ip, self.port)],
+                    until: Instant::now() + MAX_AGE,
+                });
+            }
+        };
         let answer =
             resolver
-                .lookup(&self.domain, 443)
+                .lookup(name, self.port)
                 .await
                 .map_err(|error| match error.kind() {
                     ErrorKind::TimedOut => Error::DnsTimeout,
@@ -113,7 +143,15 @@ impl Checked {
             .addresses
             .into_iter()
             .filter_map(canonical_socket)
-            .filter(|addr| addr.port() == 443 && public(addr.ip()) && seen.insert(*addr))
+            .filter(|addr| {
+                // A DNS answer cannot turn a public name into LAN access.
+                let allowed = if name == "localhost" && self.domain.contains("://") {
+                    addr.ip().is_loopback()
+                } else {
+                    public(addr.ip())
+                };
+                addr.port() == self.port && allowed && seen.insert(*addr)
+            })
             .collect();
         if sockets.is_empty() {
             return Err(Prohibited);

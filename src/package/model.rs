@@ -1,5 +1,5 @@
 //! Release facts shared by verified inputs, the identity database and the runtime.
-use jade_waz::archive::{Network, network_domain};
+use jade_waz::archive::{Network, network_target};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -219,7 +219,7 @@ impl Registration {
             if domains.len() > 100
                 || domains
                     .iter()
-                    .any(|name| !network_domain(name).is_ok_and(|canonical| &canonical == name))
+                    .any(|name| !network_target(name).is_ok_and(|canonical| &canonical == name))
             {
                 return Err(crate::Error::InvalidConfig(
                     "invalid package network domains".into(),

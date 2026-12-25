@@ -38,16 +38,7 @@ pub(super) fn release(
 }
 
 fn database_release(version: &str, requirements: &[&str]) -> (String, Vec<u8>) {
-    let mut wasm =
-        include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm").to_vec();
-    let name = b"pishoo:db-lib-versions";
-    for raw in requirements {
-        let len = 1 + name.len() + raw.len();
-        assert!(len < 128);
-        wasm.extend([0, len as u8, name.len() as u8]);
-        wasm.extend(name);
-        wasm.extend(raw.as_bytes());
-    }
+    let wasm = super::packages::database_backend(requirements);
     let doc = json!({
         "openapi":"3.1.0","info":{"title":"Notes","version":version,"description":"Notes","license":{"name":"MIT"}},
         "x-pishoo":{"publisher":"alice.dhttp.net","name":"notes","dependencies":[]},
@@ -112,6 +103,151 @@ fn shared_database_policy_rejects_before_activation_and_survives_restart() {
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
         9
+    );
+}
+
+#[test]
+fn updating_a_caller_first_keeps_it_usable_when_its_obsolete_pin_later_expires() {
+    let (_root, profile, mut sandbox) = test_host();
+    install_packages(
+        &profile,
+        &[
+            database_release("0.3.1", &["=0.3.1"]),
+            release("reader", "1.0.0", true, &[("notes", "0.3.1")]),
+        ],
+        &mut sandbox,
+    )
+    .unwrap();
+
+    let (_, bytes, proof) = super::packages::with_proof(database_release("0.3.2", &["=0.3.2"]));
+    let verified =
+        store::verify_release(&bytes, &proof, "alice.dhttp.net", "notes", "0.3.2").unwrap();
+    let mut batch = [store::Release::new(verified, &proof, Some(0))];
+    assert!(matches!(
+        plan::retirements(
+            &release_snapshot(&profile).unwrap(),
+            &[batch[0].registration()]
+        ),
+        Err(Error::PackageInUse(_))
+    ));
+
+    // The update of the reader does not itself discard a compatible version.
+    install_packages(
+        &profile,
+        &[release("reader", "1.1.0", true, &[])],
+        &mut sandbox,
+    )
+    .unwrap();
+    let mut baseline = plan::Baseline::read(&profile).unwrap();
+    baseline.retired = plan::retirements(&baseline.installed, &[batch[0].registration()]).unwrap();
+    assert_eq!(
+        baseline.retired,
+        std::collections::BTreeSet::from([
+            ("reader".into(), "1.0.0".into()),
+            ("notes".into(), "0.3.1".into())
+        ])
+    );
+    baseline.validate(&batch).unwrap();
+    let prepared = install::compile_releases(&sandbox.runtime, &profile, &mut batch).unwrap();
+    install::install_precompiled(&profile, &batch, prepared, &mut sandbox, &baseline).unwrap();
+    let mut cold = Sandbox::new(sandbox.runtime.clone());
+    cold.load_libs(&profile).unwrap();
+    assert!(cold.no_failures());
+    assert_eq!(cold.app("alice.dhttp.net/reader").unwrap().0, "1.1.0");
+    assert!(!profile.join("app/reader.1.0.0").exists());
+    assert!(cold.lib_at("alice.dhttp.net/notes", "0.3.2").is_some());
+    assert!(cold.lib_at("alice.dhttp.net/notes", "0.3.1").is_none());
+}
+
+#[test]
+fn in_place_upgrade_preserves_volume_and_acl_and_rolls_back_a_failed_commit() {
+    let (_root, profile, mut sandbox) = test_host();
+    let old = database_release("0.3.1", &["=0.3.1"]);
+    let id = old.0.clone();
+    install_packages(&profile, &[old], &mut sandbox).unwrap();
+    let old_file = profile.join("lib/notes.wasm.0.3.1");
+    let new_file = profile.join("lib/notes.wasm.0.3.2");
+    let original = std::fs::read(&old_file).unwrap();
+    let volume = lib_data_path(&profile, &id);
+    let data = volume.join("database");
+    rusqlite::Connection::open(&data).unwrap().execute_batch(
+        "CREATE TABLE note(id INTEGER PRIMARY KEY); INSERT INTO note VALUES(7); PRAGMA user_version=9;"
+    ).unwrap();
+    let attachment = volume.join("attachment");
+    std::fs::write(&attachment, b"retained").unwrap();
+    let db =
+        crate::setup::open_config(&profile, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    db.execute_batch(
+        "INSERT INTO access_rule(grantee,method,api,effect,created_at,updated_at)
+            VALUES('*?', 'GET', '/notes', 'allow', 1, 1);
+         CREATE TABLE fail_commit(name TEXT REFERENCES package(name) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER reject_retirement AFTER DELETE ON package_release WHEN OLD.name='notes'
+            BEGIN INSERT INTO fail_commit VALUES('missing'); END;",
+    )
+    .unwrap();
+    let before = release_snapshot(&profile).unwrap();
+    let (_, bytes, proof) = super::packages::with_proof(database_release("0.3.2", &["=0.3.2"]));
+    let attempt = |sandbox: &mut Sandbox| {
+        let verified = store::verify_release(&bytes, &proof, "alice.dhttp.net", "notes", "0.3.2")?;
+        let mut batch = [store::Release::new(verified, &proof, Some(0))];
+        let mut baseline = plan::Baseline::read(&profile)?;
+        baseline.retired = plan::retirements(&baseline.installed, &[batch[0].registration()])?;
+        assert!(baseline.retired.contains(&("notes".into(), "0.3.1".into())));
+        baseline.validate(&batch)?;
+        let prepared = install::compile_releases(&sandbox.runtime, &profile, &mut batch)?;
+        install::install_precompiled(&profile, &batch, prepared, sandbox, &baseline)
+    };
+    let held = sandbox.lib(&id).unwrap().clone();
+    let retired = held.stream_retired.clone();
+    assert_policy(attempt(&mut sandbox).unwrap_err(), "package_busy");
+    assert_eq!(release_snapshot(&profile).unwrap(), before);
+    drop(held);
+
+    // Fail at SQLite commit, after the old files have been moved into staging.
+    assert!(matches!(
+        attempt(&mut sandbox),
+        Err(Error::ConfigDatabase(_))
+    ));
+    assert_eq!(release_snapshot(&profile).unwrap(), before);
+    assert_eq!(std::fs::read(&old_file).unwrap(), original);
+    assert!(!new_file.exists());
+    assert!(!retired.is_cancelled());
+    assert!(sandbox.lib_at(&id, "0.3.1").is_some());
+
+    db.execute_batch("DROP TRIGGER reject_retirement").unwrap();
+    attempt(&mut sandbox).unwrap();
+    assert!(retired.is_cancelled());
+    assert!(!old_file.exists());
+    assert!(new_file.is_file());
+    let mut cold = Sandbox::new(sandbox.runtime.clone());
+    cold.load_libs(&profile).unwrap();
+    for host in [&sandbox, &cold] {
+        assert!(host.no_failures());
+        assert!(host.lib_at(&id, "0.3.1").is_none());
+        assert_eq!(host.lib(&id).unwrap().openapi.info.version, "0.3.2");
+    }
+    let notes = rusqlite::Connection::open(&data).unwrap();
+    assert_eq!(
+        notes
+            .query_row("SELECT id FROM note", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        7
+    );
+    assert_eq!(
+        notes
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        9
+    );
+    assert_eq!(std::fs::read(attachment).unwrap(), b"retained");
+    assert_eq!(
+        db.query_row(
+            "SELECT effect FROM access_rule WHERE grantee='*?' AND method='GET' AND api='/notes'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "allow"
     );
 }
 

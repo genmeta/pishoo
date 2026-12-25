@@ -1,4 +1,4 @@
-//! Public unicast destinations only, after IPv4-mapped address conversion.
+//! Address checks after IPv4-mapped address conversion.
 use std::net::{IpAddr, SocketAddr};
 
 pub(super) fn canonical_socket(socket: SocketAddr) -> Option<SocketAddr> {
@@ -39,4 +39,15 @@ pub(super) fn public(ip: IpAddr) -> bool {
                 )
         }
     }
+}
+
+// An exact IP origin can name a LAN or loopback service. Link-local,
+// unspecified, broadcast and multicast addresses are never dialed.
+pub(super) fn literal(ip: IpAddr) -> bool {
+    public(ip)
+        || ip.is_loopback()
+        || match ip {
+            IpAddr::V4(v4) => v4.is_private(),
+            IpAddr::V6(v6) => v6.is_unique_local(),
+        }
 }

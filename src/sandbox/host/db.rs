@@ -162,6 +162,10 @@ impl Drop for Pause {
 }
 
 impl Pool {
+    pub(in crate::sandbox) fn has_admissions(&self) -> bool {
+        !self.active.is_empty()
+    }
+
     pub(in crate::sandbox) fn is_paused(&self) -> bool {
         self.active.is_closed()
     }
