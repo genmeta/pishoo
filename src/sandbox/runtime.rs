@@ -718,12 +718,7 @@ impl Invocation {
             let package = super::package_name(&source.id);
             // A nonstandard publisher may use a std-like package name, but
             // cannot act as a trusted local service under that short name.
-            if package.starts_with("std/")
-                && !source
-                    .id
-                    .split_once('/')
-                    .is_some_and(|(a, _)| crate::package::is_standard_author(a))
-            {
+            if package.starts_with("std/") && !source.is_standard_service() {
                 source.id.clone()
             } else {
                 package.to_owned()

@@ -87,22 +87,23 @@ impl Sandbox {
         http::HeaderValue::from_str(&serde_json::to_string(&pins).ok()?).ok()
     }
 
-    pub(crate) fn declares_standard_get(&self, source: &Lib, path: &str) -> bool {
-        let Some(path) = path.strip_prefix("/std") else {
-            return false;
-        };
+    pub(crate) fn declares_standard_operation(
+        &self,
+        source: &Lib,
+        method: &http::Method,
+        standard_path: &str,
+    ) -> bool {
         self.all_libs().any(|lib| {
-            standard_author(&lib.id)
-                && package_name(&lib.id).starts_with("std/")
+            lib.is_standard_service()
                 && source
                     .dependencies
                     .get(package_name(&lib.id))
                     .is_some_and(|(id, _)| id == &lib.id)
-                && declared_path(lib, path).is_some_and(|operation| {
+                && declared_path(lib, standard_path).is_some_and(|operation| {
                     operation
                         .methods()
                         .into_iter()
-                        .any(|(method, _)| method == http::Method::GET)
+                        .any(|(declared, _)| declared == *method)
                 })
         })
     }

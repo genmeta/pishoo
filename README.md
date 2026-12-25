@@ -353,6 +353,8 @@ A `.waz` (Wasm Archive Zip) is a standard ZIP archive. WAZ v2 stores the signed 
 
 Requests use `/app/<name>/` for the active frontend and the existing business API paths for Lib execution. Standard APIs are dispatched through the selected Lib's embedded OpenAPI paths after removing `/std`. Local WASI HTTP requests are constrained by the caller’s declared dependencies. Compiled resources are indexed by complete package identity and version.
 
+Within one identity, two `std/` Libs from trusted standard publishers can call each other's business APIs directly. The receiving Lib gets the calling package and original caller in `Caller::LocalService` and enforces its own business permissions. External requests, third-party Libs, ACL probes and host management APIs retain their existing access checks. An internal call grants the original caller no new ACL rights.
+
 Lib calls use one Cargo requirement in `Accept-Version`. All comma-separated comparisons must match. The response reports the executing release in `Version`. The default [compat-wire adapter](src/routes/lib_version/compat_wire.rs) also accepts the legacy exact pin `Pishoo-Package-Version` and echoes the same release. With `--no-default-features`, the host rejects legacy pins before execution.
 
 Package, listen and mount requests use one Cargo requirement in `Accept-Version` to check the running Pishoo release. A mismatch returns 406 with `Supported-Version` set to that release before dispatch. Both native and Lib routes reject invalid requirements and the old plural header spelling with 400. Native responses omit the Lib execution header `Version`.

@@ -37,7 +37,7 @@ use crate::package::{
 #[derive(Clone)]
 pub(crate) struct InternalApi(pub(crate) axum::Router);
 
-/// The exact provider whose OpenAPI authorized a guest-side access check.
+/// Pin the exact standard Lib selected for a local service call until dispatch.
 #[derive(Clone)]
 pub(crate) struct AuthorizedProvider(pub(crate) Arc<Lib>);
 
@@ -213,6 +213,10 @@ struct StoreData {
 }
 
 impl Lib {
+    pub(crate) fn is_standard_service(&self) -> bool {
+        standard_author(&self.id) && package_name(&self.id).starts_with("std/")
+    }
+
     fn matches_registration(
         &self,
         entry: &Registration,

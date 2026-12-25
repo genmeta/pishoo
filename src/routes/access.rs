@@ -170,6 +170,25 @@ impl TaskGroupCall {
     }
 }
 
+// Delegation remains revocable between the original request and a local
+// service call, even when the two Libs handle business authorization.
+fn check_appointment(request: &axum::extract::Request) -> crate::Result<()> {
+    if let Some(version) = request
+        .extensions()
+        .get::<super::signatures::Verified>()
+        .and_then(|proof| proof.0["appointment_id"].as_str())
+    {
+        let profile = request
+            .extensions()
+            .get::<crate::identity::IdentityProfile>()
+            .ok_or(Error::Denied)?;
+        if !super::signatures::appointment_active(profile, version)? {
+            return Err(Error::Denied);
+        }
+    }
+    Ok(())
+}
+
 // Authorization failures must not outlive the policy decision in a cache.
 // Successful guest/proxy responses retain their own cache semantics.
 fn reject(error: Error) -> Response {
@@ -232,11 +251,6 @@ pub(crate) async fn authorize(
         request.extensions_mut().insert(visitor.clone());
     }
     // The host supplies the direct Lib only for calls within this identity.
-    let standard = |id: &str| {
-        id.split_once('/').is_some_and(|(author, name)| {
-            crate::package::is_standard_author(author) && name.starts_with("std/")
-        })
-    };
     let service = request.extensions().get::<Arc<crate::sandbox::Lib>>();
     // Existing broad grants must not silently acquire unsigned deployment.
     // Still run normal authorization below, including the contact subject check.
@@ -373,85 +387,55 @@ pub(crate) async fn authorize(
             };
         }
     }
-    let standard_read = service.is_some_and(|lib| standard(&lib.id))
-        && request.method() == http::Method::GET
-        && request.uri().path().starts_with("/std/");
-    let group_task_write = matches!(
-        request.extensions().get::<TaskGroupCall>(),
-        Some(TaskGroupCall::Collaborate(_))
-    ) && request.method() == Method::POST
-        && request.uri().path() == "/std/task"
-        && service.is_some_and(|lib| {
-            standard(&lib.id)
-                && lib
-                    .id
-                    .split_once('/')
-                    .is_some_and(|(_, pkg)| pkg == "std/comm/group")
-        });
+    // The runtime supplies the direct caller and its original identity. Only
+    // standard Libs on this identity can defer business checks to each other.
     if !probe
-        && service.is_some()
+        && let Some(source) = service.filter(|lib| lib.is_standard_service())
+        && let Some(path) = request.uri().path().strip_prefix("/std")
+        && path.starts_with('/')
+        && !super::reserved_standard_path(path)
         && request.extensions().get::<dhttp::Endpoint>().is_some()
         && let Some(sandbox) = request
             .extensions()
             .get::<Arc<std::sync::RwLock<crate::sandbox::Sandbox>>>()
     {
-        let selected = crate::sandbox::select_library(&sandbox.read().unwrap(), &request);
-        match selected {
-            Ok(selection)
-                if standard_read && standard(&selection.lib.id)
-                    || group_task_write
-                        && standard(&selection.lib.id)
-                        && selection
-                            .lib
-                            .id
-                            .split_once('/')
-                            .is_some_and(|(_, pkg)| pkg == "std/task")
-                    || selection
-                        .lib
-                        .openapi
-                        .extensions
-                        .get("pishoo-service-authorization")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true) =>
-            {
-                request
-                    .extensions_mut()
-                    .insert(crate::sandbox::AuthorizedProvider(selection.lib));
-                return next.run(request).await;
+        let provider = {
+            let sandbox = sandbox.read().unwrap();
+            match crate::sandbox::select_library(&sandbox, &request) {
+                Ok(selection) if selection.lib.is_standard_service() => Some(selection.lib),
+                // A declared dependency can fail selection before there is a
+                // provider to pin. Preserve the original negotiation failure.
+                Err(
+                    rejection @ (LibraryRejection::Unavailable(_)
+                    | LibraryRejection::DependencyConflict(_)
+                    | LibraryRejection::Other(Error::PackagePolicy {
+                        code: "dependency_version_conflict" | "invalid_package_version",
+                        ..
+                    })),
+                ) if sandbox.declares_standard_operation(source, request.method(), path) => {
+                    return (
+                        [(http::header::CACHE_CONTROL, "no-store")],
+                        rejection.into_response(),
+                    )
+                        .into_response();
+                }
+                Err(LibraryRejection::Other(
+                    error @ Error::PackagePolicy {
+                        code: "package_load_failed",
+                        ..
+                    },
+                )) => return reject(error),
+                _ => None,
             }
-            // A trusted standard GET can fail during selection, before
-            // there is an instance to authorize. Preserve that rejection
-            // for a declared standard dependency. Never dispatch it again.
-            Err(
-                rejection @ (LibraryRejection::Unavailable(_)
-                | LibraryRejection::DependencyConflict(_)
-                | LibraryRejection::Other(Error::PackagePolicy {
-                    code: "dependency_version_conflict" | "invalid_package_version",
-                    ..
-                })),
-            ) if standard_read
-                && service.is_some_and(|source| {
-                    sandbox
-                        .read()
-                        .unwrap()
-                        .declares_standard_get(source, request.uri().path())
-                }) =>
-            {
-                return (
-                    [(http::header::CACHE_CONTROL, "no-store")],
-                    rejection.into_response(),
-                )
-                    .into_response();
-            }
-            Err(LibraryRejection::Other(
-                error @ Error::PackagePolicy {
-                    code: "package_load_failed",
-                    ..
-                },
-            )) if standard_read => {
+        };
+        if let Some(provider) = provider {
+            if let Err(error) = check_appointment(&request) {
                 return reject(error);
             }
-            _ => {}
+            request
+                .extensions_mut()
+                .insert(crate::sandbox::AuthorizedProvider(provider));
+            return next.run(request).await;
         }
     }
     // A frontend is one read-only resource. Keep the original URI for routing,
@@ -606,22 +590,8 @@ pub(crate) async fn authorize(
     } else {
         None
     };
-    if let Some(version) = request
-        .extensions()
-        .get::<super::signatures::Verified>()
-        .and_then(|proof| proof.0["appointment_id"].as_str())
-    {
-        let Some(profile) = request
-            .extensions()
-            .get::<crate::identity::IdentityProfile>()
-        else {
-            return reject(Error::Denied);
-        };
-        match super::signatures::appointment_active(profile, version) {
-            Ok(true) => (),
-            Ok(false) => return reject(Error::Denied),
-            Err(error) => return reject(error),
-        }
+    if let Err(error) = check_appointment(&request) {
+        return reject(error);
     }
     if let Err(error) = super::signatures::record_authorized(&request) {
         return reject(error);

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Allow local calls between trusted standard Libs for all business methods. The selected Lib checks the caller and origin. The host ignores the former OpenAPI service authorization flag.
 - Keep WAZ v1 dependencies exact across installation and restart. Interpret bare WAZ v2 requirements, including historical releases, using Cargo compatibility rules.
 - Resolve installation dependencies on the host. Discover update candidates from Registry metadata, verify them on installation and retain prior store releases.
 - Preserve the concrete Lib pins sent by the published Workspace 0.4.2 and Introduction 0.1.7 frontends when importing their signed archives with `compat-wire`.
