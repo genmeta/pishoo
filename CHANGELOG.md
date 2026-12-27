@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.9.6]
+
+- Restore host startup with the correct multicast DNS service name. The 0.9.5 Homebrew build failed before serving identities. Upgrade directly from 0.9.4 or the affected 0.9.5 build.
+- Check the production mDNS configuration and start the native executable from each DEB, RPM and Homebrew build before upload.
+
+## [0.9.5] - 2026-12-27 (withdrawn host build)
+
 - Accept explicitly declared HTTP and HTTPS origins with custom ports, IPv4 and IPv6, including private and loopback services. Bare domains retain public HTTPS on port 443.
 
 - Allow local calls between trusted standard Libs for all business methods. The selected Lib checks the caller and origin. The host ignores the former OpenAPI service authorization flag.
