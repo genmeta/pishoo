@@ -474,9 +474,13 @@ their own caching policy.
 
 ## Rehearse a WAZ dependency release
 
-The host and standalone test tools pin the same gmutils revision for
-`jade-waz` until 0.1.0 is published. Normal builds use `cargo build --locked`
-without a sibling checkout.
+Pishoo, its standalone test tools and Pishoo Registry pin `jade-waz = "=0.1.0"`
+from crates.io. A normal `cargo build --locked` uses the published checksum.
+To check all three resolutions and build the two production binaries, run
+
+```sh
+python3 tools/check-waz-release.py --registry ../pishoo-registry --build
+```
 
 Use a local `.crate` from `cargo package --locked -p jade-waz` in gmutils.
 The verifier stages tracked release inputs in separate temporary trees, checks
@@ -487,8 +491,8 @@ test trust root or service installation is required.
 python3 tools/check-waz-release.py --registry ../pishoo-registry --crate /path/to/jade-waz-0.1.0.crate --build
 ```
 
-Once the library has been published, remove the temporary `jade-waz` patches
-in the host, test tools and Registry manifests. Use `--refresh-locks` instead of
+When switching a staged source to the published release, remove any temporary
+patch in all three manifests. Use `--refresh-locks` instead of
 `--crate` to adopt Cargo's registry source and checksum for Pishoo, tests/tools
 and Registry. Review those lockfiles and repeat with only `--registry` and
 `--build` to verify the public build. The command never publishes a crate.

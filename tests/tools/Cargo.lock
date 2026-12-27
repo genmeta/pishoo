@@ -2214,7 +2214,8 @@ dependencies = [
 [[package]]
 name = "jade-waz"
 version = "0.1.0"
-source = "git+https://github.com/genmeta/gmutils.git?rev=663b16f9338dc5090f993b4635ec115d004af142#663b16f9338dc5090f993b4635ec115d004af142"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c9082b7af5029c3e83de8d41bd7acac44acbb689e230ca97f3da50c082a4ea9"
 dependencies = [
  "base64 0.22.1",
  "dhttp-identity",
