@@ -259,15 +259,26 @@ async fn exercise_store_install(scenario: StoreScenario) {
         client.clone(),
         sandbox.clone(),
     );
-    if matches!(scenario, StoreScenario::WorkspaceTransition) {
-        workspace_transition::exercise(&profile, &client, &sandbox, management, requests).await;
-        return;
-    }
     let authority = client.local_authority().unwrap().unwrap();
     let ski =
         dhttp_identity::identity::extract_dhttp_subject_key_identifier(authority.certificates())
             .unwrap();
     let owner = access_control::SubjectId::parse(ski.owner_hash().as_str()).unwrap();
+    if matches!(scenario, StoreScenario::WorkspaceTransition) {
+        // The HTTP/3 peer must be authenticated before the store checks upgrade ownership.
+        let access = crate::server::access_for_system(&profile, &owner)
+            .await
+            .unwrap();
+        let management = management
+            .layer(axum::middleware::from_fn_with_state(
+                access,
+                crate::routes::authorize,
+            ))
+            .layer(axum::Extension(profile.clone()))
+            .layer(axum::Extension(client.clone()));
+        workspace_transition::exercise(&profile, &client, &sandbox, management, requests).await;
+        return;
+    }
     if matches!(scenario, StoreScenario::Deploy) {
         deploy_dependencies::exercise(
             &profile,
