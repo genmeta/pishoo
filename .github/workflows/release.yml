@@ -30,6 +30,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Check the production mDNS service name
+        run: |
+          if [[ "$DHTTP_MDNS_SERVICE_DOMAIN" != "_dhttp.local" ]]; then
+            echo "::error::DHTTP_MDNS_SERVICE_DOMAIN must be _dhttp.local without a leading dot"
+            exit 1
+          fi
+
       - name: Skip GitHub Release for dry-run
         if: ${{ !(github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) }}
         run: echo "not a v* tag; skipping GitHub Release creation"
@@ -214,6 +221,9 @@ jobs:
           cargo xtask package --overwrite-manifest \
             deb "${deb_args[@]}"
 
+      - name: Start the native host from the deb package
+        run: bash tests/scripts/verify-package.sh deb
+
       - name: Publish or dry-run S3 for deb artifacts
         id: apt_publish
         env:
@@ -336,7 +346,7 @@ jobs:
       - name: Install Linux rpm tooling
         run: |
           sudo apt-get update
-          sudo apt-get install --assume-yes --no-install-recommends rpm
+          sudo apt-get install --assume-yes --no-install-recommends rpm rpm2cpio cpio
           docker info
 
       - name: Validate release configuration
@@ -377,6 +387,9 @@ jobs:
 
           cargo xtask package --overwrite-manifest \
             rpm "${rpm_args[@]}"
+
+      - name: Start the native host from the rpm package
+        run: bash tests/scripts/verify-package.sh rpm
 
       - name: Publish S3 for rpm artifacts
         env:
@@ -525,6 +538,9 @@ jobs:
             brew \
               --target aarch64-apple-darwin \
               --target x86_64-apple-darwin
+
+      - name: Start the native host from the brew package
+        run: bash tests/scripts/verify-package.sh brew
 
       - name: Publish S3 for Homebrew artifacts
         env:
