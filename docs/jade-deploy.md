@@ -1,9 +1,10 @@
 # Development deployments
 
 For projects declaring `[network]`, see the [WASI HTTP Lib tutorial](wasi-http-lib.md).
-The current Jade build gate also applies when deploying directly from
-source. Use the isolated walkthrough to try your code. Deployment of an
-existing, compatible unsigned development WAZ uses `jade deploy --path`.
+Jade 0.1.6 and later can build these projects with `jade deploy`. API and
+fullstack projects start with an empty list. Declare the required destinations
+and redeploy to change the active list. To deploy an existing unsigned build,
+use `jade deploy --path FILE.waz`.
 
 Start Pishoo with the target identity listening. In a project, use `jade deploy`
 to build and install the application. With no arguments, the project author

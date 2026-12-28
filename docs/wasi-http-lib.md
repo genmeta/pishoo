@@ -2,7 +2,7 @@
 
 调用 `GET /http-demo/fetch`，Rust Lib 会用标准 WASI HTTP 请求百度首页 `https://www.baidu.com/`，返回上游状态码和正文大小。**把 `www.baidu.com` 写进包的域名列表后，首次调用即可访问。** 新增域名需要更新清单并重新部署。
 
-适用于 **Pishoo 0.9.5 及以上**。Jade 的常规构建、模板和正式发布仍未开放带网络声明的产包流程。下方脚本直接使用源码构建隔离测试包，无需启动常驻服务或准备开发者证书。
+网络声明从 Pishoo 0.9.5 起生效。建议安装 Pishoo 0.9.6 或更新的正式版。使用 Jade 0.1.6 及以上版本，可直接[创建项目、声明目标、部署和发布](https://github.com/genmeta/gmutils/blob/v0.9.6/jade/NETWORK.zh-CN.md)。下面的隔离测试适合没有开发身份的读者，无需启动常驻服务或准备开发者证书。
 
 ## 1. 先跑通，再改代码
 
@@ -57,7 +57,7 @@ domains = ["www.baidu.com"]
 ```
 
 - 省略整个 `[network]` 会保留旧版 DHttp 寻址。普通主机名可能被解释成 DHttp 身份。空列表 `domains = []` 才表示显式寻址且没有预先声明的域名。
-- 域名精确匹配，最多 100 个。不要填 URL、路径、端口、通配符、IP 或 DHttp 保留名。大小写、IDNA 和末尾根点规范化后不能重复。
+- 最多声明 100 个目标。每个子域名单独列出。不要填裸 IP、通配符、DHttp 保留名、凭据、路径、查询或片段。大小写、IDNA 和末尾根点规范化后不能重复。
 - 源项目只写 `domains`。打包工具在 [WAZ v2 清单](../WAZ.md#network-declaration-pishoo-095-and-later)中生成 `network.version = 1` 和 `package.pishoo-version`。不要手改已签名的包。
 - 裸域名仅允许公网 HTTPS 443。明文 HTTP、其他端口或直接 IP 必须写成完整来源，例如 `http://192.168.1.20:8080`、`https://[fd00::8]:8443`。端口为 1–65535，不含路径。内网和回环服务可直接声明 IP。HTTPS 按域名或 IP 校验证书，明文 HTTP 不提供传输加密。
 - 正式版和开发版各自使用当前执行版本的声明。升级、回退或开发版同版本替换后，以实际执行的包为准。安装和部署权限应只交给可信主体。入站 ACL 继续决定谁可以调用 Lib。
@@ -90,9 +90,11 @@ request.set_path_with_query(Some("/"))
 cargo build --locked --manifest-path wasm/Cargo.toml --release --target wasm32-wasip2
 ```
 
-产物通常是 `wasm/target/wasm32-wasip2/release/http_demo.wasm`。它还需要打包步骤才能部署。示例采用 `wasm/openapi.json`，其 `info.version` 必须等于包版本。用 `jade create my-service --template api` 生成另一个项目时，网络声明需自行添加。可保留模板的 `jade:routes` 并更新路由，或者删掉该段改用这个 JSON 文件。两种来源只能选一个。
+产物通常是 `wasm/target/wasm32-wasip2/release/http_demo.wasm`。它还需要打包步骤才能部署。示例采用 `wasm/openapi.json`，其 `info.version` 必须等于包版本。用 Jade 0.1.6 执行 `jade create my-service --template api` 时，模板会生成 `pishoo = ">=0.9.5"` 和空的 `domains`，按需填写目标即可。可保留模板的 `jade:routes` 并更新路由，或者删掉该段改用这个 JSON 文件。两种来源只能选一个。
 
 ## 3. 核对结果
+
+在自己的 Jade 项目里执行 `jade build --json`，核对 `result.addressing.domains`。使用已在 Pishoo 上监听的开发身份执行 `jade deploy`。如果从教学副本开始，先把示例作者 `alice` 改成自己的开发身份，并为自己的应用选用唯一包名。修改后的项目直接使用 Jade，教学脚本只接受原来的固定示例。
 
 在 Workspace 的已安装包详情里查看对应版本的声明域名。实际部署前还要核对运行中的宿主版本和安装回执中的包身份、版本、`package_sha256`。已有兼容的未签名开发 WAZ 时，参照[开发部署说明](jade-deploy.md)使用 `jade deploy --path`。上面的脚本只在临时身份中运行。
 

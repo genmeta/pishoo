@@ -151,8 +151,9 @@ and capability changes preserve existing ACL rules and private data. See the
 
 For a Lib with a `[network]` declaration, start with the
 [WASI HTTP tutorial in Chinese](docs/wasi-http-lib.md). It runs a Rust
-component on a temporary identity and sends one HTTPS GET to www.baidu.com. Jade's standard build and publish
-commands still reject projects with this declaration.
+component on a temporary identity and sends one HTTPS GET to www.baidu.com.
+Use Jade 0.1.6 or later to build, deploy and publish these projects. See the
+[Jade developer guide](https://github.com/genmeta/gmutils/blob/v0.9.6/jade/NETWORK.zh-CN.md).
 
 Use a running development identity for unsigned builds. In a Jade project,
 `jade deploy` builds a WAZ and installs it persistently on the local development
