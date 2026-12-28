@@ -902,3 +902,198 @@ async fn hierarchical_app_routes_keep_the_full_name_for_pages_assets_and_redirec
         );
     }
 }
+
+#[tokio::test]
+async fn friend_default_requires_a_current_contact_and_selected_business_operation() {
+    use crate::routes::{access_router, authorize, normalize_uri};
+    use access_control::{AccessService, Effect, Grantee, SubjectId};
+    let root = tempfile::tempdir().unwrap();
+    let mut routes = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    for (name, paths) in [
+        ("calendar", r#"{"/calendar/event/list":{"get":{}}}"#),
+        (
+            "comm/message",
+            r#"{"/comm/message/{conversation}":{"post":{},"get":{}}}"#,
+        ),
+    ] {
+        let id = format!("dev.genmeta.tech.dhttp.net/std/{name}");
+        let mut lib = load(&routes, root.path(), paths);
+        Arc::get_mut(&mut lib).unwrap().id = id.clone();
+        routes.insert_lib(id, lib);
+    }
+    let routes = Arc::new(std::sync::RwLock::new(routes));
+    let authority = |name: &str| {
+        crate::test_support::identity::endpoint(name)
+            .local_authority()
+            .unwrap()
+            .unwrap()
+            .clone()
+    };
+    let owner = authority("usopp.li.dhttp.net");
+    let peer = authority("zero.ai.dhttp.net");
+    let subject = |identity: &dhttp::LocalAuthority| {
+        SubjectId::parse(&crate::routes::agents::subject(identity).unwrap()).unwrap()
+    };
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../../../../src/setup/sql/identity.sql"))
+        .unwrap();
+    let access = Arc::new(
+        AccessService::from_connection(db, owner.name(), subject(&owner), Default::default())
+            .unwrap(),
+    );
+    let router = access_router(&mut Default::default(), access.clone())
+        .fallback(axum::routing::any(|req: Request<AxumBody>| async move {
+            assert!(req.extensions().get::<AuthorizedProvider>().is_some());
+            axum::Json(serde_json::json!({"items":["calendar result"]}))
+        }))
+        .layer(axum::middleware::from_fn_with_state(
+            access.clone(),
+            authorize,
+        ))
+        .layer(axum::Extension(routes.clone()))
+        .layer(axum::middleware::from_fn(normalize_uri));
+    let send = |method: Method, path: &str, version: Option<&str>| {
+        let mut req = request(method, path);
+        req.extensions_mut().insert(peer.clone());
+        if let Some(v) = version {
+            req.headers_mut()
+                .insert("accept-version", v.parse().unwrap());
+        }
+        router.clone().oneshot(req)
+    };
+    let decide = |location: &str| {
+        router.clone().oneshot(
+            Request::patch(location)
+                .extension(owner.clone())
+                .header("content-type", "application/json")
+                .body(AxumBody::from(r#"{"action":"allow","remember":false}"#))
+                .unwrap(),
+        )
+    };
+    let calendar = "/std/calendar/event/list";
+    assert_eq!(
+        send(Method::GET, calendar, None).await.unwrap().status(),
+        403
+    );
+    for status in ["recipient", "applicant", "expired", "rejected", "active"] {
+        access.change_contact(peer.name(), |db| -> std::result::Result<_,access_control::Error>{
+            db.execute("INSERT OR REPLACE INTO contact(name,subject_id,status,expired_after,created_at,updated_at)
+                VALUES(?1,?2,?3,1,1,1)",[peer.name(),subject(&peer).as_str(),status])?;
+            Ok(((),Some(subject(&peer))))
+        }).await.unwrap();
+        if status != "active" {
+            assert_eq!(
+                send(Method::GET, calendar, None).await.unwrap().status(),
+                403
+            );
+        }
+    }
+    for (method, path) in [
+        (Method::GET, "/std/calendar/event/123"),
+        (Method::PUT, calendar),
+        (Method::POST, "/std/comm/message/someone"),
+        (Method::POST, "/std/comm/message/zero.ai~%23work"),
+        (Method::GET, "/std/acl/review/list"),
+        (Method::GET, "/std/forward/zero.ai/std/calendar/event/list"),
+    ] {
+        assert_eq!(
+            send(method, path, None).await.unwrap().status(),
+            403,
+            "{path}"
+        );
+    }
+    access
+        .set_rule(
+            access_control::Method::Unspecified,
+            "/",
+            Effect::Deny,
+            Grantee::All,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        send(Method::GET, calendar, Some("=2.0.0"))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    access
+        .remove_rule(access_control::Method::Unspecified, "/", Grantee::All)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(Method::GET, calendar, Some("=2.0.0"))
+            .await
+            .unwrap()
+            .status(),
+        406
+    );
+    assert!(access.list_pending_reviews().await.unwrap().is_empty());
+    let first = send(Method::GET, calendar, None).await.unwrap();
+    assert_eq!(first.status(), 202);
+    let location = first.headers()["location"].to_str().unwrap();
+    let again = send(Method::GET, "/std/calendar/event/list?from=1&to=2", None)
+        .await
+        .unwrap();
+    assert_eq!(again.headers()["location"], location);
+    let items = access.list_pending_reviews().await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].reason, "friend_default");
+    access
+        .set_rule(
+            access_control::Method::Specified(Method::GET),
+            "/std/acl/review",
+            Effect::Review,
+            Grantee::Named,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        send(Method::GET, location, None).await.unwrap().status(),
+        403
+    );
+    assert_eq!(access.list_pending_reviews().await.unwrap().len(), 1);
+    access
+        .set_rule(
+            access_control::Method::Specified(Method::GET),
+            "/std/acl/review",
+            Effect::Allow,
+            Grantee::Named,
+        )
+        .await
+        .unwrap();
+    assert_eq!(decide(location).await.unwrap().status(), 204);
+    assert_eq!(
+        send(Method::GET, location, None).await.unwrap().status(),
+        200
+    );
+    let data = send(Method::GET, calendar, None).await.unwrap();
+    assert_eq!(data.status(), 200);
+    let bytes = axum::body::to_bytes(data.into_body(), 1024).await.unwrap();
+    assert_eq!(&bytes[..], br#"{"items":["calendar result"]}"#);
+    assert_eq!(
+        send(Method::GET, calendar, None).await.unwrap().status(),
+        202
+    );
+    let dm = send(Method::POST, "/std/comm/message/zero.ai.dhttp.net", None)
+        .await
+        .unwrap();
+    assert_eq!(dm.status(), 202);
+    assert!(
+        access
+            .list_pending_reviews()
+            .await
+            .unwrap()
+            .iter()
+            .any(|item| item.api == "/std/comm/message/zero.ai")
+    );
+    routes.write().unwrap().clear_lib();
+    assert_eq!(
+        decide(dm.headers()["location"].to_str().unwrap())
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+}

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use access_control::{AccessService, Action, Effect, Grantee, Method, ReviewKind, Visitor};
+use access_control::{
+    AccessService, Action, Effect, Grantee, Method, ReviewId, ReviewKind, Visitor,
+};
 use axum::{
     Extension, Json, Router,
     extract::{Path, State},
@@ -201,6 +203,7 @@ struct Decision {
 
 async fn decide(
     State(access): Access,
+    routes: Option<Extension<Arc<std::sync::RwLock<crate::sandbox::Sandbox>>>>,
     Path(id): Path<i64>,
     Json(decision): Json<Decision>,
 ) -> Result<StatusCode> {
@@ -214,15 +217,17 @@ async fn decide(
             ));
         }
     };
-    if decision.live {
-        access
-            .decide_live_review(id, action, decision.remember)
-            .await?;
+    let source = if decision.live {
+        ReviewId::Live(id)
     } else {
-        access
-            .decide_persistent_review(id, action, decision.remember)
-            .await?;
-    }
+        ReviewId::Persistent(id)
+    };
+    let routes = routes.map(|Extension(routes)| routes.read().unwrap().clone());
+    access
+        .decide_with(source, action, decision.remember, |db, target| {
+            super::access::still_eligible(routes.as_ref(), db, target)
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

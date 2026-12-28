@@ -823,9 +823,8 @@ dependencies = [
 
 [[package]]
 name = "daccess"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c10cfb69569a3a5e7f7ab384c3ee9f611c96c725c514191d6c3188520350e1d8"
+version = "0.3.1"
+source = "git+https://github.com/genmeta/daccess.git?rev=2da50bc1d47ebb5e17bce98910ef84aa91f58092#2da50bc1d47ebb5e17bce98910ef84aa91f58092"
 dependencies = [
  "http",
  "rusqlite",

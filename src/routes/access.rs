@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use access_control::{
-    AccessService, Action, AuthResult, Grantee, Headers, PendingReviewResponse, SubjectId, Visitor,
+    AccessService, Action, AuthResult, Grantee, Headers, PendingReviewResponse, ReviewTarget,
+    SubjectId, Visitor,
 };
 use axum::{
     Router,
@@ -198,6 +199,60 @@ fn reject(error: Error) -> Response {
     )
         .into_response()
 }
+
+// Only operations whose canonical ACL key identifies the business operation
+// completely can enter this path. In particular a delivery is to the sender's
+// own conversation, never an arbitrary group, task or another contact.
+fn review_package(method: &str, api: &str, visitor: &Visitor) -> Option<&'static str> {
+    let short = identity_segment(visitor.name(), &[]).ok()?;
+    if visitor.name() != format!("{short}.dhttp.net") {
+        return None;
+    }
+    match (method, api) {
+        ("GET", "/std/calendar/event/list") => Some("std/calendar"),
+        ("POST", path)
+            if path.strip_prefix("/std/comm/message/")
+                == Some(identity_segment(visitor.name(), &["list"]).ok()?.as_str()) =>
+        {
+            Some("std/comm/message")
+        }
+        _ => None,
+    }
+}
+
+fn active_friend(
+    db: &rusqlite::Connection,
+    target: &ReviewTarget,
+) -> Result<bool, access_control::Error> {
+    let visitor = target.visitor();
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM contact WHERE name=?1 AND subject_id=?2 AND status='active')",
+        [visitor.name(), visitor.subject_id().as_str()],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn still_eligible(
+    routes: Option<&crate::sandbox::Sandbox>,
+    db: &rusqlite::Connection,
+    target: &ReviewTarget,
+) -> Result<bool, access_control::Error> {
+    let Some(package) = review_package(target.method(), target.api(), target.visitor()) else {
+        return Ok(false);
+    };
+    let Some(routes) = routes.filter(|s| !s.tasks.is_closed()) else {
+        return Ok(false);
+    };
+    if !routes
+        .all_libs()
+        .any(|lib| lib.provides(package, target.method(), target.api()))
+    {
+        return Ok(false);
+    }
+    active_friend(db, target)
+}
+
+type Routes = Arc<std::sync::RwLock<crate::sandbox::Sandbox>>;
 
 pub(crate) async fn authorize(
     axum::extract::State(access): axum::extract::State<Arc<AccessService>>,
@@ -481,11 +536,15 @@ pub(crate) async fn authorize(
         };
         original
     };
+    let internal = request
+        .extensions()
+        .get::<Arc<crate::sandbox::Lib>>()
+        .is_some();
     let stream_version = (method == http::Method::GET
         && (path == "/std/comm/message/list" || path.starts_with("/std/forward/"))
         && !probe)
         .then(|| access.policy_version());
-    let mut stream_auth = stream_version.map(|version| {
+    let stream_auth = stream_version.map(|version| {
         (
             version,
             Headers {
@@ -495,33 +554,88 @@ pub(crate) async fn authorize(
             },
         )
     });
-    if let Some((_, headers)) = &mut stream_auth {
-        // A SSE recheck must not persist a new review.
-        headers
-            .fields
-            .insert("if-reviewed", http::HeaderValue::from_static("waiting"));
-    }
     #[cfg(feature = "compat-wire")]
-    let released_read = crate::compat::is_released_read(&method, &path, &request);
+    let wire = crate::compat::is_released_read(&method, &path, &request)
+        .then(|| (Method::POST, "/std/comm/message".to_owned()));
+    #[cfg(not(feature = "compat-wire"))]
+    let wire: Option<(Method, String)> = None;
+    let receipt = method == Method::GET
+        && path
+            .strip_prefix("/std/acl/review/")
+            .is_some_and(|id| id != "list" && !id.contains('/'));
     let headers = Headers {
         method,
         path,
         fields: request.headers().clone(),
     };
-    #[cfg(feature = "compat-wire")]
-    let result = if released_read {
+    let candidate = visitor.as_ref().and_then(|v| {
+        let package = review_package(headers.method.as_str(), &headers.path, v)?;
+        let routes = request.extensions().get::<Routes>()?;
+        (!internal && !probe).then_some((v, package, routes))
+    });
+    let result = if probe || receipt {
+        // These checks must not recursively request access or consume a grant.
         access
-            .auth_translated(
-                headers,
-                visitor.as_ref(),
-                (http::Method::POST, "/std/comm/message".into()),
-            )
+            .allows(&headers, visitor.as_ref(), wire.clone())
             .await
+            .map(|allowed| {
+                if allowed {
+                    AuthResult::Allowed
+                } else {
+                    AuthResult::Denied
+                }
+            })
+    } else if let Some(wire) = wire.clone() {
+        access
+            .auth_translated(headers, visitor.as_ref(), wire)
+            .await
+    } else if let Some((peer, package, routes)) = candidate {
+        if let Err(error) = check_appointment(&request) {
+            return reject(error);
+        }
+        // Select once, before borrowing the ACL transaction. Only disclose a
+        // selection failure on a genuine miss for an authenticated friend.
+        let selected = {
+            let routes = routes.read().unwrap();
+            crate::sandbox::select_library(&routes, &request).and_then(|selection| {
+                if !routes.tasks.is_closed()
+                    && selection
+                        .lib
+                        .provides(package, headers.method.as_str(), &headers.path)
+                {
+                    Ok(selection.lib)
+                } else {
+                    Err(LibraryRejection::Other(Error::RouteNotFound))
+                }
+            })
+        };
+        let mut friend = false;
+        let result = access
+            .auth_or_review(headers, peer, |db, target| {
+                friend = active_friend(db, target)?;
+                Ok(friend && selected.is_ok())
+            })
+            .await;
+        if friend && result.is_ok() {
+            match selected {
+                Ok(lib) => {
+                    request
+                        .extensions_mut()
+                        .insert(crate::sandbox::AuthorizedProvider(lib));
+                }
+                Err(rejection) => {
+                    return (
+                        [(http::header::CACHE_CONTROL, "no-store")],
+                        rejection.into_response(),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        result
     } else {
         access.auth(headers, visitor.as_ref()).await
     };
-    #[cfg(not(feature = "compat-wire"))]
-    let result = access.auth(headers, visitor.as_ref()).await;
     let allowed = match result {
         Ok(AuthResult::Allowed) => true,
         Ok(AuthResult::Denied) => false,
@@ -613,15 +727,8 @@ pub(crate) async fn authorize(
                 let current = access.policy_version();
                 if current != version {
                     version = current;
-                    #[cfg(feature = "compat-wire")]
-                    let result = if released_read {
-                        access.auth_translated(headers.clone(), stream_visitor.as_ref(), (http::Method::POST, "/std/comm/message".into())).await
-                    } else {
-                        access.auth(headers.clone(), stream_visitor.as_ref()).await
-                    };
-                    #[cfg(not(feature = "compat-wire"))]
-                    let result = access.auth(headers.clone(), stream_visitor.as_ref()).await;
-                    if !matches!(result, Ok(AuthResult::Allowed)) { break; }
+                    let allowed = access.allows(&headers, stream_visitor.as_ref(), wire.clone()).await;
+                    if !matches!(allowed, Ok(true)) { break; }
                 }
                 match frame {
                     Ok(frame)=>if let Ok(data)=frame.into_data() {yield Ok(data);},

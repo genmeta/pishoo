@@ -59,6 +59,23 @@ fn declared_path<'a>(lib: &'a Lib, path: &str) -> Option<&'a oas3::spec::PathIte
     })
 }
 
+impl Lib {
+    pub(crate) fn provides(&self, package: &str, method: &str, api: &str) -> bool {
+        self.is_standard_service()
+            && package_name(&self.id) == package
+            && !self.database.is_paused()
+            && api
+                .strip_prefix("/std")
+                .and_then(|path| declared_path(self, path))
+                .is_some_and(|operation| {
+                    operation
+                        .methods()
+                        .into_iter()
+                        .any(|(m, _)| m.as_str() == method)
+                })
+    }
+}
+
 impl Sandbox {
     // Return only the concrete Libs declared by this mounted App. A visitor
     // does not need permission to enumerate or inspect installed packages.
