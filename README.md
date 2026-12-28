@@ -401,11 +401,35 @@ running host's existing authenticated APIs. Manage process start/stop/restart/st
 with systemctl or brew services. For a foreground process, use `pishoo reload --pid PID`.
 Run `genmeta --help` for the available management commands.
 
-App pages, assets and deep links share one `GET /app/<name>` access rule, including HEAD requests. Workspace exposes a public/closed control for this root. Backend methods and paths retain their independent ACL rules.
+### Friend access reviews
 
-Access review decisions require an explicit boolean `remember` alongside `id`, `kind` and `action` (`allow` or `deny`). Only remembered choices write ACL rules. Once allowance admits the next call matching verified name, SubjectId, method and normalized path; query, body and message IDs do not participate. It expires after ten minutes and is consumed atomically on admission, including when the business operation later fails. Live once decisions release only the selected waiter. Review lists advertise `decision_modes: ["once", "always"]`; visitor-scoped status supports `consumed` and does not consume an allowance. Authorization schema v3 preserves historical decisions and IDs across restart.
+An ordinary request is the application for access. The host uses the authenticated
+visitor and the actual route. If an ACL rule matches, including an inherited
+denial, that rule wins. On a miss, a contact with the same full name, verified
+subject and active local relationship can request approval. Other visitors
+receive the usual denial. See [route resolution](src/routes/review.rs) and
+[authorization](src/routes/access.rs).
 
-Pishoo uses daccess 0.2.0 from crates.io in `Cargo.toml`, with the exact resolved package and checksum recorded in `Cargo.lock`. Host compilation and VM testing should use the locked dependencies and matching independently built business packages.
+The host uses registered ACL operations, mounted Apps, the selected Lib's
+OpenAPI declaration and configured proxies. There is no per-package list or
+risk classification. Writes and ACL-controlled administrative requests can
+also generate reviews. Owner-only checks, required named grants, signatures
+and application-level checks still apply. An explicit denial prevents requests
+for the matching operation from opening reviews.
+
+App pages, assets, deep links and HEAD share the full App mount's root GET.
+An access group can include that root by declaring `app: true`. The host
+combines pending requests for the same verified visitor and declaration in
+the review list. A remembered decision confirms the displayed snapshot and
+writes one rule per operation in a transaction. The actual package, subject,
+method and matched template determine access. Newly added endpoints receive
+no implicit grant. Ungrouped operations retain single-request handling.
+
+The review list reports `friend_default` as the reason. A one-time decision
+either resumes a single live request or allows the next matching call without a timer. Matching uses the authenticated name, subject, method and resource
+path. A query, body or message ID does not narrow the grant. A business
+rejection after admission does not restore the grant. Status reads, probes
+and stream rechecks never create a review or consume an allowance.
 
 App and Lib developers must distinguish `202 pending_review` from accepted business jobs and keep pending-review requests bound to the authenticated caller and review ID.
 

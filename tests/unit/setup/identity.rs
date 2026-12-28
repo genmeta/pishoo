@@ -42,7 +42,9 @@ fn identity_schema_enables_wal_and_readers_keep_their_snapshot_during_writes() {
     assert_eq!(
         tables,
         [
+            "access_operation_rule",
             "access_review",
+            "access_review_permission",
             "access_rule",
             "code_signing_crl",
             "contact",

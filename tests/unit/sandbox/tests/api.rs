@@ -904,7 +904,7 @@ async fn hierarchical_app_routes_keep_the_full_name_for_pages_assets_and_redirec
 }
 
 #[tokio::test]
-async fn friend_default_requires_a_current_contact_and_selected_business_operation() {
+async fn friend_default_follows_registered_routes_and_current_contact() {
     use crate::routes::{access_router, authorize, normalize_uri};
     use access_control::{AccessService, Effect, Grantee, SubjectId};
     let root = tempfile::tempdir().unwrap();
@@ -921,6 +921,22 @@ async fn friend_default_requires_a_current_contact_and_selected_business_operati
         Arc::get_mut(&mut lib).unwrap().id = id.clone();
         routes.insert_lib(id, lib);
     }
+    // No permission groups or application-specific host configuration.
+    let third_party = "alice.dhttp.net/suite/notes";
+    let mut lib = load(
+        &routes,
+        root.path(),
+        r#"{"/entry/{id}":{"get":{},"delete":{}},"/entry/list":{"get":{}}}"#,
+    );
+    Arc::get_mut(&mut lib).unwrap().id = third_party.into();
+    routes.insert_lib(third_party.into(), lib);
+    routes.insert_app(
+        third_party.into(),
+        (
+            "1.0.0".into(),
+            Arc::new(std::fs::File::open(root.path()).unwrap()),
+        ),
+    );
     let routes = Arc::new(std::sync::RwLock::new(routes));
     let authority = |name: &str| {
         crate::test_support::identity::endpoint(name)
@@ -941,9 +957,51 @@ async fn friend_default_requires_a_current_contact_and_selected_business_operati
         AccessService::from_connection(db, owner.name(), subject(&owner), Default::default())
             .unwrap(),
     );
-    let router = access_router(&mut Default::default(), access.clone())
+    let mut native = crate::routes::api::Catalog::default();
+    native.native(
+        "/native/{resource}",
+        "post",
+        crate::routes::api::Authorization::Acl,
+        "Submit",
+    );
+    native.native(
+        "/native/config",
+        "post",
+        crate::routes::api::Authorization::Owner,
+        "Configure",
+    );
+    native.native(
+        "/std/forward/{*path}",
+        "any",
+        crate::routes::api::Authorization::Acl,
+        "Forward",
+    );
+    let proxies = Arc::new(std::sync::RwLock::new(vec![crate::setup::ProxyLocation {
+        location: "/demo/".into(),
+        proxy_pass: "http://127.0.0.1:8888"
+            .parse::<http::Uri>()
+            .unwrap()
+            .into_parts(),
+    }]));
+    let router = access_router(&mut native, access.clone())
         .fallback(axum::routing::any(|req: Request<AxumBody>| async move {
-            assert!(req.extensions().get::<AuthorizedProvider>().is_some());
+            if req.uri().path().starts_with("/app/") {
+                assert!(
+                    req.extensions()
+                        .get::<crate::routes::ReviewedApp>()
+                        .is_some()
+                );
+            } else if req.uri().path().starts_with("/demo/") {
+                assert!(
+                    req.extensions()
+                        .get::<crate::routes::ReviewedProxy>()
+                        .is_some()
+                );
+            } else if !req.uri().path().starts_with("/native/")
+                && !req.uri().path().starts_with("/std/forward/")
+            {
+                assert!(req.extensions().get::<AuthorizedProvider>().is_some());
+            }
             axum::Json(serde_json::json!({"items":["calendar result"]}))
         }))
         .layer(axum::middleware::from_fn_with_state(
@@ -951,6 +1009,10 @@ async fn friend_default_requires_a_current_contact_and_selected_business_operati
             authorize,
         ))
         .layer(axum::Extension(routes.clone()))
+        .layer(axum::Extension(crate::routes::HostRoutes {
+            native: Arc::new(native),
+            proxies: proxies.clone(),
+        }))
         .layer(axum::middleware::from_fn(normalize_uri));
     let send = |method: Method, path: &str, version: Option<&str>| {
         let mut req = request(method, path);
@@ -991,10 +1053,13 @@ async fn friend_default_requires_a_current_contact_and_selected_business_operati
     for (method, path) in [
         (Method::GET, "/std/calendar/event/123"),
         (Method::PUT, calendar),
-        (Method::POST, "/std/comm/message/someone"),
-        (Method::POST, "/std/comm/message/zero.ai~%23work"),
-        (Method::GET, "/std/acl/review/list"),
-        (Method::GET, "/std/forward/zero.ai/std/calendar/event/list"),
+        (Method::GET, "/app/suite/missing/"),
+        (Method::POST, "/app/suite/notes/"),
+        (Method::GET, "/suite/notes/not-declared"),
+        (Method::DELETE, "/suite/notes/entry/list"),
+        (Method::POST, "/native/config"),
+        (Method::GET, "/native/missing"),
+        (Method::GET, "/std/acl/review/999"),
     ] {
         assert_eq!(
             send(method, path, None).await.unwrap().status(),
@@ -1030,6 +1095,66 @@ async fn friend_default_requires_a_current_contact_and_selected_business_operati
         406
     );
     assert!(access.list_pending_reviews().await.unwrap().is_empty());
+    // The same decision and consumption path applies to dynamically mounted Apps,
+    // custom Lib methods, native ACL operations, forwarding and configured proxies.
+    for (method, path) in [
+        (Method::GET, "/app/suite/notes/"),
+        (Method::DELETE, "/suite/notes/entry/42"),
+        (Method::POST, "/native/record"),
+        (Method::GET, "/std/forward/zero.ai/std/calendar/event/list"),
+        (Method::POST, "/demo/run"),
+        (Method::POST, "/std/comm/message/zero.ai~%23work"),
+    ] {
+        let response = send(method.clone(), path, None).await.unwrap();
+        assert_eq!(response.status(), 202, "{path}");
+        let location = &response.headers()["location"];
+        if path.starts_with("/app/") {
+            let head = send(Method::HEAD, "/app/suite/notes/assets/main.js", None)
+                .await
+                .unwrap();
+            assert_eq!(head.headers()["location"], *location);
+            let pending = access.list_pending_reviews().await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].api, "/app/suite/notes");
+            assert_eq!(pending[0].method, "GET");
+        }
+        assert_eq!(
+            decide(location.to_str().unwrap()).await.unwrap().status(),
+            204,
+            "{path}"
+        );
+        assert_eq!(
+            send(method, path, None).await.unwrap().status(),
+            200,
+            "{path}"
+        );
+    }
+    // The approval list itself is ACL-controlled. An explicit deny still wins.
+    let inbox = "/std/acl/review/list";
+    access
+        .set_rule(
+            access_control::Method::Unspecified,
+            inbox,
+            Effect::Deny,
+            Grantee::All,
+        )
+        .await
+        .unwrap();
+    assert_eq!(send(Method::GET, inbox, None).await.unwrap().status(), 403);
+    access
+        .remove_rule(access_control::Method::Unspecified, inbox, Grantee::All)
+        .await
+        .unwrap();
+    let approval = send(Method::GET, inbox, None).await.unwrap();
+    assert_eq!(approval.status(), 202);
+    assert_eq!(
+        decide(approval.headers()["location"].to_str().unwrap())
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(send(Method::GET, inbox, None).await.unwrap().status(), 200);
     let first = send(Method::GET, calendar, None).await.unwrap();
     assert_eq!(first.status(), 202);
     let location = first.headers()["location"].to_str().unwrap();
@@ -1088,7 +1213,19 @@ async fn friend_default_requires_a_current_contact_and_selected_business_operati
             .iter()
             .any(|item| item.api == "/std/comm/message/zero.ai")
     );
+    let app = send(Method::GET, "/app/suite/notes/", None).await.unwrap();
+    let proxy = send(Method::POST, "/demo/run", None).await.unwrap();
+    proxies.write().unwrap().clear();
     routes.write().unwrap().clear_lib();
+    for response in [app, proxy] {
+        assert_eq!(
+            decide(response.headers()["location"].to_str().unwrap())
+                .await
+                .unwrap()
+                .status(),
+            409
+        );
+    }
     assert_eq!(
         decide(dm.headers()["location"].to_str().unwrap())
             .await

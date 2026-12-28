@@ -14,7 +14,10 @@ pub(crate) async fn access(
     subject: &access_control::SubjectId,
 ) -> Result<access_control::AccessService, access_control::Error> {
     let connection = if uri == "sqlite::memory:" {
-        rusqlite::Connection::open_in_memory()?
+        let db = rusqlite::Connection::open_in_memory()?;
+        // An ACL miss on a bound visitor also reads the identity's contact table.
+        db.execute_batch(include_str!("../../src/setup/sql/identity.sql"))?;
+        db
     } else {
         let filename = uri.strip_prefix("sqlite://").unwrap_or(uri);
         let filename = filename.split_once('?').map_or(filename, |(path, _)| path);

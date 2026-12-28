@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use access_control::{
-    AccessService, Action, AuthResult, Grantee, Headers, PendingReviewResponse, ReviewTarget,
-    SubjectId, Visitor,
+    AccessService, Action, AuthResult, Grantee, Headers, PendingReviewResponse, SubjectId, Visitor,
 };
 use axum::{
     Router,
@@ -11,6 +10,7 @@ use axum::{
 use http::{Method, StatusCode};
 
 use super::resource::{GROUP, MESSAGE, conversation, identity_segment};
+use super::review;
 use crate::{Error, sandbox::LibraryRejection};
 
 fn local_authority(request: &axum::extract::Request) -> Option<&dhttp::LocalAuthority> {
@@ -198,58 +198,6 @@ fn reject(error: Error) -> Response {
         super::reject(error),
     )
         .into_response()
-}
-
-// Only operations whose canonical ACL key identifies the business operation
-// completely can enter this path. In particular a delivery is to the sender's
-// own conversation, never an arbitrary group, task or another contact.
-fn review_package(method: &str, api: &str, visitor: &Visitor) -> Option<&'static str> {
-    let short = identity_segment(visitor.name(), &[]).ok()?;
-    if visitor.name() != format!("{short}.dhttp.net") {
-        return None;
-    }
-    match (method, api) {
-        ("GET", "/std/calendar/event/list") => Some("std/calendar"),
-        ("POST", path)
-            if path.strip_prefix("/std/comm/message/")
-                == Some(identity_segment(visitor.name(), &["list"]).ok()?.as_str()) =>
-        {
-            Some("std/comm/message")
-        }
-        _ => None,
-    }
-}
-
-fn active_friend(
-    db: &rusqlite::Connection,
-    target: &ReviewTarget,
-) -> Result<bool, access_control::Error> {
-    let visitor = target.visitor();
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM contact WHERE name=?1 AND subject_id=?2 AND status='active')",
-        [visitor.name(), visitor.subject_id().as_str()],
-        |row| row.get(0),
-    )?)
-}
-
-pub(super) fn still_eligible(
-    routes: Option<&crate::sandbox::Sandbox>,
-    db: &rusqlite::Connection,
-    target: &ReviewTarget,
-) -> Result<bool, access_control::Error> {
-    let Some(package) = review_package(target.method(), target.api(), target.visitor()) else {
-        return Ok(false);
-    };
-    let Some(routes) = routes.filter(|s| !s.tasks.is_closed()) else {
-        return Ok(false);
-    };
-    if !routes
-        .all_libs()
-        .any(|lib| lib.provides(package, target.method(), target.api()))
-    {
-        return Ok(false);
-    }
-    active_friend(db, target)
 }
 
 type Routes = Arc<std::sync::RwLock<crate::sandbox::Sandbox>>;
@@ -493,30 +441,24 @@ pub(crate) async fn authorize(
             return next.run(request).await;
         }
     }
-    // A frontend is one read-only resource. Keep the original URI for routing,
-    // while pages, assets and deep links share its root GET authorization.
-    let app = matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
+    // Keep the complete mount and the selected directory on the same snapshot.
+    // The fallback name preserves legacy explicit ACLs, but cannot create a
+    // friend review unless the mount actually exists.
+    let app_tail = matches!(request.method(), &Method::GET | &Method::HEAD)
         .then(|| request.uri().path().strip_prefix("/app/"))
-        .flatten()
-        .and_then(|tail| {
-            let installed = request
-                .extensions()
-                .get::<Arc<std::sync::RwLock<crate::sandbox::Sandbox>>>()
-                .and_then(|sandbox| {
-                    sandbox
-                        .read()
-                        .unwrap()
-                        .mounted_app(tail)
-                        .map(|(id, _, _)| crate::package::app_name(id).to_owned())
-                });
-            installed.or_else(|| {
-                tail.split('/')
-                    .next()
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-            })
-        })
-        .map(|name| format!("/app/{name}"));
+        .flatten();
+    let app_routes = app_tail
+        .and_then(|_| request.extensions().get::<Routes>())
+        .map(|routes| routes.read().unwrap().clone());
+    let app = app_tail.and_then(|tail| {
+        let installed = app_routes
+            .as_ref()
+            .and_then(|s| s.mounted_app(tail))
+            .map(|(id, _, _)| crate::package::app_name(id));
+        installed
+            .or_else(|| tail.split('/').next().filter(|name| !name.is_empty()))
+            .map(|name| format!("/app/{name}"))
+    });
     let app_head = app.is_some() && request.method() == http::Method::HEAD;
     let (method, path) = if let Some(app) = app {
         (http::Method::GET, app)
@@ -568,11 +510,10 @@ pub(crate) async fn authorize(
         path,
         fields: request.headers().clone(),
     };
-    let candidate = visitor.as_ref().and_then(|v| {
-        let package = review_package(headers.method.as_str(), &headers.path, v)?;
-        let routes = request.extensions().get::<Routes>()?;
-        (!internal && !probe).then_some((v, package, routes))
-    });
+    let candidate = visitor
+        .as_ref()
+        .filter(|_| !internal)
+        .zip(request.extensions().get::<Routes>());
     let result = if probe || receipt {
         // These checks must not recursively request access or consume a grant.
         access
@@ -589,40 +530,34 @@ pub(crate) async fn authorize(
         access
             .auth_translated(headers, visitor.as_ref(), wire)
             .await
-    } else if let Some((peer, package, routes)) = candidate {
+    } else if let Some((peer, routes)) = candidate {
         if let Err(error) = check_appointment(&request) {
             return reject(error);
         }
         // Select once, before borrowing the ACL transaction. Only disclose a
         // selection failure on a genuine miss for an authenticated friend.
-        let selected = {
-            let routes = routes.read().unwrap();
-            crate::sandbox::select_library(&routes, &request).and_then(|selection| {
-                if !routes.tasks.is_closed()
-                    && selection
-                        .lib
-                        .provides(package, headers.method.as_str(), &headers.path)
-                {
-                    Ok(selection.lib)
-                } else {
-                    Err(LibraryRejection::Other(Error::RouteNotFound))
-                }
-            })
-        };
+        let snapshot = app_routes.unwrap_or_else(|| routes.read().unwrap().clone());
+        let selected = review::resolve(&snapshot, &request, &headers);
+        let permission = selected
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .and_then(|route| route.permission(&snapshot, &headers));
+        drop(snapshot);
         let mut friend = false;
         let result = access
-            .auth_or_review(headers, peer, |db, target| {
-                friend = active_friend(db, target)?;
+            .auth_permission(headers, peer, permission, |db, target| {
+                if matches!(selected, Ok(None)) {
+                    return Ok(false);
+                }
+                friend = review::active_friend(db, target)?;
                 Ok(friend && selected.is_ok())
             })
             .await;
         if friend && result.is_ok() {
             match selected {
-                Ok(lib) => {
-                    request
-                        .extensions_mut()
-                        .insert(crate::sandbox::AuthorizedProvider(lib));
-                }
+                Ok(Some(route)) => route.bind(&mut request),
+                Ok(None) => (),
                 Err(rejection) => {
                     return (
                         [(http::header::CACHE_CONTROL, "no-store")],

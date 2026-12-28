@@ -14,7 +14,7 @@ async fn permission_catalog_uses_openapi_from_the_active_release() {
         runtime,
     )));
     let router = capabilities_router(&mut Default::default(), sandbox.clone());
-    let apis = crate::routes::api::router(Default::default(), sandbox.clone());
+    let apis = crate::routes::api::router(&mut Default::default(), sandbox.clone());
     let id = "alice.dhttp.net/notes";
     for version in ["1.0.0", "2.0.0"] {
         let document = json!({
@@ -87,7 +87,7 @@ async fn catalog_keeps_full_mounts_and_reports_ambiguous_legacy_labels() {
         Arc::new(crate::WasmRuntime::new().unwrap()),
     )));
     let router = capabilities_router(&mut Default::default(), sandbox.clone());
-    let apis = crate::routes::api::router(Default::default(), sandbox.clone());
+    let apis = crate::routes::api::router(&mut Default::default(), sandbox.clone());
     let author = crate::package::tests::publisher("alice.dhttp.net", 'a');
     let id = "alice.dhttp.net/suite/notes";
     for (version, second_title) in [("1.0.0", "Write"), ("2.0.0", "阅读 / Read")] {

@@ -824,11 +824,12 @@ dependencies = [
 [[package]]
 name = "daccess"
 version = "0.3.1"
-source = "git+https://github.com/genmeta/daccess.git?rev=2da50bc1d47ebb5e17bce98910ef84aa91f58092#2da50bc1d47ebb5e17bce98910ef84aa91f58092"
+source = "git+https://github.com/genmeta/daccess.git?rev=f3bba56ea22f100efde77e1de0c99a85dd47f21b#f3bba56ea22f100efde77e1de0c99a85dd47f21b"
 dependencies = [
  "http",
  "rusqlite",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -2735,7 +2736,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pishoo"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "async-stream",
  "axum",

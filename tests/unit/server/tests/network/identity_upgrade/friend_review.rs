@@ -45,6 +45,195 @@ async fn decide(server: &Server, action: &str) -> String {
     path
 }
 
+// Journal's read set may explicitly include the App. The original published
+// package has the same API but no App binding, so it keeps its separate review.
+async fn journal_over_h3(alice: &Server, bob: &Server, bytes: &[u8]) {
+    let id = "dev.alice.smith.dhttp.net/journal";
+    let files = jade_waz::archive::waz_read(bytes).unwrap();
+    let web = tempfile::tempdir().unwrap();
+    let index = &files["web/index.html"];
+    std::fs::write(web.path().join("index.html"), index).unwrap();
+    {
+        let mut routes = bob.sandbox.write().unwrap();
+        let lib = crate::sandbox::Lib::load(
+            routes.runtime.clone(),
+            id.into(),
+            jade_waz::archive::waz_backend(&files).unwrap(),
+            &bob.profile.join(".volume/journal"),
+        )
+        .unwrap();
+        let version = lib.openapi.info.version.clone();
+        routes.insert_lib(id.into(), Arc::new(lib));
+        routes.insert_app(
+            id.into(),
+            (version, Arc::new(std::fs::File::open(web.path()).unwrap())),
+        );
+    }
+    let a = &alice.endpoint;
+    let path = "/app/journal/";
+    let page = json_request(a, bob, Method::GET, path, Value::Null, StatusCode::ACCEPTED).await;
+    let list = "/journal/entry/list";
+    assert_eq!(page["status"], "pending_review");
+    assert_eq!(
+        bob.access.list_pending_reviews().await.unwrap()[0].api,
+        "/app/journal"
+    );
+    assert_eq!(decide(bob, "allow").await, page["status_url"]);
+    let (status, _, html) = send(a, bob, Method::GET, path, &[], b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(html.as_ref(), index.as_slice());
+
+    let read = json_request(a, bob, Method::GET, list, Value::Null, StatusCode::ACCEPTED).await;
+    assert_ne!(read["review_id"], page["review_id"]);
+    let reviews = || {
+        json_request(
+            &bob.endpoint,
+            bob,
+            Method::GET,
+            "/std/acl/review/list",
+            Value::Null,
+            StatusCode::OK,
+        )
+    };
+    let queued = reviews().await;
+    let entry = &queued["pending"][0];
+    let set = &entry["permission"];
+    assert_eq!(set["title"]["zh-CN"], "阅读手记");
+    let members = set["endpoints"].as_array().unwrap();
+    assert!(
+        members
+            .iter()
+            .all(|op| matches!(op["method"].as_str(), Some("GET" | "HEAD")))
+    );
+    let includes_app = members.iter().any(|op| op["path"] == "/app/journal");
+    assert_eq!(members.len(), if includes_app { 6 } else { 5 });
+    if includes_app {
+        // Allow once above did not grant the full set. Both requests now
+        // appear as a single review, with independent status receipts.
+        let next = json_request(a, bob, Method::GET, path, Value::Null, StatusCode::ACCEPTED).await;
+        assert_ne!(next["review_id"], read["review_id"]);
+        let combined = reviews().await;
+        assert_eq!(combined["pending"].as_array().unwrap().len(), 1);
+        assert_eq!(combined["pending"][0]["request_count"], 2);
+    }
+    for stale in [
+        json!({"action":"allow","remember":true}),
+        json!({"action":"allow","remember":true,"permission_hash":"outdated"}),
+    ] {
+        json_request(
+            &bob.endpoint,
+            bob,
+            Method::PATCH,
+            read["status_url"].as_str().unwrap(),
+            stale,
+            StatusCode::CONFLICT,
+        )
+        .await;
+    }
+    json_request(
+        &bob.endpoint,
+        bob,
+        Method::PATCH,
+        read["status_url"].as_str().unwrap(),
+        json!({"action":"allow","remember":true,"permission_hash":entry["permission_hash"]}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    if includes_app {
+        for _ in 0..2 {
+            let (status, _, html) = send(a, bob, Method::GET, path, &[], b"").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(html.as_ref(), index.as_slice());
+        }
+    }
+    let rules = bob
+        .access
+        .list_rules_for_grantee(alice.name())
+        .await
+        .unwrap();
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.api == "/journal/entry/{entry_id}/photo")
+    );
+    assert!(
+        !rules
+            .iter()
+            .any(|r| r.api == "/journal" || r.api == "/journal/entry")
+    );
+    for i in 1..=2 {
+        let route = format!("/journal/entry/{i}");
+        let (status, _, _) = send(a, bob, Method::GET, &route, &[], b"").await;
+        assert!(
+            matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND),
+            "unexpected status {status}"
+        );
+    }
+    let revoke = format!(
+        "/std/acl/rule/{}/GET/journal/entry/%7Bentry_id%7D/photo",
+        alice.name()
+    );
+    json_request(
+        &bob.endpoint,
+        bob,
+        Method::DELETE,
+        &revoke,
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let rules = bob
+        .access
+        .list_rules_for_grantee(alice.name())
+        .await
+        .unwrap();
+    assert!(
+        !rules
+            .iter()
+            .any(|r| r.api == "/journal/entry/{entry_id}/photo"
+                && r.method == access_control::Method::Specified(Method::GET))
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.api == "/journal/entry/{entry_id}/photo"
+                && r.method == access_control::Method::Specified(Method::HEAD))
+    );
+    let history = json_request(a, bob, Method::GET, list, Value::Null, StatusCode::OK).await;
+    assert_eq!(history["items"], json!([]));
+    assert_eq!(history["is_owner"], false);
+
+    let create = "/journal/entry";
+    let proposal = json_request(
+        a,
+        bob,
+        Method::POST,
+        create,
+        json!({}),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_eq!(decide(bob, "allow").await, proposal["status_url"]);
+    let rejection = json_request(
+        a,
+        bob,
+        Method::POST,
+        create,
+        json!({}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert!(
+        rejection.to_string().contains("owner_required"),
+        "{rejection}"
+    );
+    assert!(bob.access.list_pending_reviews().await.unwrap().is_empty());
+    eprintln!(
+        "Journal {:x}: read set verified, App included={includes_app}, owner-only write still rejected",
+        Sha256::digest(bytes)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "run alone with PISHOO_CALENDAR_WAZ, PISHOO_PREVIOUS_MESSAGE_WAZ, PISHOO_MESSAGE_WAZ and loopback UDP"]
 async fn friend_review_over_h3() {
@@ -98,6 +287,9 @@ async fn friend_review_over_h3() {
     mount(&bob, "std/calendar", "PISHOO_CALENDAR_WAZ");
     let (a, b) = (&alice.endpoint, &bob.endpoint);
     let _ = approve_contacts(&alice, &bob).await;
+    if let Some(waz) = std::env::var_os("PISHOO_JOURNAL_WAZ") {
+        journal_over_h3(&alice, &bob, &std::fs::read(waz).unwrap()).await;
+    }
     let calendar = "/std/calendar/event/list?from=1&to=86400001";
     assert_eq!(
         send(&other.endpoint, &bob, Method::GET, calendar, &[], b"")

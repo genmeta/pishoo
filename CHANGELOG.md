@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [0.9.7]
+
+- Let verified contacts request access to registered operations when no ACL rule matches. Existing denials and owner checks still apply.
+- Review declared permission sets together and enforce the approved methods and resource templates on each call. New one-use grants no longer expire on a timer.
+- Keep contact changes and revocation in a single transaction. Status reads, probes and stream rechecks never consume approvals.
+
 ## [0.9.6]
 
 - Restore host startup with the correct multicast DNS service name. The 0.9.5 Homebrew build failed before serving identities. Upgrade directly from 0.9.4 or the affected 0.9.5 build.

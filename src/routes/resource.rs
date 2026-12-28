@@ -121,7 +121,13 @@ pub(crate) fn canonical(path: &str) -> Result<String> {
         if resource.starts_with("/std/acl/rule/") {
             return Err(invalid());
         }
-        let resource = canonical(&resource)?;
+        // Literal OpenAPI templates in rule-management URLs identify a saved
+        // operation. A placeholder such as {conversation} is not a peer name.
+        let resource = if resource.contains("%7B") && resource.contains("%7D") {
+            resource
+        } else {
+            canonical(&resource)?
+        };
         return Ok(format!(
             "{prefix}/std/acl/rule/{grantee}/{method}{}",
             resource.trim_end_matches('/')

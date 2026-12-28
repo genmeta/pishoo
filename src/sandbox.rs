@@ -37,7 +37,7 @@ use crate::package::{
 #[derive(Clone)]
 pub(crate) struct InternalApi(pub(crate) axum::Router);
 
-/// Pin the exact standard Lib selected for a local service call until dispatch.
+/// Pin the authorized Lib instance until dispatch.
 #[derive(Clone)]
 pub(crate) struct AuthorizedProvider(pub(crate) Arc<Lib>);
 
@@ -623,6 +623,15 @@ impl Sandbox {
         let selected = {
             let sandbox = sandbox.read().unwrap();
             select_library(&sandbox, &request).and_then(|selection| {
+                if request
+                    .extensions()
+                    .get::<crate::routes::ReviewedProxy>()
+                    .is_some()
+                {
+                    return Err(
+                        crate::package::conflict("package_changed_during_authorization").into(),
+                    );
+                }
                 let admission = selection.lib.admit(&sandbox.tasks)?;
                 Ok((selection, admission))
             })
@@ -731,6 +740,16 @@ impl Sandbox {
                     (directory.cloned(), suffix.to_owned(), versions)
                 })
             };
+            if let Some(pin) = request.extensions().get::<crate::routes::ReviewedApp>()
+                && !app
+                    .as_ref()
+                    .and_then(|(dir, _, _)| dir.as_ref())
+                    .is_some_and(|dir| Arc::ptr_eq(dir, &pin.0))
+            {
+                return reject_api(crate::package::conflict(
+                    "package_changed_during_authorization",
+                ));
+            }
             if let Some((directory, suffix, versions)) = app {
                 let result = if let Some(directory) = directory {
                     tokio::task::spawn_blocking(move || app_response(&directory, &suffix, &request))

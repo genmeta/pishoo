@@ -2,7 +2,7 @@
 name = "pishoo"
 description = "modern, secure, QUIC-powered web/proxy engine"
 homepage = "https://www.dhttp.net"
-version = "0.9.6"
+version = "0.9.7"
 edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"
@@ -21,7 +21,7 @@ dhttp-identity = "0.3.0"
 h3x = "0.8.2"
 qbase = "0.8.1"
 qtls = "0.2.1"
-access_control = { package = "daccess", version = "=0.3.1", git = "https://github.com/genmeta/daccess.git", rev = "2da50bc1d47ebb5e17bce98910ef84aa91f58092" }
+access_control = { package = "daccess", version = "=0.3.1", git = "https://github.com/genmeta/daccess.git", rev = "f3bba56ea22f100efde77e1de0c99a85dd47f21b" }
 axum = { version = "0.8", default-features = false, features = ["json", "query", "tokio"] }
 rusqlite = { version = "0.32.1", features = ["bundled", "backup", "functions", "hooks", "limits"] }
 tempfile = "3"

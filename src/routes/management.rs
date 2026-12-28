@@ -115,7 +115,8 @@ async fn delete_rule(
     Path((grantee, method, _)): Path<(String, String, String)>,
     uri: http::Uri,
 ) -> Result<StatusCode> {
-    write_rule(&access, &grantee, &method, resource(&uri)?, None, None).await
+    let path = resource(&uri)?.replace("%7B", "{").replace("%7D", "}");
+    write_rule(&access, &grantee, &method, &path, None, None).await
 }
 
 fn resource(uri: &http::Uri) -> Result<&str> {
@@ -141,6 +142,12 @@ async fn write_rule(
         .parse::<Method>()
         .map_err(access_control::Error::from)?;
     if let Some(rule) = rule {
+        if resource.contains("%7B") || resource.contains("%7D") || resource.contains(['{', '}']) {
+            return Err(Failure(
+                StatusCode::BAD_REQUEST,
+                "use a concrete resource for a direct rule".into(),
+            ));
+        }
         let effect = rule
             .effect
             .parse::<Effect>()
@@ -158,15 +165,38 @@ async fn write_rule(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn permission_hash(set: &access_control::PermissionSet) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(set).expect("serializable permission set"))
+    )
+}
+
 async fn reviews(State(access): Access) -> Result<Json<Value>> {
     let pending = access.list_pending_reviews().await?;
     let expired = access.list_expired_reviews().await?;
     let render = |items: Vec<access_control::ReviewItem>| {
-        items.into_iter().map(|item| json!({
-            "id":item.id,"kind": match item.kind { ReviewKind::Persistent=>"persistent", ReviewKind::Live=>"live" },
-            "visitor":item.visitor,"method":item.method,"api":item.api,"reason":item.reason,
-            "requested_at":item.requested_at,"expired_after":item.expired_after,
-        })).collect::<Vec<_>>()
+        items
+            .into_iter()
+            .map(|item| {
+                let kind = match item.kind {
+                    ReviewKind::Persistent => "persistent",
+                    ReviewKind::Live => "live",
+                };
+                let mut row = json!({
+                    "id":item.id,"kind":kind,"visitor":item.visitor,"method":item.method,
+                    "api":item.api,"reason":item.reason,"requested_at":item.requested_at,
+                    "expired_after":item.expired_after,
+                });
+                if let Some(set) = item.permission {
+                    row["permission_hash"] = permission_hash(&set).into();
+                    row["permission"] = json!(set);
+                    row["request_count"] = item.request_count.into();
+                }
+                row
+            })
+            .collect::<Vec<_>>()
     };
     Ok(Json(
         json!({"pending":render(pending),"expired":render(expired)}),
@@ -199,11 +229,13 @@ struct Decision {
     remember: bool,
     #[serde(default)]
     live: bool,
+    permission_hash: Option<String>,
 }
 
 async fn decide(
     State(access): Access,
     routes: Option<Extension<Arc<std::sync::RwLock<crate::sandbox::Sandbox>>>>,
+    host: Option<Extension<super::HostRoutes>>,
     Path(id): Path<i64>,
     Json(decision): Json<Decision>,
 ) -> Result<StatusCode> {
@@ -223,9 +255,26 @@ async fn decide(
         ReviewId::Persistent(id)
     };
     let routes = routes.map(|Extension(routes)| routes.read().unwrap().clone());
+    let proxies = host
+        .as_ref()
+        .map(|Extension(h)| h.proxies.read().unwrap().clone())
+        .unwrap_or_default();
+    let native = host.as_ref().map(|Extension(h)| h.native.as_ref());
     access
         .decide_with(source, action, decision.remember, |db, target| {
-            super::access::still_eligible(routes.as_ref(), db, target)
+            // A client that only saw a single endpoint must never silently
+            // approve the entire set. Membership comes from the host snapshot.
+            let confirmed = match (target.permission(), decision.permission_hash.as_deref()) {
+                (Some(set), Some(hash)) => permission_hash(set) == hash,
+                (Some(_), None) => !decision.remember,
+                (None, None) => true,
+                (None, Some(_)) => false,
+            };
+            Ok(confirmed
+                && routes
+                    .as_ref()
+                    .is_some_and(|s| super::review::exists(s, native, &proxies, target))
+                && super::review::active_friend(db, target)?)
         })
         .await?;
     Ok(StatusCode::NO_CONTENT)

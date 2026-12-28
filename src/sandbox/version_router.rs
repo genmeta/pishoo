@@ -48,31 +48,45 @@ pub(crate) struct SelectedLibrary {
     pub(super) allow: Option<String>,
 }
 
-fn declared_path<'a>(lib: &'a Lib, path: &str) -> Option<&'a oas3::spec::PathItem> {
+fn declared_entry<'a>(lib: &'a Lib, path: &str) -> Option<(&'a String, &'a oas3::spec::PathItem)> {
     let paths = lib.openapi.paths.as_ref()?;
-    paths.get(path).or_else(|| {
-        paths
-            .iter()
-            .filter(|(pattern, _)| crate::package::api_path_matches(pattern, path))
-            .min_by_key(|(pattern, _)| pattern.bytes().filter(|b| *b == b'{').count())
-            .map(|(_, item)| item)
-    })
+    paths
+        .iter()
+        .filter(|(pattern, _)| crate::package::api_path_matches(pattern, path))
+        .min_by_key(|(pattern, _)| pattern.bytes().filter(|b| *b == b'{').count())
+}
+
+fn declared_path<'a>(lib: &'a Lib, path: &str) -> Option<&'a oas3::spec::PathItem> {
+    lib.openapi
+        .paths
+        .as_ref()?
+        .get(path)
+        .or_else(|| declared_entry(lib, path).map(|(_, item)| item))
 }
 
 impl Lib {
-    pub(crate) fn provides(&self, package: &str, method: &str, api: &str) -> bool {
-        self.is_standard_service()
-            && package_name(&self.id) == package
-            && !self.database.is_paused()
-            && api
-                .strip_prefix("/std")
-                .and_then(|path| declared_path(self, path))
-                .is_some_and(|operation| {
-                    operation
-                        .methods()
-                        .into_iter()
-                        .any(|(m, _)| m.as_str() == method)
-                })
+    /// The template must come from the actual route match. A static path such
+    /// as /entry/list wins over /entry/{id}, even when it has another group.
+    pub(crate) fn declared_template(&self, method: &str, api: &str) -> Option<String> {
+        let prefix = crate::package::api_prefix(&self.id);
+        let path = api.strip_prefix(&prefix)?;
+        let path = if path.is_empty() { "/" } else { path };
+        if self.database.is_paused() || !path.starts_with('/') {
+            return None;
+        }
+        let (pattern, item) = declared_entry(self, path)?;
+        item.methods()
+            .into_iter()
+            .any(|(m, _)| m.as_str() == method)
+            .then(|| {
+                format!("{prefix}{pattern}")
+                    .trim_end_matches('/')
+                    .to_owned()
+            })
+    }
+
+    pub(crate) fn declares(&self, method: &str, api: &str) -> bool {
+        self.declared_template(method, api).is_some()
     }
 }
 
