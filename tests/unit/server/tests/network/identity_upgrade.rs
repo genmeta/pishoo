@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::package::tests::released;
 
+#[path = "identity_upgrade/friend_review.rs"]
+mod friend_review;
 #[path = "identity_upgrade/message_transition.rs"]
 mod message_transition;
 #[path = "identity_upgrade/receipts.rs"]
