@@ -47,7 +47,13 @@ pub(super) fn cors(headers: &mut HeaderMap, preflight: bool) {
         let exposed = FIELDS
             .iter()
             .map(|&(_, echo)| echo)
-            .chain([SUPPORTED_VERSION, http::header::SERVER.as_str()])
+            .chain([
+                SUPPORTED_VERSION,
+                http::header::SERVER.as_str(),
+                "pishoo-review-hops",
+                "location",
+                "retry-after",
+            ])
             .collect::<Vec<_>>()
             .join(", ");
         headers.append("access-control-expose-headers", exposed.parse().unwrap());

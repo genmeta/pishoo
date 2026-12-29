@@ -6,7 +6,10 @@ fn v5_database(profile: &IdentityProfile) -> Connection {
     let db = Connection::open(path).unwrap();
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
         .unwrap();
-    access_control::init_schema(&db).unwrap();
+    db.execute_batch(include_str!(
+        "../../../src/setup/sql/migrations/v4_access.sql"
+    ))
+    .unwrap();
     db.execute_batch(include_str!("../../../src/setup/sql/identity.sql"))
         .unwrap();
     db.execute_batch(include_str!("../../../src/setup/sql/package.sql"))
@@ -293,5 +296,37 @@ fn declarations_require_canonical_ordinary_domains() {
             Some(rusqlite::ErrorCode::ConstraintViolation),
             "{insert}: {domain:?}: {error}"
         );
+    }
+}
+
+#[test]
+fn released_v4_acl_survives_permission_migration_and_restart() {
+    let (_root, profile) = profile();
+    let db = crate::test_support::v4_database(&profile);
+    let has_permissions = || {
+        db.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('access_operation_rule','access_review_permission')",
+        [], |row| row.get::<_,i64>(0)).unwrap()
+    };
+    assert_eq!(has_permissions(), 0);
+    db.execute_batch(
+        "INSERT INTO access_rule(grantee,method,api,effect,created_at,updated_at)
+         VALUES ('**','GET','/notes','review',1,1);
+         INSERT INTO access_review(id,visitor,visitor_sid,method,api,stage,remember,reason,expired_after,created_at,updated_at,grant_expires_at)
+         VALUES (42,'alice.dhttp.net',printf('%064x',1),'GET','/notes','allowed',0,'matched review rule: GET /notes **',100,1,2,99);"
+    ).unwrap();
+    for _ in 0..2 {
+        initialize_config(&profile).unwrap();
+        assert_eq!(schema_version(&db).unwrap(), 6);
+        assert_eq!(has_permissions(), 2);
+        assert!(
+            db.prepare(
+                "SELECT 1 FROM access_rule WHERE grantee='**' AND api='/notes' AND effect='review'"
+            )
+            .unwrap()
+            .exists([])
+            .unwrap()
+        );
+        assert!(db.prepare("SELECT 1 FROM access_review WHERE id=42 AND stage='allowed' AND grant_expires_at=99 AND invalidated_at IS NULL").unwrap().exists([]).unwrap());
     }
 }

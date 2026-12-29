@@ -48,7 +48,8 @@ fn migrate_pins_and_check_catalog(db: &Connection) -> Result<()> {
 
 fn check_source(db: &Connection, version: i64) -> Result<()> {
     let expected = Connection::open_in_memory()?;
-    access_control::init_schema(&expected)?;
+    // Validate the source against the ACL objects shipped with v4/v5.
+    expected.execute_batch(include_str!("../sql/migrations/v4_access.sql"))?;
     expected.execute_batch(include_str!("../sql/identity.sql"))?;
     let tables: &[&str] = match version {
         4 => {
@@ -127,6 +128,7 @@ fn split_releases(db: &Transaction<'_>) -> Result<()> {
 
 pub(super) fn upgrade(db: &Transaction<'_>, version: i64) -> Result<()> {
     check_source(db, version)?;
+    access_control::init_schema(db)?;
     if version == 4 {
         split_releases(db)?;
     }

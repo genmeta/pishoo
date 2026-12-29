@@ -1,8 +1,15 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::{FutureExt, future::FusedFuture};
-use http::{Method, Request, StatusCode, Version, header};
+use http::{HeaderValue, Method, Request, StatusCode, Version, header};
 use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
 use hyper_util::rt::TokioIo;
@@ -14,7 +21,14 @@ use tokio::{
 
 use crate::{Body, Error, Result, setup::ProxyLocation};
 
-fn external_authority(request: &Request<Body>) -> Result<Option<http::HeaderValue>> {
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct ExternalAuthority {
+    host: HeaderValue,
+    forwarded_host: HeaderValue,
+}
+
+fn external_authority(request: &Request<Body>) -> Result<Option<ExternalAuthority>> {
     // A local service invocation has no external origin to advertise.
     let Some(handshake) = request.extensions().get::<dhttp::HandshakeSummary>() else {
         return Ok(None);
@@ -32,9 +46,10 @@ fn external_authority(request: &Request<Body>) -> Result<Option<http::HeaderValu
     {
         return Err(Error::IdentityMismatch);
     }
-    // The optional suffix pins a DHttp certificate sequence, which can exceed u16.
-    let mut external = local.name().to_owned();
-    if let Some((_, sequence)) = authority.as_str().split_once(':') {
+    // Only X-Forwarded-Host carries a DHttp certificate sequence. An HTTP
+    // upstream would interpret that suffix as a TCP port in Host.
+    let host: HeaderValue = local.name().parse().map_err(|_| Error::IdentityMismatch)?;
+    let forwarded_host = if let Some((_, sequence)) = authority.as_str().split_once(':') {
         let ski =
             dhttp_identity::identity::extract_dhttp_subject_key_identifier(local.certificates())
                 .map_err(|_| Error::IdentityMismatch)?;
@@ -42,10 +57,16 @@ fn external_authority(request: &Request<Body>) -> Result<Option<http::HeaderValu
         if sequence != verified {
             return Err(Error::IdentityMismatch);
         }
-        external.push(':');
-        external.push_str(&verified);
-    }
-    Ok(Some(external.parse().map_err(|_| Error::IdentityMismatch)?))
+        format!("{}:{verified}", local.name())
+            .parse()
+            .map_err(|_| Error::IdentityMismatch)?
+    } else {
+        host.clone()
+    };
+    Ok(Some(ExternalAuthority {
+        host,
+        forwarded_host,
+    }))
 }
 
 fn is_forwarding_field(name: &http::HeaderName) -> bool {
@@ -57,7 +78,7 @@ fn is_forwarding_field(name: &http::HeaderName) -> bool {
             && parts.next().is_some())
 }
 
-fn prepare_proxy_headers(request: &mut Request<Body>) -> Result<()> {
+fn prepare_proxy_headers(request: &mut Request<Body>) -> Result<Option<HeaderValue>> {
     let external = external_authority(request)?;
     let headers = request.headers_mut();
     // Hyper's HTTP/1 encoder uses Trailer as an allowlist for outgoing frames.
@@ -98,16 +119,24 @@ fn prepare_proxy_headers(request: &mut Request<Body>) -> Result<()> {
     for name in forwarded {
         headers.remove(name);
     }
-    if let Some(authority) = external {
-        headers.insert("x-forwarded-host", authority);
-        headers.insert("x-forwarded-proto", http::HeaderValue::from_static("https"));
-    }
-    Ok(())
+    Ok(external.map(|authority| {
+        headers.insert("x-forwarded-host", authority.forwarded_host);
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        authority.host
+    }))
 }
 
 pub(crate) async fn proxy(
     route: ProxyLocation,
+    request: Request<Body>,
+) -> Result<http::Response<Body>> {
+    proxy_with_timeout(route, request, crate::setup::proxy_response_timeout()?).await
+}
+
+pub(super) async fn proxy_with_timeout(
+    route: ProxyLocation,
     mut request: Request<Body>,
+    response_timeout: Duration,
 ) -> Result<http::Response<Body>> {
     // h3x carries the validated :protocol pseudo-header in this native extension.
     let websocket = request.method() == Method::CONNECT
@@ -126,7 +155,7 @@ pub(crate) async fn proxy(
             "WebSocket requires version 13 and no trailers".into(),
         ));
     }
-    prepare_proxy_headers(&mut request)?;
+    let external_host = prepare_proxy_headers(&mut request)?;
     let offered = websocket.then(|| request.headers().clone());
     let upload = websocket.then(|| std::mem::take(request.body_mut()));
     *request.uri_mut() = proxy_uri(&route, request.uri())?;
@@ -143,10 +172,13 @@ pub(crate) async fn proxy(
             "proxy target must be local HTTP/TCP".into(),
         ));
     }
-    let host = authority
-        .as_str()
-        .parse()
-        .map_err(|_| Error::BadRequest("invalid proxy authority".into()))?;
+    let host = match external_host {
+        Some(host) => host,
+        None => authority
+            .as_str()
+            .parse()
+            .map_err(|_| Error::BadRequest("invalid proxy authority".into()))?,
+    };
     let path = request
         .uri()
         .path_and_query()
@@ -176,25 +208,35 @@ pub(crate) async fn proxy(
         None
     };
 
-    let timeout = Duration::from_secs(30);
-    let stream = tokio::time::timeout(timeout, TcpStream::connect(address))
+    let deadline = |stage: &'static str, limit: Duration| {
+        tracing::warn!(%address, stage, seconds = limit.as_secs(), "local proxy timeout");
+        Error::Deadline
+    };
+    let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(address))
         .await
-        .map_err(|_| Error::Deadline)??;
+        .map_err(|_| deadline("connect", HANDSHAKE_TIMEOUT))??;
     let (mut sender, connection) = tokio::time::timeout(
-        timeout,
+        HANDSHAKE_TIMEOUT,
         hyper::client::conn::http1::Builder::new().handshake(TokioIo::new(stream)),
     )
     .await
-    .map_err(|_| Error::Deadline)?
+    .map_err(|_| deadline("http_handshake", HANDSHAKE_TIMEOUT))?
     .map_err(|error| Error::Io(std::io::Error::other(error)))?;
     tokio::spawn(async move {
         if let Err(error) = connection.with_upgrades().await {
             tracing::debug!(%error, "local proxy connection ended");
         }
     });
-    let mut response = tokio::time::timeout(timeout, sender.send_request(request))
+    // send_request includes upload time until the upstream returns headers.
+    // A WebSocket's CONNECT body carries tunnel bytes only after the upgrade.
+    let (stage, limit) = if websocket {
+        ("websocket_handshake", HANDSHAKE_TIMEOUT)
+    } else {
+        ("response_headers", response_timeout)
+    };
+    let mut response = tokio::time::timeout(limit, sender.send_request(request))
         .await
-        .map_err(|_| Error::Deadline)?
+        .map_err(|_| deadline(stage, limit))?
         .map_err(|error| Error::Io(std::io::Error::other(error)))?;
     if let (Some(key), Some(offered), Some(upload)) = (key, offered, upload) {
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
@@ -254,15 +296,15 @@ pub(crate) async fn proxy(
                 )));
             }
         }
-        let upstream = tokio::time::timeout(timeout, hyper::upgrade::on(&mut response))
+        let upstream = tokio::time::timeout(HANDSHAKE_TIMEOUT, hyper::upgrade::on(&mut response))
             .await
-            .map_err(|_| Error::Deadline)?
+            .map_err(|_| deadline("websocket_upgrade", HANDSHAKE_TIMEOUT))?
             .map_err(|e| Error::Io(std::io::Error::other(e)))?;
         clean_hop_headers(response.headers_mut());
         response.headers_mut().remove("sec-websocket-accept");
         response.headers_mut().remove(header::CONTENT_LENGTH);
         *response.status_mut() = StatusCode::OK;
-        return Ok(response.map(|_| websocket_body(upstream, upload)));
+        return Ok(response.map(|_| websocket_body(upstream, upload, address)));
     }
     clean_hop_headers(response.headers_mut());
     Ok(response.map(|body| {
@@ -280,21 +322,40 @@ fn header_token(headers: &http::HeaderMap, name: http::HeaderName, token: &str) 
         .any(|v| v.trim().eq_ignore_ascii_case(token))
 }
 
-fn websocket_body(upstream: hyper::upgrade::Upgraded, mut upload: Body) -> Body {
+fn websocket_body(
+    upstream: hyper::upgrade::Upgraded,
+    mut upload: Body,
+    address: SocketAddr,
+) -> Body {
+    static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+    let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+    let started = tokio::time::Instant::now();
+    tracing::debug!(session, %address, "WebSocket tunnel opened");
+    let mut end = scopeguard::guard("response_dropped", move |reason| {
+        tracing::debug!(
+            session, %address, reason,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "WebSocket tunnel ended"
+        );
+    });
     // The response owns both directions. Drop, EOF and I/O errors release the
     // upstream and native request body without a separate task or cancellation signal.
     let stream = async_stream::try_stream! {
         let (mut reader, mut writer) = tokio::io::split(TokioIo::new(upstream));
         let sending = async move {
             while let Some(frame) = upload.frame().await {
-                let frame = frame?;
+                let frame = frame.inspect_err(|_| {
+                    tracing::debug!(session, "WebSocket request body failed");
+                })?;
                 let bytes = frame.into_data().map_err(|_| -> dhttp::BoxError {
                     Box::new(std::io::Error::other("WebSocket DATA cannot contain trailers"))
                 })?;
                 writer.write_all(&bytes).await?;
-                // Small HA auth/ping messages must leave the buffer while the stream stays open.
+                // Flush small heartbeat frames while the stream stays open.
                 writer.flush().await?;
+                tracing::trace!(session, bytes = bytes.len(), "WebSocket to upstream");
             }
+            tracing::debug!(session, "WebSocket request body reached EOF");
             writer.shutdown().await?;
             Ok::<_, dhttp::BoxError>(())
         }.fuse();
@@ -302,11 +363,19 @@ fn websocket_body(upstream: hyper::upgrade::Upgraded, mut upload: Body) -> Body 
         let mut buffer = [0u8; 16 * 1024];
         loop {
             let event = tokio::select! {
-                result = &mut sending, if !sending.is_terminated() => result.map(|_| None),
-                result = reader.read(&mut buffer) => result.map(Some).map_err(|e| Box::new(e) as dhttp::BoxError),
+                result = &mut sending, if !sending.is_terminated() => result
+                    .inspect_err(|_| *end = "upload_error")
+                    .map(|_| None),
+                result = reader.read(&mut buffer) => result
+                    .inspect_err(|_| *end = "upstream_read_error")
+                    .map(Some).map_err(|e| Box::new(e) as dhttp::BoxError),
             };
             if let Some(count) = event? {
-                if count == 0 { break; }
+                if count == 0 {
+                    *end = "upstream_eof";
+                    break;
+                }
+                tracing::trace!(session, bytes = count, "WebSocket from upstream");
                 yield Frame::data(bytes::Bytes::copy_from_slice(&buffer[..count]));
             }
         }

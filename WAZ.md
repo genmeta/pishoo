@@ -95,7 +95,7 @@ a working guest that sends a live HTTPS GET to www.baidu.com.
 
 The host accepts a top-level `[network]` table only in a
 WAZ v2 package with a backend. It requires `version = 1` and an explicit
-`domains` array with at most 100 entries. A bare domain permits public
+`domains` array with at most 100 entries. A bare domain permits
 HTTPS on port 443. Explicit origins such as `http://192.168.1.20:8080`,
 `https://[fd00::1]:8443` or `http://api.example.com` select one scheme,
 host and TCP port (1–65535). Default ports are omitted in the canonical
@@ -111,12 +111,23 @@ also checks that its running version satisfies the signed requirement.
 The original signed manifest bytes must be retained.
 
 Both development and signed releases use their own declarations immediately.
-Each origin needs its own entry. DNS targets require public answers, except
-an explicit localhost origin restricted to loopback. Literal IPs can target
-public, private IPv4, unique-local IPv6 and loopback addresses. Link-local,
-unspecified and multicast addresses remain blocked. TLS verifies the original
-name or IP. Plain HTTP provides no transport encryption. An empty
-list disables ordinary outbound traffic. To change the list, ship another build.
+Each origin needs its own entry. An empty list disables ordinary outbound
+traffic. To change the list, ship another build.
+
+The host applies the same address policy to previously installed and new
+packages with `network.version = 1`. It filters each DNS answer on initial
+lookup and refresh. Eligible targets include public addresses, RFC 1918
+IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), IPv6 unique-local
+addresses (`fc00::/7`) and loopback (`127.0.0.0/8` and `::1`). IPv4-mapped
+IPv6 addresses are checked as IPv4. Literal IPs skip DNS and use the same
+address filter. Link-local, unspecified and multicast addresses remain blocked.
+
+DNS changes can direct an installed Lib's requests to a local service
+without changing the signed manifest. The scheme, hostname and port stay
+fixed. TLS verifies the original name or IP. Plain HTTP provides no
+transport encryption. All declarations for `localhost`, including bare
+`localhost`, `https://localhost:443` and `http://localhost`, accept only
+loopback addresses.
 The host does not follow redirects. Package publication is controlled separately.
 
 ## Shared database compatibility

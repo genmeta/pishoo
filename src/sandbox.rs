@@ -26,6 +26,8 @@ mod runtime;
 mod version_router;
 use crate::routes::lib_version::response as version_response;
 pub(crate) use runtime::CompiledLib;
+#[cfg(test)]
+use version_router::SelectedLibrary;
 pub(crate) use version_router::{Rejection as LibraryRejection, select_library};
 
 use crate::package::{
@@ -36,10 +38,6 @@ use crate::package::{
 
 #[derive(Clone)]
 pub(crate) struct InternalApi(pub(crate) axum::Router);
-
-/// Pin the exact standard Lib selected for a local service call until dispatch.
-#[derive(Clone)]
-pub(crate) struct AuthorizedProvider(pub(crate) Arc<Lib>);
 
 #[derive(Clone)]
 pub(crate) struct Sandbox {
@@ -197,6 +195,7 @@ pub(crate) struct Lib {
     pub(crate) dependencies: HashMap<String, (String, String)>,
     pub(crate) stream_retired: tokio_util::sync::CancellationToken,
     pub(crate) openapi: oas3::OpenApiV3Spec,
+    pub(crate) groups: BTreeMap<String, crate::routes::AccessGroup>,
     pub(crate) fingerprint: Option<FileFingerprint>,
     component: Component,
     runtime: Arc<WasmRuntime>,
@@ -623,6 +622,15 @@ impl Sandbox {
         let selected = {
             let sandbox = sandbox.read().unwrap();
             select_library(&sandbox, &request).and_then(|selection| {
+                if request
+                    .extensions()
+                    .get::<crate::routes::ReviewedProxy>()
+                    .is_some()
+                {
+                    return Err(
+                        crate::package::conflict("package_changed_during_authorization").into(),
+                    );
+                }
                 let admission = selection.lib.admit(&sandbox.tasks)?;
                 Ok((selection, admission))
             })
@@ -731,6 +739,16 @@ impl Sandbox {
                     (directory.cloned(), suffix.to_owned(), versions)
                 })
             };
+            if let Some(pin) = request.extensions().get::<crate::routes::ReviewedApp>()
+                && !app
+                    .as_ref()
+                    .and_then(|(dir, _, _)| dir.as_ref())
+                    .is_some_and(|dir| Arc::ptr_eq(dir, &pin.0))
+            {
+                return reject_api(crate::package::conflict(
+                    "package_changed_during_authorization",
+                ));
+            }
             if let Some((directory, suffix, versions)) = app {
                 let result = if let Some(directory) = directory {
                     tokio::task::spawn_blocking(move || app_response(&directory, &suffix, &request))

@@ -21,8 +21,11 @@ for installation and replacement, DELETE for removal, or both for the full set.
 The caller needs ordinary DHTTP credentials. Grant these operations only to
 trusted developers. A developer with POST access can change a Lib's declared
 destinations by deploying a new build, even at the same development version.
-A bare domain permits public HTTPS on port 443. An explicit HTTP or HTTPS
-origin can also select a port, a private IP or a loopback service.
+A bare domain permits HTTPS on port 443. Declared names can resolve to
+public addresses, private IPv4, IPv6 ULA and loopback, including in
+installed releases. A DNS change can therefore reach a local service on
+the declared port. An explicit HTTP or HTTPS origin can also select a
+custom port or a literal IP.
 Review the [network declaration](../WAZ.md#network-declaration-pishoo-095-and-later)
 before granting deployment access.
 Reading pages, invoking APIs and managing signed packages require the

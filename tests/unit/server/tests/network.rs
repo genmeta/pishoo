@@ -46,6 +46,16 @@ mod system;
 #[tokio::test]
 #[ignore = "run alone; requires OpenSSL/local TCP+UDP and owns global TLS/DNS/DHTTP_HOME"]
 async fn websocket_real_h3_ha_roundtrip() {
+    websocket_roundtrip(&[]).await;
+}
+
+#[tokio::test]
+#[ignore = "run alone; 70s real time, requires OpenSSL/local TCP+UDP and owns global TLS/DNS/DHTTP_HOME"]
+async fn websocket_real_h3_idle_then_periodic_binary_frames() {
+    websocket_roundtrip(&[35, 5, 5, 5, 5, 5, 5, 5]).await;
+}
+
+async fn websocket_roundtrip(mut binary_delays_secs: &[u64]) {
     use futures::TryStreamExt;
     use http_body_util::BodyExt;
     use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
@@ -227,7 +237,13 @@ async fn websocket_real_h3_ha_roundtrip() {
                 None,
             )
             .await;
-            ha_exchange(&mut ws).await;
+            // Exercise the long interval only once, with a Lib installed beside the mount.
+            let delays = if loaded_lib {
+                std::mem::take(&mut binary_delays_secs)
+            } else {
+                &[]
+            };
+            ha_exchange(&mut ws, delays).await;
         }
         drop(listener_task);
         server.close().await.unwrap();
@@ -1619,7 +1635,10 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
                                     |request: Request<hyper::body::Incoming>| async move {
                                         Ok::<_, std::convert::Infallible>(http::Response::new(
                                             http_body_util::Full::new(Bytes::from(format!(
-                                                "live {}",
+                                                "{}{}",
+                                                request.headers()[http::header::HOST]
+                                                    .to_str()
+                                                    .unwrap(),
                                                 request.uri()
                                             ))),
                                         ))
@@ -1647,7 +1666,9 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
         writer.write_all(serde_json::to_string(&serde_json::json!({"location":"/live", "proxy_pass":format!("http://{upstream_address}")})).unwrap().as_bytes()).await.unwrap();
         writer.shutdown().await.unwrap();
         assert_eq!(response.await.unwrap().status(), StatusCode::OK);
-        wait_live_body(&receiver, "/live", b"live /live").await;
+        // Check the upstream Host both on initial mount and after reloading the stored rule.
+        let expected = b"receiver.dhttp.net/live";
+        wait_live_body(&receiver, "/live", expected).await;
 
         let request = Request::builder()
             .method(Method::PATCH)
@@ -1675,7 +1696,7 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
             .unwrap();
         signal("-HUP");
         wait_live_body(&receiver, "/std/sys/file/keep.txt", b"kept").await;
-        wait_live_body(&receiver, "/live", b"live /live").await;
+        wait_live_body(&receiver, "/live", expected).await;
 
         // A broken new profile is retried without preventing a later valid one from loading.
         std::fs::write(
@@ -1706,7 +1727,7 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
             .await
             .unwrap();
         wait_live_body(&late, "/std/sys/file/late.txt", b"discovered").await;
-        wait_live_body(&receiver, "/live", b"live /live").await;
+        wait_live_body(&receiver, "/live", expected).await;
         let request = Request::builder()
             .method(Method::DELETE)
             .uri("https://receiver.dhttp.net/sys/user/late")
@@ -1718,7 +1739,7 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
         );
         assert!(!late_profile.path().exists());
         wait_live_rejection(&late, "/std/sys/file/late.txt").await;
-        wait_live_body(&receiver, "/live", b"live /live").await;
+        wait_live_body(&receiver, "/live", expected).await;
 
         signal("-TERM");
         tokio::time::timeout(Duration::from_secs(20), &mut *running)

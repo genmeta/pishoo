@@ -14,7 +14,10 @@ pub(crate) async fn access(
     subject: &access_control::SubjectId,
 ) -> Result<access_control::AccessService, access_control::Error> {
     let connection = if uri == "sqlite::memory:" {
-        rusqlite::Connection::open_in_memory()?
+        let db = rusqlite::Connection::open_in_memory()?;
+        // An ACL miss on a bound visitor also reads the identity's contact table.
+        db.execute_batch(include_str!("../../src/setup/sql/identity.sql"))?;
+        db
     } else {
         let filename = uri.strip_prefix("sqlite://").unwrap_or(uri);
         let filename = filename.split_once('?').map_or(filename, |(path, _)| path);
@@ -47,14 +50,15 @@ pub(crate) async fn access(
     )
 }
 
-/// The last published identity layout. Build it without calling the current initializer.
+/// Released 0.9.3 and 0.9.4 used daccess 0.3.0, before permission sets.
 pub(crate) fn v4_database(profile: &crate::identity::IdentityProfile) -> rusqlite::Connection {
     let path = profile.join(crate::setup::IDENTITY_DATABASE);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let db = rusqlite::Connection::open(path).unwrap();
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
         .unwrap();
-    access_control::init_schema(&db).unwrap();
+    db.execute_batch(include_str!("../../src/setup/sql/migrations/v4_access.sql"))
+        .unwrap();
     db.execute_batch(include_str!("../../src/setup/sql/identity.sql"))
         .unwrap();
     db.execute_batch(include_str!(

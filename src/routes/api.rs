@@ -83,6 +83,32 @@ impl Catalog {
         });
     }
 
+    /// Reuse the native registrations, including their authorization contract.
+    /// Choose the route before checking its method: /list must beat /{name}.
+    pub(super) fn native_authorization(&self, method: &str, path: &str) -> Option<Authorization> {
+        let matches = |pattern: &str| match pattern.split_once("{*") {
+            Some((prefix, _)) => path
+                .strip_prefix(prefix)
+                .is_some_and(|tail| !tail.is_empty()),
+            None => crate::package::api_path_matches(pattern, path),
+        };
+        let route = self
+            .items
+            .iter()
+            .filter(|item| matches(&item.path))
+            .max_by_key(|item| {
+                (
+                    item.path == path,
+                    !item.path.contains("{*"),
+                    item.path.len(),
+                )
+            })?;
+        self.items
+            .iter()
+            .find(|item| item.path == route.path && (item.method == method || item.method == "*"))
+            .map(|item| item.authorization)
+    }
+
     fn with_packages(&self, sandbox: &Sandbox) -> Self {
         let mut result = self.clone();
         for (id, version, slot) in sandbox.default_releases() {
@@ -121,7 +147,7 @@ impl Catalog {
     }
 }
 
-pub(crate) fn router(mut catalog: Catalog, sandbox: Arc<RwLock<Sandbox>>) -> Router {
+pub(crate) fn router(catalog: &mut Catalog, sandbox: Arc<RwLock<Sandbox>>) -> Router {
     let list = move |Extension(native): Extension<Arc<Catalog>>, request: Request<Body>| {
         let sandbox = sandbox.clone();
         async move {
@@ -145,5 +171,5 @@ pub(crate) fn router(mut catalog: Catalog, sandbox: Arc<RwLock<Sandbox>>) -> Rou
     native_routes! { catalog;
         "/std/acl/api/list" => get(list, Acl, "List API operations and application entry points");
     }
-    .layer(Extension(Arc::new(catalog)))
+    .layer(Extension(Arc::new(catalog.clone())))
 }

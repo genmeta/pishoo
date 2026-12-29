@@ -22,6 +22,12 @@ use super::*;
 use crate::Body;
 
 pub(crate) async fn ha_upstream() -> (SocketAddr, JoinHandle<()>) {
+    ha_upstream_with_forwarded_host("receiver.dhttp.net").await
+}
+
+async fn ha_upstream_with_forwarded_host(
+    forwarded_host: &'static str,
+) -> (SocketAddr, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -29,8 +35,9 @@ pub(crate) async fn ha_upstream() -> (SocketAddr, JoinHandle<()>) {
             let (socket, _) = listener.accept().await.unwrap();
             tokio::spawn(async move {
                 let service = service_fn(move |mut request: Request<Incoming>| async move {
-                    assert_eq!(request.headers()[header::HOST], address.to_string());
-                    assert_eq!(request.headers()["x-forwarded-host"], "receiver.dhttp.net");
+                    assert_eq!(request.headers()[header::HOST], "receiver.dhttp.net");
+                    assert_eq!(request.headers().get_all(header::HOST).iter().count(), 1);
+                    assert_eq!(request.headers()["x-forwarded-host"], forwarded_host);
                     assert_eq!(request.headers()["x-forwarded-proto"], "https");
                     assert!(!request.headers().contains_key("forwarded"));
                     assert!(!request.headers().contains_key("x-forwarded-for"));
@@ -165,7 +172,7 @@ pub(crate) fn ha_request<B>(uri: &str, body: B) -> Request<B> {
         .unwrap()
 }
 
-pub(crate) async fn ha_exchange<I>(ws: &mut WebSocketStream<I>)
+pub(crate) async fn ha_exchange<I>(ws: &mut WebSocketStream<I>, binary_delays_secs: &[u64])
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -224,6 +231,20 @@ where
             format!(r#"{{"id":{id},"type":"pong"}}"#)
         );
     }
+    // Use the same authenticated socket across idle and periodic traffic.
+    for (index, &delay) in binary_delays_secs.iter().enumerate() {
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        let message = Message::Binary(vec![index as u8; 13]);
+        ws.send(message.clone()).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            message
+        );
+    }
     ws.send(Message::Ping(vec![1, 2, 3])).await.unwrap();
     assert_eq!(
         timeout(Duration::from_secs(3), ws.next())
@@ -254,6 +275,38 @@ where
 }
 
 #[tokio::test]
+async fn http_and_websocket_keep_large_certificate_sequences_out_of_host() {
+    let (endpoint, _) =
+        crate::test_support::identity::endpoint_with_key_and_sequence("receiver", 65536);
+    let (address, server) = ha_upstream_with_forwarded_host("receiver.dhttp.net:65536").await;
+    let _server = scopeguard::guard(server, |task| task.abort());
+    let route = ProxyLocation {
+        location: "/".into(),
+        proxy_pass: format!("http://{address}/")
+            .parse::<http::Uri>()
+            .unwrap()
+            .into_parts(),
+    };
+    for mut request in [
+        Request::get("https://receiver.dhttp.net:65536/api/states")
+            .body(Body::default())
+            .unwrap(),
+        ha_request(
+            "https://receiver.dhttp.net:65536/api/websocket?case=ha",
+            Body::default(),
+        ),
+    ] {
+        request.extensions_mut().insert(dhttp::HandshakeSummary {
+            alpn: None,
+            local: endpoint.local_authority().unwrap(),
+            remote: None,
+        });
+        let response = proxy(route.clone(), request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
 async fn extended_connect_proxies_ha_auth_events_heartbeat_close_and_reconnect() {
     let (address, server) = ha_upstream().await;
     let _server = scopeguard::guard(server, |task| task.abort());
@@ -273,6 +326,9 @@ async fn extended_connect_proxies_ha_auth_events_heartbeat_close_and_reconnect()
             .map_ok(Frame::data)
             .map_err(|e| Box::new(e) as dhttp::BoxError);
         let mut request = ha_request(uri, StreamBody::new(upload).boxed_unsync());
+        request
+            .headers_mut()
+            .insert(header::HOST, "forged.example".parse().unwrap());
         request.extensions_mut().insert(dhttp::HandshakeSummary {
             alpn: None,
             local: crate::test_support::identity::endpoint("receiver")
@@ -311,7 +367,7 @@ async fn extended_connect_proxies_ha_auth_events_heartbeat_close_and_reconnect()
         let mut ws =
             WebSocketStream::from_raw_socket(tokio::io::join(reader, writer), Role::Client, None)
                 .await;
-        ha_exchange(&mut ws).await;
+        ha_exchange(&mut ws, &[]).await;
     }
 }
 
@@ -333,6 +389,12 @@ async fn handshake_rejection_stays_http_and_bad_accept_is_a_gateway_error() {
             while !wire.ends_with(b"\r\n\r\n") {
                 wire.push(socket.read_u8().await.unwrap());
             }
+            let wire = String::from_utf8(wire).unwrap().to_ascii_lowercase();
+            assert!(wire.lines().any(|line| line == "host: receiver.dhttp.net"));
+            assert!(
+                wire.lines()
+                    .any(|line| line == "x-forwarded-host: receiver.dhttp.net:0")
+            );
             socket
                 .write_all(
                     format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 6\r\n\r\ndenied")
@@ -349,16 +411,15 @@ async fn handshake_rejection_stays_http_and_bad_accept_is_a_gateway_error() {
                 .unwrap()
                 .into_parts(),
         };
-        let result = proxy(
-            route,
-            ha_request(
-                "https://receiver.dhttp.net/ws",
-                Full::new(Bytes::new())
-                    .map_err(|never| match never {})
-                    .boxed_unsync(),
-            ),
-        )
-        .await;
+        let mut request = ha_request("https://receiver.dhttp.net:0/ws", Body::default());
+        request.extensions_mut().insert(dhttp::HandshakeSummary {
+            alpn: None,
+            local: crate::test_support::identity::endpoint("receiver")
+                .local_authority()
+                .unwrap(),
+            remote: None,
+        });
+        let result = proxy(route, request).await;
         if status.starts_with("401") {
             let response = result.unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -402,6 +463,8 @@ async fn raw_upgrade(socket: &mut tokio::net::TcpStream) {
         wire.push(socket.read_u8().await.unwrap());
     }
     let wire = String::from_utf8(wire).unwrap();
+    let host = format!("host: {}", socket.local_addr().unwrap());
+    assert!(wire.lines().any(|line| line.eq_ignore_ascii_case(&host)));
     let key = wire
         .lines()
         .find_map(|line| {

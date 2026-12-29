@@ -204,22 +204,49 @@ Database SQL stays with its owning module: related runtime statements use named 
 
 Listening is stored in `<identity>/.volume/sys/database` as the `setting` key `listen`; an absent key keeps the identity stopped across discovery and restarts. `genmeta listen --id NAME internal` opts in, `all` selects both internal and external scopes, and `genmeta listen --id NAME off` deletes the key after confirmation. Proxy rows use `proxy_location`. Legacy `db/config.db` is preserved but ignored. Valid v3 settings are retained.
 
-Local proxies support HTTP/3 WebSocket extended CONNECT (`:protocol=websocket`, version 13), translating the upstream HTTP/1.1 upgrade into an H3 200 and streaming opaque frames in both directions. Handshake attempts have bounded timeouts; established sessions have no 30-second lifetime limit. All system HTTP routes are reserved under `/std`, including Lib execution for authenticated publisher `std.dhttp.net` at its declared path prefixed with `/std`. Other Libs use `/<name>` plus their declared path; a nonstandard journal declaring `/std/xxxx` is exposed only at `/journal/std/xxxx`. Missing system paths return 404 and unsupported Lib methods return 405 without reaching proxies. Ordinary `/api/*` and `/file/*` belong to configured proxies independently of loaded Libs. Home Assistant and OpenCode can use their native upstream paths.
+For ordinary HTTP mounts, Pishoo waits up to 30 seconds from the start of
+request forwarding until the upstream returns response headers. This includes
+upload time before the headers arrive. For slow handlers or large uploads,
+set `PISHOO_PROXY_RESPONSE_HEADER_TIMEOUT_SECS=120` in the service environment
+and restart Pishoo. The setting applies to all mounts in the process. It takes
+a positive whole number of seconds (1 to 4294967295). Invalid values stop
+startup. Expiry returns 504. Once headers arrive, this timer no longer runs.
+
+Local proxies support HTTP/3 WebSocket extended CONNECT (`:protocol=websocket`,
+version 13). Pishoo translates the upstream HTTP/1.1 upgrade into an H3 200.
+TCP connection, HTTP handshake and WebSocket handshake stages each retain
+their own 30-second limit. An established tunnel has no such timer. Pishoo
+forwards frames, including Ping and Pong, unchanged in both directions.
+For disconnects, set `RUST_LOG=warn,pishoo::routes::proxy=debug` and restart.
+The global `log/error.log` records a session number, the loopback address,
+elapsed time and how the tunnel ended. The access log records the handshake
+only. Use `trace` briefly for the direction and size of each forwarded chunk.
+
+All system HTTP routes are reserved under `/std`, including Lib execution for authenticated publisher `std.dhttp.net` at its declared path prefixed with `/std`. Other Libs use `/<name>` plus their declared path; a nonstandard journal declaring `/std/xxxx` is exposed only at `/journal/std/xxxx`. Missing system paths return 404 and unsupported Lib methods return 405 without reaching proxies. Ordinary `/api/*` and `/file/*` belong to configured proxies independently of loaded Libs. Home Assistant and OpenCode can use their native upstream paths.
 
 Listen and mount management require the verified identity owner. HTTP writes
 commit the desired settings and trigger reconciliation. Use `genmeta mount`
 and `genmeta unmount` to manage proxy destinations from the CLI.
 
-On upgrade, loopback HTTP and WebSocket mounts discard client-supplied
-`Forwarded` and `X-Forwarded-*` headers. After checking the incoming HTTPS
-authority against the local TLS identity, Pishoo sets `X-Forwarded-Host`
-to the canonical identity name plus the verified certificate sequence
-if supplied. It sets `X-Forwarded-Proto` to `https`. Local calls without
-a handshake carry neither header. The upstream `Host` remains the loopback
-target. Configure the upstream to trust only these two forwarded fields
-from Pishoo for the external host and scheme. Treat `X-Scheme`, `X-Real-IP`
-and `X-Original-Host` as client input. No forwarding field authenticates
-a visitor.
+**HTTP and WebSocket mounts** send the verified DHttp domain as the
+upstream `Host` on both new and existing mounts. For example, with
+`genmeta mount --id alice.smith / 127.0.0.1:8080`, an external request for
+`alice.smith.dhttp.net` connects to `127.0.0.1:8080` and sends
+`Host: alice.smith.dhttp.net`. No remount or additional option is required.
+Before upgrading, check that the upstream accepts this domain and selects
+the intended virtual host. Pishoo returns upstream rejections without
+retrying with the loopback address.
+
+Pishoo checks the HTTPS authority against the local TLS identity and
+replaces any client-supplied `Host` with the canonical identity name.
+It discards incoming `Forwarded` and `X-Forwarded-*` headers. For external
+requests, `X-Forwarded-Host` carries the canonical name plus the verified
+certificate sequence if supplied, and `X-Forwarded-Proto` is `https`.
+The sequence stays out of `Host` because HTTP interprets that suffix as
+a TCP port. Local calls without a handshake keep the loopback address
+and port as `Host` and carry neither forwarded field. Trust these two
+fields only from Pishoo. Treat `X-Scheme`, `X-Real-IP` and `X-Original-Host`
+as client input. No forwarding field authenticates a visitor.
 
 ACL management uses `/std/acl/rule/list` and resources under `/std/acl/rule/{grantee}`. Rules address a grantee, method and resource path. Reviews use `/std/acl/review/list` and `/std/acl/review/{id}`, with decisions submitted by PATCH to the review resource. `GET /std/acl/permission/list` exposes host permission groups and groups declared by loaded Libs.
 
@@ -252,11 +279,20 @@ certificate and key, restart the host or disable and re-enable that identity.
 Pishoo 0.9.5 introduces [explicit WASI HTTP addressing](WAZ.md#network-declaration-pishoo-095-and-later).
 Legacy packages keep DHttp addressing. An installed Lib with a network
 declaration can reach the exact origins listed in its own version. Bare
-domains allow public HTTPS on port 443. For plain HTTP, IP addresses or
-custom ports declare an explicit origin such as `http://192.168.1.20:8080`.
-An empty list blocks ordinary
-outbound requests. To change the list, deploy a new build. Workspace
-shows each version's declaration in its package details.
+domains allow HTTPS on port 443. For plain HTTP, IP addresses or custom
+ports declare an exact origin such as `http://api.internal:8080`.
+An empty list blocks ordinary outbound requests. To change the list,
+deploy a new build. Workspace shows each version's declaration in its
+package details.
+
+**DNS and local services.** After a host upgrade, existing and new WAZ
+declarations allow DNS to return public addresses, private IPv4 (RFC 1918),
+IPv6 ULA (`fc00::/7`) and loopback (`127.0.0.0/8` and `::1`). No rebuild
+or extra setting is required. DNS changes can direct requests to a service
+listening only on loopback in Pishoo's network namespace. Review installed
+Libs' domains before upgrading and require authentication on local services.
+The declared scheme, host and port still apply. HTTPS verifies the original
+name. See the [address rules](WAZ.md#network-declaration-pishoo-095-and-later).
 
 The ordinary WASI HTTPS client requires read access to the
 system trust store. Unset both `SSL_CERT_FILE` and `SSL_CERT_DIR` in the
@@ -401,11 +437,35 @@ running host's existing authenticated APIs. Manage process start/stop/restart/st
 with systemctl or brew services. For a foreground process, use `pishoo reload --pid PID`.
 Run `genmeta --help` for the available management commands.
 
-App pages, assets and deep links share one `GET /app/<name>` access rule, including HEAD requests. Workspace exposes a public/closed control for this root. Backend methods and paths retain their independent ACL rules.
+### Friend access reviews
 
-Access review decisions require an explicit boolean `remember` alongside `id`, `kind` and `action` (`allow` or `deny`). Only remembered choices write ACL rules. Once allowance admits the next call matching verified name, SubjectId, method and normalized path; query, body and message IDs do not participate. It expires after ten minutes and is consumed atomically on admission, including when the business operation later fails. Live once decisions release only the selected waiter. Review lists advertise `decision_modes: ["once", "always"]`; visitor-scoped status supports `consumed` and does not consume an allowance. Authorization schema v3 preserves historical decisions and IDs across restart.
+An ordinary request is the application for access. The host uses the authenticated
+visitor and the actual route. If an ACL rule matches, including an inherited
+denial, that rule wins. On a miss, a contact with the same full name, verified
+subject and active local relationship can request approval. Other visitors
+receive the usual denial. See [route resolution](src/routes/review.rs) and
+[authorization](src/routes/access.rs).
 
-Pishoo uses daccess 0.2.0 from crates.io in `Cargo.toml`, with the exact resolved package and checksum recorded in `Cargo.lock`. Host compilation and VM testing should use the locked dependencies and matching independently built business packages.
+The host uses registered ACL operations, mounted Apps, the selected Lib's
+OpenAPI declaration and configured proxies. There is no per-package list or
+risk classification. Writes and ACL-controlled administrative requests can
+also generate reviews. Owner-only checks, required named grants, signatures
+and application-level checks still apply. An explicit denial prevents requests
+for the matching operation from opening reviews.
+
+App pages, assets, deep links and HEAD share the full App mount's root GET.
+An access group can include that root by declaring `app: true`. The host
+combines pending requests for the same verified visitor and declaration in
+the review list. A remembered decision confirms the displayed snapshot and
+writes one rule per operation in a transaction. The actual package, subject,
+method and matched template determine access. Newly added endpoints receive
+no implicit grant. Ungrouped operations retain single-request handling.
+
+The review list reports `friend_default` as the reason. A one-time decision
+either resumes a single live request or allows the next matching call without a timer. Matching uses the authenticated name, subject, method and resource
+path. A query, body or message ID does not narrow the grant. A business
+rejection after admission does not restore the grant. Status reads, probes
+and stream rechecks never create a review or consume an allowance.
 
 App and Lib developers must distinguish `202 pending_review` from accepted business jobs and keep pending-review requests bound to the authenticated caller and review ID.
 

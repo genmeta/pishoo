@@ -28,9 +28,10 @@ a real HTTPS request to the declared domain www.baidu.com.
   `team.lab` with sequence `443` produces `team.lab.dhttp.net:443`. Use
   `RequestBuilder::expect_subject` to bind a peer certificate subject.
   The SDK encodes certificate sequences up to 2147483647. Wasmtime WASI
-  HTTP 49.0.4 rejects values above 65535 in `set_authority`, before the host
-  receives a request. The builder reports an error. Never retry without
-  the sequence.
+  HTTP 48.0.12 passes the full sequence to Pishoo for certificate matching.
+  Ordinary TCP ports remain limited to 1–65535. Some hosts, including those
+  using 49.0.4, reject larger sequences in `set_authority`. Never retry
+  without the sequence.
   Use standard WASI HTTP bindings for ordinary URLs on hosts and packages
   that support them. The SDK's TLS subject mismatch mapping is DHttp-specific.
 

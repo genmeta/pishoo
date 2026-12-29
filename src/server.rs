@@ -101,11 +101,15 @@ fn server_router(
             endpoint.clone(),
             sandbox.clone(),
         ))
-        .merge(crate::routes::api::router(apis, sandbox.clone()))
+        .merge(crate::routes::api::router(&mut apis, sandbox.clone()))
         .layer(axum::middleware::from_fn(
             crate::routes::native_error_response,
         ))
         .merge(forward);
+    let host_routes = crate::routes::HostRoutes {
+        native: Arc::new(apis),
+        proxies: proxy_locations.clone(),
+    };
     let delegation_version = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let authorize_requests = axum::middleware::from_fn_with_state(access.clone(), authorize);
     let outgoing = native
@@ -145,6 +149,7 @@ fn server_router(
     system_router
         .with_state(catalog.layer(authorize_requests.clone()))
         .fallback_service(routes.layer(authorize_requests))
+        .layer(axum::Extension(host_routes))
         .layer(axum::Extension(sandbox.clone()))
         .layer(axum::middleware::from_fn(crate::routes::normalize_uri))
         .layer(axum::middleware::from_fn(

@@ -166,8 +166,8 @@ async fn local_service_admission_requires_two_standard_libs_and_keeps_version_pi
         .fallback(axum::routing::any(
             |request: Request<axum::body::Body>| async move {
                 assert!(!request.headers().contains_key("pishoo-source-lib"));
-                let provider = request.extensions().get::<AuthorizedProvider>().unwrap();
-                provider.0.openapi.info.version.clone()
+                let provider = request.extensions().get::<SelectedLibrary>().unwrap();
+                provider.lib.openapi.info.version.clone()
             },
         ))
         .layer(axum::middleware::from_fn_with_state(
@@ -899,22 +899,22 @@ async fn wasi_outgoing_rejects_signing_and_distinguishes_subject_mismatch() {
 }
 
 #[tokio::test]
-async fn wasi_p2_checks_authority_before_the_host_can_classify_a_sequence() {
+async fn wasi_p2_preserves_dhttp_sequences_before_target_classification() {
     let directory = tempfile::tempdir().unwrap();
     let lib = load(
         include_bytes!("../../../../fixtures/pishoo-stream-probe.wasm"),
         directory.path(),
     );
     let tasks = TaskTracker::new();
-    for (authority, expected) in [
-        ("team.lab.dhttp.net:443", "team.lab.dhttp.net:443"),
-        ("team.lab.dhttp.net:00443", "team.lab.dhttp.net:00443"),
-        ("team.lab.dhttp.net:65535", "team.lab.dhttp.net:65535"),
-        ("team.lab.dhttp.net:65536", "rejected"),
-        ("team.lab.dhttp.net:2147483647", "rejected"),
-        ("~:65536", "rejected"),
-        ("team.lab~:", "rejected"),
-        ("team.lab~:abc", "rejected"),
+    // This probe only exercises the setter. The transport tests also send
+    // requests through the host so that an invalid port cannot become absent.
+    for authority in [
+        "team.lab.dhttp.net:443",
+        "team.lab.dhttp.net:00443",
+        "team.lab.dhttp.net:65535",
+        "team.lab.dhttp.net:65536",
+        "team.lab.dhttp.net:2147483647",
+        "~:65536",
     ] {
         let response = invoke(lib.clone(), &tasks)
             .await
@@ -922,7 +922,7 @@ async fn wasi_p2_checks_authority_before_the_host_can_classify_a_sequence() {
             .await
             .unwrap();
         let actual = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(actual, expected, "{authority}");
+        assert_eq!(actual, authority);
     }
     reaped(&tasks).await;
 }
