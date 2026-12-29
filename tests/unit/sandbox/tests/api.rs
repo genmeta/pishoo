@@ -361,6 +361,47 @@ async fn removed_authorized_provider_cannot_pass_its_decision_to_a_fallback() {
 }
 
 #[tokio::test]
+async fn reviewed_routes_cannot_transfer_access_to_a_replacement() {
+    use crate::routes::{ReviewedApp, ReviewedProxy, proxy_pass};
+
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let previous = tempfile::tempdir().unwrap();
+    let current = tempfile::tempdir().unwrap();
+    let mut page = request(Method::GET, "/app/test/");
+    page.extensions_mut().insert(ReviewedApp(Arc::new(
+        std::fs::File::open(previous.path()).unwrap(),
+    )));
+    let proxy = |target: &str| crate::setup::ProxyLocation {
+        location: "/test/".into(),
+        proxy_pass: target.parse::<http::Uri>().unwrap().into_parts(),
+    };
+    let read = || {
+        let mut req = request(Method::GET, "/test/read");
+        req.extensions_mut()
+            .insert(ReviewedProxy(proxy("http://127.0.0.1:8080")));
+        req
+    };
+    let response = proxy_pass(vec![proxy("http://127.0.0.1:8081")], read()).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    // A deployment can also replace an App directory or shadow a proxy with a Lib.
+    let lib = load(&sandbox, current.path(), r#"{"/read":{"get":{}}}"#);
+    sandbox.insert_lib("test".into(), lib);
+    sandbox.insert_app(
+        "test".into(),
+        (
+            "1.0.0".into(),
+            Arc::new(std::fs::File::open(current.path()).unwrap()),
+        ),
+    );
+    let router = api_router(&sandbox, crate::test_support::identity::endpoint("alice"));
+    for input in [page, read()] {
+        let response = router.clone().oneshot(input).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+}
+
+#[tokio::test]
 async fn standard_routes_follow_replaced_declarations_without_rebuilding_the_router() {
     let sandbox = Arc::new(RwLock::new(Sandbox::new(Arc::new(
         WasmRuntime::new().unwrap(),
