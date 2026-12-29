@@ -4,6 +4,7 @@
 
 ## [0.9.7]
 
+- **Upgrade notice for HTTP and WebSocket mounts.** Existing and new mounts send the verified DHttp domain as `Host` on external requests. Check upstream host allowlists and virtual host routing before upgrading. The loopback connection address and `X-Forwarded-Host` behavior are unchanged.
 - Let verified contacts request access to registered operations when no ACL rule matches. Existing denials and owner checks still apply.
 - Review declared permission sets together and enforce the approved methods and resource templates on each call. New one-use grants no longer expire on a timer.
 - Keep contact changes and revocation in a single transaction. Status reads, probes and stream rechecks never consume approvals.
