@@ -209,16 +209,25 @@ Listen and mount management require the verified identity owner. HTTP writes
 commit the desired settings and trigger reconciliation. Use `genmeta mount`
 and `genmeta unmount` to manage proxy destinations from the CLI.
 
-On upgrade, loopback HTTP and WebSocket mounts discard client-supplied
-`Forwarded` and `X-Forwarded-*` headers. After checking the incoming HTTPS
-authority against the local TLS identity, Pishoo sets `X-Forwarded-Host`
-to the canonical identity name plus the verified certificate sequence
-if supplied. It sets `X-Forwarded-Proto` to `https`. Local calls without
-a handshake carry neither header. The upstream `Host` remains the loopback
-target. Configure the upstream to trust only these two forwarded fields
-from Pishoo for the external host and scheme. Treat `X-Scheme`, `X-Real-IP`
-and `X-Original-Host` as client input. No forwarding field authenticates
-a visitor.
+**HTTP and WebSocket mounts** send the verified DHttp domain as the
+upstream `Host` on both new and existing mounts. For example, with
+`genmeta mount --id alice.smith / 127.0.0.1:8080`, an external request for
+`alice.smith.dhttp.net` connects to `127.0.0.1:8080` and sends
+`Host: alice.smith.dhttp.net`. No remount or additional option is required.
+Before upgrading, check that the upstream accepts this domain and selects
+the intended virtual host. Pishoo returns upstream rejections without
+retrying with the loopback address.
+
+Pishoo checks the HTTPS authority against the local TLS identity and
+replaces any client-supplied `Host` with the canonical identity name.
+It discards incoming `Forwarded` and `X-Forwarded-*` headers. For external
+requests, `X-Forwarded-Host` carries the canonical name plus the verified
+certificate sequence if supplied, and `X-Forwarded-Proto` is `https`.
+The sequence stays out of `Host` because HTTP interprets that suffix as
+a TCP port. Local calls without a handshake keep the loopback address
+and port as `Host` and carry neither forwarded field. Trust these two
+fields only from Pishoo. Treat `X-Scheme`, `X-Real-IP` and `X-Original-Host`
+as client input. No forwarding field authenticates a visitor.
 
 ACL management uses `/std/acl/rule/list` and resources under `/std/acl/rule/{grantee}`. Rules address a grantee, method and resource path. Reviews use `/std/acl/review/list` and `/std/acl/review/{id}`, with decisions submitted by PATCH to the review resource. `GET /std/acl/permission/list` exposes host permission groups and groups declared by loaded Libs.
 

@@ -2,7 +2,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::{FutureExt, future::FusedFuture};
-use http::{Method, Request, StatusCode, Version, header};
+use http::{HeaderValue, Method, Request, StatusCode, Version, header};
 use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
 use hyper_util::rt::TokioIo;
@@ -14,7 +14,12 @@ use tokio::{
 
 use crate::{Body, Error, Result, setup::ProxyLocation};
 
-fn external_authority(request: &Request<Body>) -> Result<Option<http::HeaderValue>> {
+struct ExternalAuthority {
+    host: HeaderValue,
+    forwarded_host: HeaderValue,
+}
+
+fn external_authority(request: &Request<Body>) -> Result<Option<ExternalAuthority>> {
     // A local service invocation has no external origin to advertise.
     let Some(handshake) = request.extensions().get::<dhttp::HandshakeSummary>() else {
         return Ok(None);
@@ -32,9 +37,10 @@ fn external_authority(request: &Request<Body>) -> Result<Option<http::HeaderValu
     {
         return Err(Error::IdentityMismatch);
     }
-    // The optional suffix pins a DHttp certificate sequence, which can exceed u16.
-    let mut external = local.name().to_owned();
-    if let Some((_, sequence)) = authority.as_str().split_once(':') {
+    // Only X-Forwarded-Host carries a DHttp certificate sequence. An HTTP
+    // upstream would interpret that suffix as a TCP port in Host.
+    let host: HeaderValue = local.name().parse().map_err(|_| Error::IdentityMismatch)?;
+    let forwarded_host = if let Some((_, sequence)) = authority.as_str().split_once(':') {
         let ski =
             dhttp_identity::identity::extract_dhttp_subject_key_identifier(local.certificates())
                 .map_err(|_| Error::IdentityMismatch)?;
@@ -42,10 +48,16 @@ fn external_authority(request: &Request<Body>) -> Result<Option<http::HeaderValu
         if sequence != verified {
             return Err(Error::IdentityMismatch);
         }
-        external.push(':');
-        external.push_str(&verified);
-    }
-    Ok(Some(external.parse().map_err(|_| Error::IdentityMismatch)?))
+        format!("{}:{verified}", local.name())
+            .parse()
+            .map_err(|_| Error::IdentityMismatch)?
+    } else {
+        host.clone()
+    };
+    Ok(Some(ExternalAuthority {
+        host,
+        forwarded_host,
+    }))
 }
 
 fn is_forwarding_field(name: &http::HeaderName) -> bool {
@@ -57,7 +69,7 @@ fn is_forwarding_field(name: &http::HeaderName) -> bool {
             && parts.next().is_some())
 }
 
-fn prepare_proxy_headers(request: &mut Request<Body>) -> Result<()> {
+fn prepare_proxy_headers(request: &mut Request<Body>) -> Result<Option<HeaderValue>> {
     let external = external_authority(request)?;
     let headers = request.headers_mut();
     // Hyper's HTTP/1 encoder uses Trailer as an allowlist for outgoing frames.
@@ -98,11 +110,11 @@ fn prepare_proxy_headers(request: &mut Request<Body>) -> Result<()> {
     for name in forwarded {
         headers.remove(name);
     }
-    if let Some(authority) = external {
-        headers.insert("x-forwarded-host", authority);
-        headers.insert("x-forwarded-proto", http::HeaderValue::from_static("https"));
-    }
-    Ok(())
+    Ok(external.map(|authority| {
+        headers.insert("x-forwarded-host", authority.forwarded_host);
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        authority.host
+    }))
 }
 
 pub(crate) async fn proxy(
@@ -126,7 +138,7 @@ pub(crate) async fn proxy(
             "WebSocket requires version 13 and no trailers".into(),
         ));
     }
-    prepare_proxy_headers(&mut request)?;
+    let external_host = prepare_proxy_headers(&mut request)?;
     let offered = websocket.then(|| request.headers().clone());
     let upload = websocket.then(|| std::mem::take(request.body_mut()));
     *request.uri_mut() = proxy_uri(&route, request.uri())?;
@@ -143,10 +155,13 @@ pub(crate) async fn proxy(
             "proxy target must be local HTTP/TCP".into(),
         ));
     }
-    let host = authority
-        .as_str()
-        .parse()
-        .map_err(|_| Error::BadRequest("invalid proxy authority".into()))?;
+    let host = match external_host {
+        Some(host) => host,
+        None => authority
+            .as_str()
+            .parse()
+            .map_err(|_| Error::BadRequest("invalid proxy authority".into()))?,
+    };
     let path = request
         .uri()
         .path_and_query()

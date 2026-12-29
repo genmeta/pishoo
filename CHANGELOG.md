@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Upgrade notice for HTTP and WebSocket mounts.** Existing and new mounts send the verified DHttp domain as `Host` on external requests. Check upstream host allowlists and virtual host routing before upgrading. The loopback connection address and `X-Forwarded-Host` behavior are unchanged.
+
 - Accept explicitly declared HTTP and HTTPS origins with custom ports, IPv4 and IPv6, including private and loopback services. Bare domains retain public HTTPS on port 443.
 
 - Allow local calls between trusted standard Libs for all business methods. The selected Lib checks the caller and origin. The host ignores the former OpenAPI service authorization flag.

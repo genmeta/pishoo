@@ -1619,7 +1619,10 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
                                     |request: Request<hyper::body::Incoming>| async move {
                                         Ok::<_, std::convert::Infallible>(http::Response::new(
                                             http_body_util::Full::new(Bytes::from(format!(
-                                                "live {}",
+                                                "{}{}",
+                                                request.headers()[http::header::HOST]
+                                                    .to_str()
+                                                    .unwrap(),
                                                 request.uri()
                                             ))),
                                         ))
@@ -1647,7 +1650,9 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
         writer.write_all(serde_json::to_string(&serde_json::json!({"location":"/live", "proxy_pass":format!("http://{upstream_address}")})).unwrap().as_bytes()).await.unwrap();
         writer.shutdown().await.unwrap();
         assert_eq!(response.await.unwrap().status(), StatusCode::OK);
-        wait_live_body(&receiver, "/live", b"live /live").await;
+        // Check the upstream Host both on initial mount and after reloading the stored rule.
+        let expected = b"receiver.dhttp.net/live";
+        wait_live_body(&receiver, "/live", expected).await;
 
         let request = Request::builder()
             .method(Method::PATCH)
@@ -1675,7 +1680,7 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
             .unwrap();
         signal("-HUP");
         wait_live_body(&receiver, "/std/sys/file/keep.txt", b"kept").await;
-        wait_live_body(&receiver, "/live", b"live /live").await;
+        wait_live_body(&receiver, "/live", expected).await;
 
         // A broken new profile is retried without preventing a later valid one from loading.
         std::fs::write(
@@ -1706,7 +1711,7 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
             .await
             .unwrap();
         wait_live_body(&late, "/std/sys/file/late.txt", b"discovered").await;
-        wait_live_body(&receiver, "/live", b"live /live").await;
+        wait_live_body(&receiver, "/live", expected).await;
         let request = Request::builder()
             .method(Method::DELETE)
             .uri("https://receiver.dhttp.net/sys/user/late")
@@ -1718,7 +1723,7 @@ async fn live_run_discovers_enables_disables_and_updates_proxies_without_restart
         );
         assert!(!late_profile.path().exists());
         wait_live_rejection(&late, "/std/sys/file/late.txt").await;
-        wait_live_body(&receiver, "/live", b"live /live").await;
+        wait_live_body(&receiver, "/live", expected).await;
 
         signal("-TERM");
         tokio::time::timeout(Duration::from_secs(20), &mut *running)

@@ -61,13 +61,11 @@ async fn proxy_forwards_request_and_response_through_local_http_tcp() {
         let service = service_fn(move |request: Request<Incoming>| async move {
             assert_eq!(request.method(), Method::POST);
             assert_eq!(request.uri(), "/api/echo?x=1");
-            assert_eq!(
-                request.headers()[header::HOST].to_str().unwrap(),
-                address.to_string()
-            );
             assert_eq!(request.headers()["x-custom"], "hello");
             assert!(!request.headers().contains_key("x-drop"));
             let headers = request.headers();
+            assert_eq!(headers[header::HOST], "owner.dhttp.net");
+            assert_eq!(headers.get_all(header::HOST).iter().count(), 1);
             assert_eq!(headers["x-forwarded-host"], "owner.dhttp.net:0");
             assert_eq!(headers["x-forwarded-proto"], "https");
             assert_eq!(headers.get_all("x-forwarded-host").iter().count(), 1);
@@ -143,6 +141,7 @@ async fn proxy_forwards_request_and_response_through_local_http_tcp() {
             remote: None,
         })
         .header(header::HOST, "forged.example")
+        .header(header::HOST, "second.example")
         .header("connection", "x-drop, X-Forwarded-Proto")
         .header("forwarded", "host=forged.example;proto=http")
         .header("X-Forwarded-Host", "forged.example")
@@ -193,23 +192,26 @@ async fn proxy_rejects_authorities_that_do_not_match_the_handshake_before_dialin
         "https://owner.dhttp.net:65536/",
         "https://owner.dhttp.net:bad/",
     ] {
-        let request = Request::builder()
-            .uri(uri)
-            .header(header::HOST, "owner.dhttp.net")
-            .extension(dhttp::HandshakeSummary {
+        for mut request in [
+            Request::get(uri).body(crate::Body::default()).unwrap(),
+            websocket::ha_request(uri, crate::Body::default()),
+        ] {
+            request
+                .headers_mut()
+                .insert(header::HOST, "owner.dhttp.net".parse().unwrap());
+            request.extensions_mut().insert(dhttp::HandshakeSummary {
                 alpn: None,
                 local: local.clone(),
                 remote: None,
-            })
-            .body(crate::Body::default())
-            .unwrap();
-        assert!(
-            matches!(
-                proxy(route.clone(), request).await,
-                Err(Error::IdentityMismatch)
-            ),
-            "{uri}"
-        );
+            });
+            assert!(
+                matches!(
+                    proxy(route.clone(), request).await,
+                    Err(Error::IdentityMismatch)
+                ),
+                "{uri}"
+            );
+        }
     }
 }
 
@@ -227,7 +229,8 @@ async fn proxy_streams_response_chunks_before_upload_finishes() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
-        let service = service_fn(|request: Request<Incoming>| async move {
+        let service = service_fn(move |request: Request<Incoming>| async move {
+            assert_eq!(request.headers()[header::HOST], address.to_string());
             assert!(!request.headers().contains_key("forwarded"));
             assert!(!request.headers().contains_key("x-forwarded-host"));
             assert!(!request.headers().contains_key("x-forwarded-proto"));
@@ -270,6 +273,7 @@ async fn proxy_streams_response_chunks_before_upload_finishes() {
     let request = Request::builder()
         .method(Method::POST)
         .uri("https://owner.dhttp.net/stream")
+        .header(header::HOST, "forged.example")
         .header("forwarded", "proto=https")
         .header("x-forwarded-host", "forged.example")
         .header("x-forwarded-proto", "https")
@@ -509,6 +513,7 @@ async fn unowned_api_paths_use_configured_proxy_and_never_static_files() {
             tokio::spawn(async move {
                 let service = service_fn(|request: Request<Incoming>| async move {
                     assert!(request.uri().path().starts_with("/api"));
+                    assert_eq!(request.headers()[header::HOST], "owner.dhttp.net");
                     Ok::<_, Infallible>(
                         http::Response::builder()
                             .header("x-proxied", "yes")
