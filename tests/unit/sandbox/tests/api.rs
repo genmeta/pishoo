@@ -344,11 +344,14 @@ async fn exact_then_narrower_paths_determine_allow_even_when_a_broader_path_acce
 
 #[tokio::test]
 async fn removed_authorized_provider_cannot_pass_its_decision_to_a_fallback() {
-    let sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
+    let mut sandbox = Sandbox::new(Arc::new(WasmRuntime::new().unwrap()));
     let directory = tempfile::tempdir().unwrap();
     let old = load(&sandbox, directory.path(), r#"{"/read":{"get":{}}}"#);
+    sandbox.insert_lib("test".into(), old);
     let mut input = request(Method::GET, "/test/read");
-    input.extensions_mut().insert(AuthorizedProvider(old));
+    let selected = select_library(&sandbox, &input).unwrap();
+    input.extensions_mut().insert(selected);
+    sandbox.update_packages(|next| next.remove("test"));
     let response = Sandbox::route_request(
         Arc::new(RwLock::new(sandbox)),
         crate::test_support::identity::endpoint("alice"),
@@ -967,7 +970,7 @@ async fn friend_default_follows_registered_routes_and_current_contact() {
     let mut lib = load(
         &routes,
         root.path(),
-        r#"{"/entry/{id}":{"get":{},"delete":{}},"/entry/list":{"get":{}}}"#,
+        r#"{"/entry/{id}":{"get":{},"delete":{}},"/entry/list":{"get":{}},"/trail/":{"get":{}}}"#,
     );
     Arc::get_mut(&mut lib).unwrap().id = third_party.into();
     routes.insert_lib(third_party.into(), lib);
@@ -1041,7 +1044,7 @@ async fn friend_default_follows_registered_routes_and_current_contact() {
             } else if !req.uri().path().starts_with("/native/")
                 && !req.uri().path().starts_with("/std/forward/")
             {
-                assert!(req.extensions().get::<AuthorizedProvider>().is_some());
+                assert!(req.extensions().get::<SelectedLibrary>().is_some());
             }
             axum::Json(serde_json::json!({"items":["calendar result"]}))
         }))
@@ -1097,6 +1100,7 @@ async fn friend_default_follows_registered_routes_and_current_contact() {
         (Method::GET, "/app/suite/missing/"),
         (Method::POST, "/app/suite/notes/"),
         (Method::GET, "/suite/notes/not-declared"),
+        (Method::GET, "/suite/notes/trail"),
         (Method::DELETE, "/suite/notes/entry/list"),
         (Method::POST, "/native/config"),
         (Method::GET, "/native/missing"),
@@ -1141,6 +1145,7 @@ async fn friend_default_follows_registered_routes_and_current_contact() {
     for (method, path) in [
         (Method::GET, "/app/suite/notes/"),
         (Method::DELETE, "/suite/notes/entry/42"),
+        (Method::GET, "/suite/notes/trail/"),
         (Method::POST, "/native/record"),
         (Method::GET, "/std/forward/zero.ai/std/calendar/event/list"),
         (Method::POST, "/demo/run"),

@@ -26,6 +26,8 @@ mod runtime;
 mod version_router;
 use crate::routes::lib_version::response as version_response;
 pub(crate) use runtime::CompiledLib;
+#[cfg(test)]
+use version_router::SelectedLibrary;
 pub(crate) use version_router::{Rejection as LibraryRejection, select_library};
 
 use crate::package::{
@@ -36,10 +38,6 @@ use crate::package::{
 
 #[derive(Clone)]
 pub(crate) struct InternalApi(pub(crate) axum::Router);
-
-/// Pin the authorized Lib instance until dispatch.
-#[derive(Clone)]
-pub(crate) struct AuthorizedProvider(pub(crate) Arc<Lib>);
 
 #[derive(Clone)]
 pub(crate) struct Sandbox {
@@ -197,6 +195,7 @@ pub(crate) struct Lib {
     pub(crate) dependencies: HashMap<String, (String, String)>,
     pub(crate) stream_retired: tokio_util::sync::CancellationToken,
     pub(crate) openapi: oas3::OpenApiV3Spec,
+    pub(crate) groups: BTreeMap<String, crate::routes::AccessGroup>,
     pub(crate) fingerprint: Option<FileFingerprint>,
     component: Component,
     runtime: Arc<WasmRuntime>,

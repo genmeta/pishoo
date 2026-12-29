@@ -470,6 +470,7 @@ impl Lib {
             None
         };
         Ok(Self {
+            groups: crate::routes::release_groups(&id, &openapi),
             id,
             release,
             network_source: None,

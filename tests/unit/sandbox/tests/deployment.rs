@@ -408,12 +408,14 @@ fn replacing_the_authorized_instance_rejects_dispatch_even_at_the_same_version()
     let mut request = Request::get("/test/read")
         .body(axum::body::Body::empty())
         .unwrap();
-    request
-        .extensions_mut()
-        .insert(AuthorizedProvider(old.clone()));
     sandbox.update_packages(|next| {
         next.insert_lib("test".into(), old);
     });
+    let selected = select_library(&sandbox, &request).unwrap();
+    request.extensions_mut().insert(selected);
+    assert!(select_library(&sandbox, &request).is_ok());
+    // An unrelated publication must revalidate the pin, but keep this provider.
+    sandbox.update_packages(|next| next.remove("other"));
     assert!(select_library(&sandbox, &request).is_ok());
     sandbox.update_packages(|next| {
         next.insert_lib("test".into(), replacement);

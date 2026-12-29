@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use access_control::{
-    AccessService, Action, AuthResult, Grantee, Headers, PendingReviewResponse, SubjectId, Visitor,
+    AccessService, Action, AuthResult, Grantee, Headers, OnMiss, PendingReviewResponse, SubjectId,
+    Visitor,
 };
 use axum::{
     Router,
@@ -405,7 +406,7 @@ pub(crate) async fn authorize(
         let provider = {
             let sandbox = sandbox.read().unwrap();
             match crate::sandbox::select_library(&sandbox, &request) {
-                Ok(selection) if selection.lib.is_standard_service() => Some(selection.lib),
+                Ok(selection) if selection.lib.is_standard_service() => Some(selection),
                 // A declared dependency can fail selection before there is a
                 // provider to pin. Preserve the original negotiation failure.
                 Err(
@@ -435,9 +436,7 @@ pub(crate) async fn authorize(
             if let Err(error) = check_appointment(&request) {
                 return reject(error);
             }
-            request
-                .extensions_mut()
-                .insert(crate::sandbox::AuthorizedProvider(provider));
+            request.extensions_mut().insert(provider);
             return next.run(request).await;
         }
     }
@@ -447,15 +446,17 @@ pub(crate) async fn authorize(
     let app_tail = matches!(request.method(), &Method::GET | &Method::HEAD)
         .then(|| request.uri().path().strip_prefix("/app/"))
         .flatten();
-    let app_routes = app_tail
-        .and_then(|_| request.extensions().get::<Routes>())
+    let internal = service.is_some();
+    let snapshot = request
+        .extensions()
+        .get::<Routes>()
+        .filter(|_| app_tail.is_some() || (visitor.is_some() && !internal && !probe))
         .map(|routes| routes.read().unwrap().clone());
+    let app_id =
+        app_tail.and_then(|tail| snapshot.as_ref()?.mounted_app(tail).map(|(id, _, _)| id));
     let app = app_tail.and_then(|tail| {
-        let installed = app_routes
-            .as_ref()
-            .and_then(|s| s.mounted_app(tail))
-            .map(|(id, _, _)| crate::package::app_name(id));
-        installed
+        app_id
+            .map(crate::package::app_name)
             .or_else(|| tail.split('/').next().filter(|name| !name.is_empty()))
             .map(|name| format!("/app/{name}"))
     });
@@ -478,10 +479,6 @@ pub(crate) async fn authorize(
         };
         original
     };
-    let internal = request
-        .extensions()
-        .get::<Arc<crate::sandbox::Lib>>()
-        .is_some();
     let stream_version = (method == http::Method::GET
         && (path == "/std/comm/message/list" || path.starts_with("/std/forward/"))
         && !probe)
@@ -513,7 +510,7 @@ pub(crate) async fn authorize(
     let candidate = visitor
         .as_ref()
         .filter(|_| !internal)
-        .zip(request.extensions().get::<Routes>());
+        .zip(snapshot.as_ref());
     let result = if probe || receipt {
         // These checks must not recursively request access or consume a grant.
         access
@@ -526,51 +523,44 @@ pub(crate) async fn authorize(
                     AuthResult::Denied
                 }
             })
-    } else if let Some(wire) = wire.clone() {
-        access
-            .auth_translated(headers, visitor.as_ref(), wire)
-            .await
     } else if let Some((peer, routes)) = candidate {
         if let Err(error) = check_appointment(&request) {
             return reject(error);
         }
-        // Select once, before borrowing the ACL transaction. Only disclose a
-        // selection failure on a genuine miss for an authenticated friend.
-        let snapshot = app_routes.unwrap_or_else(|| routes.read().unwrap().clone());
-        let selected = review::resolve(&snapshot, &request, &headers);
-        let permission = selected
-            .as_ref()
-            .ok()
-            .and_then(Option::as_ref)
-            .and_then(|route| route.permission(&snapshot, &headers));
-        drop(snapshot);
-        let mut friend = false;
+        // Never take a route lock in the ACL transaction. Only a verified miss
+        // can resolve a provider or disclose a negotiation failure.
+        let proxy = review::proxy(&request, &headers.path);
+        let mut rejection = None;
         let result = access
-            .auth_permission(headers, peer, permission, |db, target| {
-                if matches!(selected, Ok(None)) {
-                    return Ok(false);
+            .auth_permission(headers, peer, wire.clone(), |db, target| {
+                if !review::active_friend(db, target)? {
+                    return Ok(OnMiss::Deny);
                 }
-                friend = review::active_friend(db, target)?;
-                Ok(friend && selected.is_ok())
+                match review::resolve(routes, &mut request, target, app_id, proxy) {
+                    Ok(scope) => Ok(scope),
+                    Err(error) => {
+                        rejection = Some(error);
+                        Ok(OnMiss::Deny)
+                    }
+                }
             })
             .await;
-        if friend && result.is_ok() {
-            match selected {
-                Ok(Some(route)) => route.bind(&mut request),
-                Ok(None) => (),
-                Err(rejection) => {
-                    return (
-                        [(http::header::CACHE_CONTROL, "no-store")],
-                        rejection.into_response(),
-                    )
-                        .into_response();
-                }
-            }
+        if let Some(error) = rejection {
+            return (
+                [(http::header::CACHE_CONTROL, "no-store")],
+                error.into_response(),
+            )
+                .into_response();
         }
         result
+    } else if let Some(wire) = wire.clone() {
+        access
+            .auth_translated(headers, visitor.as_ref(), wire)
+            .await
     } else {
         access.auth(headers, visitor.as_ref()).await
     };
+    drop(snapshot);
     let allowed = match result {
         Ok(AuthResult::Allowed) => true,
         Ok(AuthResult::Denied) => false,

@@ -1,8 +1,11 @@
 //! Route one request against a single snapshot. An explicit version or a
 //! caller's pinned edge never falls back to a different installed version.
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Weak},
+};
 
-use super::{AuthorizedProvider, Lib, Sandbox, package_name, package_unavailable, standard_author};
+use super::{Lib, RuntimePackages, Sandbox, package_name, package_unavailable, standard_author};
 use crate::{
     Error,
     package::conflict,
@@ -42,31 +45,50 @@ impl Rejection {
     }
 }
 
+/// Kept on the original request after authorization. A weak reference lets
+/// unrelated releases retire while a live review waits.
+#[derive(Clone)]
 pub(crate) struct SelectedLibrary {
+    packages: Weak<RuntimePackages>,
     pub(crate) lib: Arc<Lib>,
     pub(super) path: String,
     pub(super) allow: Option<String>,
+    template: Option<String>,
 }
 
-fn declared_entry<'a>(lib: &'a Lib, path: &str) -> Option<(&'a String, &'a oas3::spec::PathItem)> {
+// Match the path before looking at the method. A static path always wins
+// over a parameter, even if only the parameter declares the requested method.
+fn declared_entry<'a>(lib: &'a Lib, path: &'a str) -> Option<(&'a str, &'a oas3::spec::PathItem)> {
     let paths = lib.openapi.paths.as_ref()?;
-    paths
-        .iter()
-        .filter(|(pattern, _)| crate::package::api_path_matches(pattern, path))
-        .min_by_key(|(pattern, _)| pattern.bytes().filter(|b| *b == b'{').count())
+    paths.get(path).map(|item| (path, item)).or_else(|| {
+        paths
+            .iter()
+            .filter(|(pattern, _)| crate::package::api_path_matches(pattern, path))
+            .min_by_key(|(pattern, _)| pattern.bytes().filter(|b| *b == b'{').count())
+            .map(|(pattern, item)| (pattern.as_str(), item))
+    })
 }
 
-fn declared_path<'a>(lib: &'a Lib, path: &str) -> Option<&'a oas3::spec::PathItem> {
-    lib.openapi
-        .paths
-        .as_ref()?
-        .get(path)
-        .or_else(|| declared_entry(lib, path).map(|(_, item)| item))
+impl SelectedLibrary {
+    /// Standard routing has already matched this declaration. A translated
+    /// operation or an ordinary Lib needs its own exact OpenAPI lookup.
+    pub(crate) fn review_template(
+        &mut self,
+        request: &http::Request<axum::body::Body>,
+        method: &str,
+        api: &str,
+    ) -> Option<String> {
+        if request.method() == method && request.uri().path() == api && self.template.is_some() {
+            if self.allow.is_some() || self.lib.database.is_paused() {
+                return None;
+            }
+            return self.template.take();
+        }
+        self.lib.declared_template(method, api)
+    }
 }
 
 impl Lib {
-    /// The template must come from the actual route match. A static path such
-    /// as /entry/list wins over /entry/{id}, even when it has another group.
     pub(crate) fn declared_template(&self, method: &str, api: &str) -> Option<String> {
         let prefix = crate::package::api_prefix(&self.id);
         let path = api.strip_prefix(&prefix)?;
@@ -78,15 +100,7 @@ impl Lib {
         item.methods()
             .into_iter()
             .any(|(m, _)| m.as_str() == method)
-            .then(|| {
-                format!("{prefix}{pattern}")
-                    .trim_end_matches('/')
-                    .to_owned()
-            })
-    }
-
-    pub(crate) fn declares(&self, method: &str, api: &str) -> bool {
-        self.declared_template(method, api).is_some()
+            .then(|| format!("{prefix}{pattern}"))
     }
 }
 
@@ -130,7 +144,7 @@ impl Sandbox {
                     .dependencies
                     .get(package_name(&lib.id))
                     .is_some_and(|(id, _)| id == &lib.id)
-                && declared_path(lib, standard_path).is_some_and(|operation| {
+                && declared_entry(lib, standard_path).is_some_and(|(_, operation)| {
                     operation
                         .methods()
                         .into_iter()
@@ -149,6 +163,12 @@ pub(crate) fn select_library(
     sandbox: &Sandbox,
     request: &http::Request<axum::body::Body>,
 ) -> Result<SelectedLibrary, Rejection> {
+    let authorized = request.extensions().get::<SelectedLibrary>();
+    if let Some(selected) = authorized
+        && selected.packages.ptr_eq(&Arc::downgrade(&sandbox.packages))
+    {
+        return Ok(selected.clone());
+    }
     let path = request.uri().path();
     let standard = path.starts_with("/std/");
     let standard_path = path.strip_prefix("/std").unwrap_or(path);
@@ -166,7 +186,7 @@ pub(crate) fn select_library(
         }
         standard_author(id)
             && (legacy_provider == Some(package_name(id))
-                || declared_path(lib, standard_path).is_some())
+                || declared_entry(lib, standard_path).is_some())
     };
     for (id, package) in &sandbox.by_id {
         if standard_author(id) != standard {
@@ -202,7 +222,6 @@ pub(crate) fn select_library(
     if failed_standard && providers.is_empty() {
         return Err(package_unavailable().into());
     }
-    let authorized = request.extensions().get::<AuthorizedProvider>();
     let changed = || conflict("package_changed_during_authorization");
     let missing = || {
         if authorized.is_some() {
@@ -244,7 +263,7 @@ pub(crate) fn select_library(
         if authorized.is_none() {
             negotiation::supported(sandbox, id, bound_version, |lib| {
                 !check_operation
-                    || declared_path(lib, standard_path).is_some_and(|item| {
+                    || declared_entry(lib, standard_path).is_some_and(|(_, item)| {
                         item.methods()
                             .into_iter()
                             .any(|(method, _)| method == *request.method())
@@ -261,11 +280,11 @@ pub(crate) fn select_library(
     let lib = negotiation::select(sandbox, &requested, id, bound_version, self_call)?
         .ok_or_else(|| Rejection::Unavailable(supported()))?;
     let operation = if check_operation {
-        Some(declared_path(lib, standard_path).ok_or_else(missing)?)
+        Some(declared_entry(lib, standard_path).ok_or_else(missing)?)
     } else {
         None
     };
-    if authorized.is_some_and(|checked| !Arc::ptr_eq(&checked.0, lib)) {
+    if authorized.is_some_and(|checked| !Arc::ptr_eq(&checked.lib, lib)) {
         return Err(changed().into());
     }
     let path = if standard {
@@ -276,7 +295,7 @@ pub(crate) fn select_library(
             suffix => suffix,
         }
     };
-    let allow = operation.and_then(|item| {
+    let allow = operation.and_then(|(_, item)| {
         let mut allowed = Vec::new();
         for (method, _) in item.methods() {
             if method == *request.method() {
@@ -287,8 +306,10 @@ pub(crate) fn select_library(
         Some(allowed.join(", "))
     });
     Ok(SelectedLibrary {
+        packages: Arc::downgrade(&sandbox.packages),
         lib: lib.clone(),
         path: path.to_owned(),
         allow,
+        template: operation.map(|(pattern, _)| format!("/std{pattern}")),
     })
 }

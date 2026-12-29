@@ -21,7 +21,7 @@ dhttp-identity = "0.3.0"
 h3x = "0.8.2"
 qbase = "0.8.1"
 qtls = "0.2.1"
-access_control = { package = "daccess", version = "=0.3.1", git = "https://github.com/genmeta/daccess.git", rev = "f3bba56ea22f100efde77e1de0c99a85dd47f21b" }
+access_control = { package = "daccess", version = "=0.3.1", git = "https://github.com/genmeta/daccess.git", rev = "faa48c2740c6af346217ef4d24186652acd46f10" }
 axum = { version = "0.8", default-features = false, features = ["json", "query", "tokio"] }
 rusqlite = { version = "0.32.1", features = ["bundled", "backup", "functions", "hooks", "limits"] }
 tempfile = "3"

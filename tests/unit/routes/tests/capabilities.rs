@@ -207,21 +207,14 @@ async fn api_items(apis: &axum::Router) -> Vec<Value> {
     body["items"].as_array().unwrap().clone()
 }
 
-#[tokio::test]
-async fn friend_review_confirms_the_read_set_and_revokes_only_the_selected_operation() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
-    crate::setup::initialize_config(&profile).unwrap();
-    let mut sandbox = crate::sandbox::Sandbox::new(Arc::new(crate::WasmRuntime::new().unwrap()));
-    let author = crate::package::tests::publisher("alice.dhttp.net", 'a');
-    let id = "alice.dhttp.net/suite/notes";
-    crate::package::tests::install_fixture_packages(
-        &profile,
-        &[(id.to_owned(), notes_package(&author, "1.0.0", "Write"))],
-        &mut sandbox,
-    )
-    .unwrap();
-
+async fn friend_router(
+    sandbox: crate::sandbox::Sandbox,
+) -> (
+    Router,
+    Arc<AccessService>,
+    dhttp::LocalAuthority,
+    dhttp::LocalAuthority,
+) {
     let authority = |name: &str| {
         crate::test_support::identity::endpoint(name)
             .local_authority()
@@ -259,21 +252,47 @@ async fn friend_review_confirms_the_read_set_and_revokes_only_the_selected_opera
         ))
         .layer(axum::Extension(Arc::new(std::sync::RwLock::new(sandbox))))
         .layer(axum::middleware::from_fn(normalize_uri));
-    let send = async |who: &dhttp::LocalAuthority, method: Method, path: &str, body: Value| {
-        let request = Request::builder()
-            .method(method)
-            .uri(path)
-            .extension(who.clone())
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(if body.is_null() {
-                AxumBody::empty()
-            } else {
-                AxumBody::from(body.to_string())
-            })
-            .unwrap();
-        router.clone().oneshot(request).await.unwrap()
-    };
-    let visit = async |method, path: &str| send(&peer, method, path, Value::Null).await;
+    (router, access, owner, peer)
+}
+
+async fn send(
+    router: &Router,
+    who: &dhttp::LocalAuthority,
+    method: Method,
+    path: &str,
+    body: Value,
+) -> Response {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .extension(who.clone())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(if body.is_null() {
+            AxumBody::empty()
+        } else {
+            AxumBody::from(body.to_string())
+        })
+        .unwrap();
+    router.clone().oneshot(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn friend_review_confirms_the_read_set_and_revokes_only_the_selected_operation() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let mut sandbox = crate::sandbox::Sandbox::new(Arc::new(crate::WasmRuntime::new().unwrap()));
+    let author = crate::package::tests::publisher("alice.dhttp.net", 'a');
+    let id = "alice.dhttp.net/suite/notes";
+    crate::package::tests::install_fixture_packages(
+        &profile,
+        &[(id.to_owned(), notes_package(&author, "1.0.0", "Write"))],
+        &mut sandbox,
+    )
+    .unwrap();
+
+    let (router, access, owner, peer) = friend_router(sandbox).await;
+    let visit = async |method, path: &str| send(&router, &peer, method, path, Value::Null).await;
     let app = "/app/suite/notes/";
     let entry = "/suite/notes/entry/42";
     let page = visit(Method::GET, app).await;
@@ -283,7 +302,14 @@ async fn friend_review_confirms_the_read_set_and_revokes_only_the_selected_opera
     let location = page.headers()[header::LOCATION].to_str().unwrap();
     assert_ne!(location, read.headers()[header::LOCATION]);
 
-    let response = send(&owner, Method::GET, "/std/acl/review/list", Value::Null).await;
+    let response = send(
+        &router,
+        &owner,
+        Method::GET,
+        "/std/acl/review/list",
+        Value::Null,
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     let inbox: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -307,7 +333,7 @@ async fn friend_review_confirms_the_read_set_and_revokes_only_the_selected_opera
         json!({"action":"allow","remember":true}),
         json!({"action":"allow","remember":true,"permission_hash":"stale"}),
     ] {
-        let result = send(&owner, Method::PATCH, location, decision).await;
+        let result = send(&router, &owner, Method::PATCH, location, decision).await;
         assert_eq!(result.status(), StatusCode::CONFLICT);
         assert!(
             access
@@ -319,7 +345,7 @@ async fn friend_review_confirms_the_read_set_and_revokes_only_the_selected_opera
     }
     let decision =
         json!({"action":"allow","remember":true,"permission_hash":row["permission_hash"]});
-    let result = send(&owner, Method::PATCH, location, decision).await;
+    let result = send(&router, &owner, Method::PATCH, location, decision).await;
     assert_eq!(result.status(), StatusCode::NO_CONTENT);
     assert!(access.list_pending_reviews().await.unwrap().is_empty());
     for path in [app, entry, "/suite/notes/entry/43"] {
@@ -334,9 +360,16 @@ async fn friend_review_confirms_the_read_set_and_revokes_only_the_selected_opera
         "/std/acl/rule/{}/GET/suite/notes/entry/%7Bid%7D",
         peer.name()
     );
-    let direct = send(&owner, Method::PUT, &rule, json!({"effect":"allow"})).await;
+    let direct = send(
+        &router,
+        &owner,
+        Method::PUT,
+        &rule,
+        json!({"effect":"allow"}),
+    )
+    .await;
     assert_eq!(direct.status(), StatusCode::BAD_REQUEST);
-    let revoked = send(&owner, Method::DELETE, &rule, Value::Null).await;
+    let revoked = send(&router, &owner, Method::DELETE, &rule, Value::Null).await;
     assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
     assert_eq!(
         visit(Method::GET, entry).await.status(),
@@ -345,4 +378,137 @@ async fn friend_review_confirms_the_read_set_and_revokes_only_the_selected_opera
     for (method, path) in [(Method::HEAD, entry), (Method::GET, app)] {
         assert_eq!(visit(method, path).await.status(), StatusCode::OK);
     }
+}
+
+#[tokio::test]
+async fn friend_attachment_reads_use_the_confirmed_message_set_and_respect_denials() {
+    use access_control::{Effect, Grantee, Method as RuleMethod};
+    let root = tempfile::tempdir().unwrap();
+    let profile = IdentityProfile::try_from(root.path().join("owner")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let mut sandbox = crate::sandbox::Sandbox::new(Arc::new(crate::WasmRuntime::new().unwrap()));
+    let author = crate::package::tests::publisher("dev.genmeta.tech.dhttp.net", 'a');
+    let document = json!({
+        "openapi":"3.1.0",
+        "info":{"title":"Message","version":"1.0.0","description":"test","license":{"name":"MIT"}},
+        "x-pishoo":{"publisher":author.name(),"name":"std/comm/message"},
+        "x-access-groups":{"message":{"title":"Messaging","operations":["read","inspect","history"]}},
+        "paths":{
+        "/comm/message/{conversation}":{
+            "get":{"operationId":"history","summary":"history","x-access-group":"message","responses":{"200":{"description":"ok"}}}
+        },
+        "/comm/message/{conversation}/file/{id}":{
+            "get":{"operationId":"read","summary":"read","x-access-group":"message","responses":{"200":{"description":"ok"}}},
+            "head":{"operationId":"inspect","summary":"inspect","x-access-group":"message","responses":{"200":{"description":"ok"}}}
+        }}
+    });
+    let bytes = crate::package::tests::package_fixture(
+        &document,
+        include_bytes!("../../../fixtures/wasi-http-read-request-then-respond.wasm"),
+        Default::default(),
+        &author,
+    );
+    crate::package::tests::install_fixture_packages(
+        &profile,
+        &[(format!("{}/std/comm/message", author.name()), bytes)],
+        &mut sandbox,
+    )
+    .unwrap();
+    let (router, access, owner, peer) = friend_router(sandbox).await;
+    let path = "/std/comm/message/zero.ai/file/42";
+    let visit = async |method| send(&router, &peer, method, path, Value::Null).await;
+    #[cfg(feature = "compat-wire")]
+    {
+        // An old index alone cannot identify an attachment for review.
+        let index = send(
+            &router,
+            &peer,
+            Method::POST,
+            "/std/comm/message",
+            json!({"type":"file_read","index":1}),
+        )
+        .await;
+        assert_eq!(index.status(), StatusCode::FORBIDDEN);
+        assert!(access.list_pending_reviews().await.unwrap().is_empty());
+    }
+    let read = visit(Method::GET).await;
+    assert_eq!(read.status(), StatusCode::ACCEPTED);
+    let inbox = send(
+        &router,
+        &owner,
+        Method::GET,
+        "/std/acl/review/list",
+        Value::Null,
+    )
+    .await;
+    let body: Value =
+        serde_json::from_slice(&inbox.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let row = &body["pending"][0];
+    assert_eq!(row["api"], path);
+    assert_eq!(row["permission"]["key"], "message");
+    let decision =
+        json!({"action":"allow","remember":true,"permission_hash":row["permission_hash"]});
+    assert_eq!(
+        send(
+            &router,
+            &owner,
+            Method::PATCH,
+            read.headers()[header::LOCATION].to_str().unwrap(),
+            decision
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    for method in [Method::GET, Method::HEAD] {
+        assert_eq!(visit(method).await.status(), StatusCode::OK);
+    }
+    #[cfg(feature = "compat-wire")]
+    for kind in ["file_read", "file_info"] {
+        let legacy = send(
+            &router,
+            &peer,
+            Method::POST,
+            "/std/comm/message",
+            json!({"type":kind,"id":"42"}),
+        )
+        .await;
+        assert_eq!(legacy.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        send(
+            &router,
+            &peer,
+            Method::GET,
+            "/std/comm/message/zero.ai~%23work?after=0",
+            Value::Null
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    access
+        .set_rule(
+            RuleMethod::Specified(Method::GET),
+            path,
+            Effect::Deny,
+            Grantee::Named,
+        )
+        .await
+        .unwrap();
+    assert_eq!(visit(Method::GET).await.status(), StatusCode::FORBIDDEN);
+    #[cfg(feature = "compat-wire")]
+    {
+        access
+            .set_rule(
+                RuleMethod::Specified(Method::POST),
+                "/std/comm/message",
+                Effect::Deny,
+                Grantee::Named,
+            )
+            .await
+            .unwrap();
+        assert_eq!(visit(Method::HEAD).await.status(), StatusCode::FORBIDDEN);
+    }
+    assert!(access.list_pending_reviews().await.unwrap().is_empty());
 }

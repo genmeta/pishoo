@@ -911,7 +911,7 @@ dependencies = [
 [[package]]
 name = "daccess"
 version = "0.3.1"
-source = "git+https://github.com/genmeta/daccess.git?rev=f3bba56ea22f100efde77e1de0c99a85dd47f21b#f3bba56ea22f100efde77e1de0c99a85dd47f21b"
+source = "git+https://github.com/genmeta/daccess.git?rev=faa48c2740c6af346217ef4d24186652acd46f10#faa48c2740c6af346217ef4d24186652acd46f10"
 dependencies = [
  "http",
  "rusqlite",

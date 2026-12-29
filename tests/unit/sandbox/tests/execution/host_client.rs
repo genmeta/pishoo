@@ -166,8 +166,8 @@ async fn local_service_admission_requires_two_standard_libs_and_keeps_version_pi
         .fallback(axum::routing::any(
             |request: Request<axum::body::Body>| async move {
                 assert!(!request.headers().contains_key("pishoo-source-lib"));
-                let provider = request.extensions().get::<AuthorizedProvider>().unwrap();
-                provider.0.openapi.info.version.clone()
+                let provider = request.extensions().get::<SelectedLibrary>().unwrap();
+                provider.lib.openapi.info.version.clone()
             },
         ))
         .layer(axum::middleware::from_fn_with_state(
