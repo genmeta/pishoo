@@ -204,7 +204,25 @@ Database SQL stays with its owning module: related runtime statements use named 
 
 Listening is stored in `<identity>/.volume/sys/database` as the `setting` key `listen`; an absent key keeps the identity stopped across discovery and restarts. `genmeta listen --id NAME internal` opts in, `all` selects both internal and external scopes, and `genmeta listen --id NAME off` deletes the key after confirmation. Proxy rows use `proxy_location`. Legacy `db/config.db` is preserved but ignored. Valid v3 settings are retained.
 
-Local proxies support HTTP/3 WebSocket extended CONNECT (`:protocol=websocket`, version 13), translating the upstream HTTP/1.1 upgrade into an H3 200 and streaming opaque frames in both directions. Handshake attempts have bounded timeouts; established sessions have no 30-second lifetime limit. All system HTTP routes are reserved under `/std`, including Lib execution for authenticated publisher `std.dhttp.net` at its declared path prefixed with `/std`. Other Libs use `/<name>` plus their declared path; a nonstandard journal declaring `/std/xxxx` is exposed only at `/journal/std/xxxx`. Missing system paths return 404 and unsupported Lib methods return 405 without reaching proxies. Ordinary `/api/*` and `/file/*` belong to configured proxies independently of loaded Libs. Home Assistant and OpenCode can use their native upstream paths.
+For ordinary HTTP mounts, Pishoo waits up to 30 seconds from the start of
+request forwarding until the upstream returns response headers. This includes
+upload time before the headers arrive. For slow handlers or large uploads,
+set `PISHOO_PROXY_RESPONSE_HEADER_TIMEOUT_SECS=120` in the service environment
+and restart Pishoo. The setting applies to all mounts in the process. It takes
+a positive whole number of seconds (1 to 4294967295). Invalid values stop
+startup. Expiry returns 504. Once headers arrive, this timer no longer runs.
+
+Local proxies support HTTP/3 WebSocket extended CONNECT (`:protocol=websocket`,
+version 13). Pishoo translates the upstream HTTP/1.1 upgrade into an H3 200.
+TCP connection, HTTP handshake and WebSocket handshake stages each retain
+their own 30-second limit. An established tunnel has no such timer. Pishoo
+forwards frames, including Ping and Pong, unchanged in both directions.
+For disconnects, set `RUST_LOG=warn,pishoo::routes::proxy=debug` and restart.
+The global `log/error.log` records a session number, the loopback address,
+elapsed time and how the tunnel ended. The access log records the handshake
+only. Use `trace` briefly for the direction and size of each forwarded chunk.
+
+All system HTTP routes are reserved under `/std`, including Lib execution for authenticated publisher `std.dhttp.net` at its declared path prefixed with `/std`. Other Libs use `/<name>` plus their declared path; a nonstandard journal declaring `/std/xxxx` is exposed only at `/journal/std/xxxx`. Missing system paths return 404 and unsupported Lib methods return 405 without reaching proxies. Ordinary `/api/*` and `/file/*` belong to configured proxies independently of loaded Libs. Home Assistant and OpenCode can use their native upstream paths.
 
 Listen and mount management require the verified identity owner. HTTP writes
 commit the desired settings and trigger reconciliation. Use `genmeta mount`

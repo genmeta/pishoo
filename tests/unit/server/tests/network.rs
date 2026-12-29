@@ -46,6 +46,16 @@ mod system;
 #[tokio::test]
 #[ignore = "run alone; requires OpenSSL/local TCP+UDP and owns global TLS/DNS/DHTTP_HOME"]
 async fn websocket_real_h3_ha_roundtrip() {
+    websocket_roundtrip(&[]).await;
+}
+
+#[tokio::test]
+#[ignore = "run alone; 70s real time, requires OpenSSL/local TCP+UDP and owns global TLS/DNS/DHTTP_HOME"]
+async fn websocket_real_h3_idle_then_periodic_binary_frames() {
+    websocket_roundtrip(&[35, 5, 5, 5, 5, 5, 5, 5]).await;
+}
+
+async fn websocket_roundtrip(mut binary_delays_secs: &[u64]) {
     use futures::TryStreamExt;
     use http_body_util::BodyExt;
     use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
@@ -227,7 +237,13 @@ async fn websocket_real_h3_ha_roundtrip() {
                 None,
             )
             .await;
-            ha_exchange(&mut ws).await;
+            // Exercise the long interval only once, with a Lib installed beside the mount.
+            let delays = if loaded_lib {
+                std::mem::take(&mut binary_delays_secs)
+            } else {
+                &[]
+            };
+            ha_exchange(&mut ws, delays).await;
         }
         drop(listener_task);
         server.close().await.unwrap();

@@ -109,6 +109,20 @@ impl HostTest {
         response.into_body().collect().await.unwrap().to_bytes()
     }
 
+    async fn assert_rejected(&self, target: &str, expected: &str) {
+        let run = self.invoke().execute(execution::request(
+            &format!("/network?{target}"),
+            execution::empty(),
+        ));
+        let response = tokio::select! {
+            _ = self.listener.accept() => panic!("dialed {target}"),
+            result = timeout(LIMIT, run) => result.unwrap().unwrap(),
+        };
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, expected, "{target}");
+        self.released(0).await;
+    }
+
     async fn server(
         &self,
     ) -> h2::server::Connection<tokio_rustls::server::TlsStream<tokio::net::TcpStream>, Bytes> {
@@ -309,6 +323,29 @@ async fn wasi_preserves_escaped_paths_and_queries_over_http1_and_http2() {
 }
 
 #[tokio::test]
+async fn wasi_distinguishes_tcp_ports_from_dhttp_certificate_sequences() {
+    let host = HostTest::new().await;
+    // An invalid port on the allowed host must not fall back to HTTPS 443.
+    for target in [
+        "https://api.example.com:65536/",
+        "https://api.example.com:/",
+        "https://api.example.com:abc/",
+        "https://team.lab~:/",
+        "https://team.lab~:abc/",
+        "https://~:2147483648/",
+    ] {
+        host.assert_rejected(target, "ErrorCode::HttpRequestUriInvalid")
+            .await;
+    }
+    // The local identity uses sequence zero. A valid larger pin must reach
+    // certificate matching, not be truncated or silently dropped.
+    for target in ["https://~:65536/", "https://alice.dhttp.net:2147483647/"] {
+        host.assert_rejected(target, "ErrorCode::TlsCertificateError")
+            .await;
+    }
+}
+
+#[tokio::test]
 async fn wasi_checks_the_declared_host_and_scheme_before_any_dispatch() {
     let host = HostTest::new().await;
     for target in [
@@ -320,15 +357,6 @@ async fn wasi_checks_the_declared_host_and_scheme_before_any_dispatch() {
         "https://127.0.0.1/",
         "https://[::1]/",
     ] {
-        let run = host.invoke().execute(execution::request(
-            &format!("/network?{target}"),
-            execution::empty(),
-        ));
-        let body = tokio::select! {
-            _=host.listener.accept()=>panic!("dialed {target}"),
-            result=run=>result.unwrap().into_body().collect().await.unwrap().to_bytes(),
-        };
-        assert_eq!(body, "HttpRequestDenied", "{target}");
-        host.released(0).await;
+        host.assert_rejected(target, "HttpRequestDenied").await;
     }
 }
