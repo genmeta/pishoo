@@ -5,9 +5,16 @@ pub(crate) fn endpoint(name: &str) -> dhttp::Endpoint {
 }
 
 pub(crate) fn endpoint_with_key(name: &str) -> (dhttp::Endpoint, qtls::PrivateKeyDer<'static>) {
+    endpoint_with_key_and_sequence(name, 0)
+}
+
+pub(crate) fn endpoint_with_key_and_sequence(
+    name: &str,
+    sequence: u32,
+) -> (dhttp::Endpoint, qtls::PrivateKeyDer<'static>) {
     let name = crate::identity::normalize_name(name).unwrap();
     let mut params = rcgen::CertificateParams::new(vec![name.clone()]).unwrap();
-    let ski = format!("0:0:{}", "a".repeat(64));
+    let ski = format!("{sequence}:0:{}", "a".repeat(64));
     let mut der = vec![4, ski.len() as u8];
     der.extend_from_slice(ski.as_bytes());
     params

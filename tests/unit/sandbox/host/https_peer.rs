@@ -62,6 +62,14 @@ impl Resolver for Pool {
             .as_ref()
             .map(|peer| peer.address);
         if let Some(address) = address {
+            // Return the listener unchanged so production checks its IP and port.
+            if name == "dns.example.com" {
+                return Ok(Answer {
+                    addresses: vec![address],
+                    ttl: None,
+                    test_peer: None,
+                });
+            }
             assert_eq!(port, 443);
             assert!(
                 matches!(name, "api.example.com" | "model.example.com"),

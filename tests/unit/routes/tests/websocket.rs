@@ -22,6 +22,12 @@ use super::*;
 use crate::Body;
 
 pub(crate) async fn ha_upstream() -> (SocketAddr, JoinHandle<()>) {
+    ha_upstream_with_forwarded_host("receiver.dhttp.net").await
+}
+
+async fn ha_upstream_with_forwarded_host(
+    forwarded_host: &'static str,
+) -> (SocketAddr, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -31,7 +37,7 @@ pub(crate) async fn ha_upstream() -> (SocketAddr, JoinHandle<()>) {
                 let service = service_fn(move |mut request: Request<Incoming>| async move {
                     assert_eq!(request.headers()[header::HOST], "receiver.dhttp.net");
                     assert_eq!(request.headers().get_all(header::HOST).iter().count(), 1);
-                    assert_eq!(request.headers()["x-forwarded-host"], "receiver.dhttp.net");
+                    assert_eq!(request.headers()["x-forwarded-host"], forwarded_host);
                     assert_eq!(request.headers()["x-forwarded-proto"], "https");
                     assert!(!request.headers().contains_key("forwarded"));
                     assert!(!request.headers().contains_key("x-forwarded-for"));
@@ -252,6 +258,38 @@ where
             .unwrap(),
         Message::Close(_)
     ));
+}
+
+#[tokio::test]
+async fn http_and_websocket_keep_large_certificate_sequences_out_of_host() {
+    let (endpoint, _) =
+        crate::test_support::identity::endpoint_with_key_and_sequence("receiver", 65536);
+    let (address, server) = ha_upstream_with_forwarded_host("receiver.dhttp.net:65536").await;
+    let _server = scopeguard::guard(server, |task| task.abort());
+    let route = ProxyLocation {
+        location: "/".into(),
+        proxy_pass: format!("http://{address}/")
+            .parse::<http::Uri>()
+            .unwrap()
+            .into_parts(),
+    };
+    for mut request in [
+        Request::get("https://receiver.dhttp.net:65536/api/states")
+            .body(Body::default())
+            .unwrap(),
+        ha_request(
+            "https://receiver.dhttp.net:65536/api/websocket?case=ha",
+            Body::default(),
+        ),
+    ] {
+        request.extensions_mut().insert(dhttp::HandshakeSummary {
+            alpn: None,
+            local: endpoint.local_authority().unwrap(),
+            remote: None,
+        });
+        let response = proxy(route.clone(), request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 }
 
 #[tokio::test]
