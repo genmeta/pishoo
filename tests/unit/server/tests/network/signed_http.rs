@@ -322,18 +322,45 @@ async fn signed_forward_checks_appointment_and_records_the_authenticated_result(
         StatusCode::FORBIDDEN
     );
 
-    let path = "/app/introduction/";
-    let uri: http::Uri = format!("https://bob.dhttp.net{path}").parse().unwrap();
+    // Revoking the appointment blocks delegated calls, but Alice remains
+    // Bob's contact. Only her direct App request should create a review.
+    assert!(b.access.list_pending_reviews().await.unwrap().is_empty());
+    let uri: http::Uri = "https://bob.dhttp.net/app/introduction/".parse().unwrap();
+    let response = a.endpoint.get(uri.clone()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(receipt["status"], "pending_review");
+    let pending = b.access.list_pending_reviews().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let review = &pending[0];
+    assert_eq!(receipt["review_id"], review.id);
+    assert_eq!(review.visitor, a.name());
+    assert_eq!(review.method, "GET");
+    assert_eq!(review.api, "/app/introduction");
+    assert_eq!(review.reason, "friend_default");
+
+    let grantee = access_control::Grantee::One(a.name().into());
+    b.access
+        .set_rule(
+            access_control::Method::Specified(Method::GET),
+            "/app/introduction",
+            access_control::Effect::Deny,
+            grantee.clone(),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         a.endpoint.get(uri.clone()).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
+    assert!(b.access.list_pending_reviews().await.unwrap().is_empty());
     b.access
         .set_rule(
             access_control::Method::Specified(Method::GET),
             "/app/introduction",
             access_control::Effect::Allow,
-            access_control::Grantee::One(a.endpoint.name().unwrap().into()),
+            grantee,
         )
         .await
         .unwrap();
