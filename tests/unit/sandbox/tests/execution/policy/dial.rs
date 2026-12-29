@@ -371,33 +371,43 @@ async fn filters_each_dns_candidate_by_port_and_address_after_normalization() {
 }
 
 #[tokio::test]
-async fn bare_and_explicit_localhost_accept_loopback() {
-    let checked = check("https://localhost/", Method::GET, &["localhost".into()]).unwrap();
-    struct Local;
+async fn bare_and_explicit_localhost_only_accept_loopback() {
+    struct Local(&'static [&'static str]);
     impl Resolver for Local {
         async fn lookup(&self, name: &str, port: u16) -> io::Result<Answer> {
             assert_eq!(name, "localhost");
-            let mut ips = vec!["127.0.0.1", "::1", "::ffff:127.0.0.1"];
-            if port == 8080 {
-                ips.extend(["10.0.0.1", "fd00::1", "8.8.8.8"]);
-            }
-            Ok(answer(port, &ips, None))
+            Ok(answer(port, self.0, None))
         }
     }
-    assert_eq!(
-        checked.resolve(&Local).await.unwrap().sockets,
-        ["127.0.0.1:443", "[::1]:443"].map(|s| s.parse::<SocketAddr>().unwrap())
-    );
-    let explicit = check(
-        "http://localhost:8080/",
-        Method::GET,
-        &["http://localhost:8080".into()],
-    )
-    .unwrap();
-    assert_eq!(
-        explicit.resolve(&Local).await.unwrap().sockets,
-        ["127.0.0.1:8080", "[::1]:8080"].map(|s| s.parse::<SocketAddr>().unwrap())
-    );
+    let mixed = Local(&[
+        "10.0.0.1",
+        "127.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "fd00::1",
+        "8.8.8.8",
+    ]);
+    let remote = Local(&["10.0.0.1", "fd00::1", "8.8.8.8", "::ffff:192.168.0.1"]);
+    for (declared, url, port) in [
+        ("localhost", "https://LOCALHOST./", 443),
+        ("https://localhost", "https://localhost/", 443),
+        ("https://localhost:443", "https://localhost:443/", 443),
+        ("http://localhost", "http://localhost/", 80),
+        ("http://localhost:8080", "http://localhost:8080/", 8080),
+        ("https://localhost:8443", "https://localhost:8443/", 8443),
+    ] {
+        let target = jade_waz::archive::network_target(declared).unwrap();
+        let checked = check(url, Method::GET, &[target]).unwrap();
+        assert_eq!(
+            checked.resolve(&mixed).await.unwrap().sockets,
+            ["127.0.0.1", "::1"].map(|ip| SocketAddr::new(ip.parse().unwrap(), port)),
+            "{declared}"
+        );
+        assert!(matches!(
+            checked.resolve(&remote).await,
+            Err(Error::DestinationIpProhibited)
+        ));
+    }
 }
 
 #[tokio::test]

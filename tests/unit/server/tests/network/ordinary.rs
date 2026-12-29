@@ -165,11 +165,14 @@ impl Upstream {
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let issuer = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
         let key = KeyPair::generate().unwrap();
-        let leaf =
-            CertificateParams::new(vec!["api.example.com".into(), "model.example.com".into()])
-                .unwrap()
-                .signed_by(&key, &issuer)
-                .unwrap();
+        let leaf = CertificateParams::new(vec![
+            "api.example.com".into(),
+            "model.example.com".into(),
+            "dns.example.com".into(),
+        ])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
         let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -197,6 +200,14 @@ impl Upstream {
                     bytes.push(stream.read_u8().await.unwrap());
                 }
                 assert!(bytes.starts_with(b"GET /test HTTP/1.1"));
+                let sni = stream.get_ref().1.server_name().unwrap();
+                let authority = if sni == "dns.example.com" {
+                    format!("{sni}:{}", address.port())
+                } else {
+                    sni.to_owned()
+                };
+                let head = std::str::from_utf8(&bytes).unwrap().to_ascii_lowercase();
+                assert!(head.contains(&format!("\r\nhost: {authority}\r\n")));
                 stream
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
@@ -268,6 +279,33 @@ async fn signed_http_origin_survives_restart_and_denies_other_ports() {
     .await
     .unwrap();
     assert_eq!(result, "200:ok");
+}
+
+#[tokio::test]
+#[ignore = "isolated WAZ and loopback TLS, run alone"]
+async fn signed_waz_checks_dns_address_and_port_before_tls() {
+    let root = tempfile::tempdir().unwrap();
+    dhttp::init().await.unwrap();
+    let caller = Caller::new(root.path()).await;
+    let upstream = Upstream::start().await;
+    let server = upstream.load(profile(root.path(), "alice")).await;
+
+    // Both declarations resolve to the same socket. The first has the wrong port.
+    let wrong = "https://dns.example.com:1";
+    install(&server, "1.0.0", wrong);
+    assert_eq!(
+        caller.probe(&server, true, "1.0.0", wrong).await,
+        "ErrorCode::DestinationIpProhibited"
+    );
+    assert_eq!(upstream.hits(), 0);
+
+    let target = format!("https://dns.example.com:{}", upstream.address.port());
+    install(&server, "1.1.0", &target);
+    assert_eq!(
+        caller.probe(&server, true, "1.1.0", &target).await,
+        "200:ok"
+    );
+    assert_eq!(upstream.hits(), 1);
 }
 
 #[tokio::test]

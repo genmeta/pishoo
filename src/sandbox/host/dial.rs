@@ -144,8 +144,7 @@ impl Checked {
             .into_iter()
             .filter_map(canonical_socket)
             .filter(|addr| {
-                // Explicit localhost origins remain confined to loopback.
-                let allowed = if name == "localhost" && self.domain.contains("://") {
+                let allowed = if name == "localhost" {
                     addr.ip().is_loopback()
                 } else {
                     address::allowed(addr.ip())

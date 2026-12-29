@@ -125,10 +125,9 @@ address filter. Link-local, unspecified and multicast addresses remain blocked.
 DNS changes can direct an installed Lib's requests to a local service
 without changing the signed manifest. The scheme, hostname and port stay
 fixed. TLS verifies the original name or IP. Plain HTTP provides no
-transport encryption. Bare `localhost` (including normalized
-`https://localhost:443`) can now use loopback. Explicit localhost origins
-that retain their scheme after normalization, such as `http://localhost`
-and `https://localhost:8443`, still accept only loopback.
+transport encryption. All declarations for `localhost`, including bare
+`localhost`, `https://localhost:443` and `http://localhost`, accept only
+loopback addresses.
 The host does not follow redirects. Package publication is controlled separately.
 
 ## Shared database compatibility
