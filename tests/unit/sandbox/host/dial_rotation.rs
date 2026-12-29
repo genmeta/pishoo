@@ -14,7 +14,7 @@ pub(super) fn test_peer(answer: &Answer, until: Instant) -> Option<Candidates> {
 }
 
 #[tokio::test]
-async fn rotation_returns_only_public_replacements_and_permanently_retires_the_old_peer() {
+async fn rotation_accepts_loopback_and_private_addresses_and_retires_the_old_peer() {
     struct Rotating(AtomicUsize);
     impl Resolver for Rotating {
         async fn lookup(&self, name: &str, port: u16) -> io::Result<Answer> {
@@ -25,7 +25,12 @@ async fn rotation_returns_only_public_replacements_and_permanently_retires_the_o
                 addresses: [
                     "1.1.1.1:8443",
                     "127.0.0.1:443",
+                    "[::1]:443",
+                    "[::ffff:127.0.0.1]:443",
+                    "169.254.1.1:443",
                     "192.168.1.1:443",
+                    "[fd00::1]:443",
+                    "[fe80::1]:443",
                     "[::ffff:8.8.8.8]:443",
                     "8.8.8.8:443",
                     "8.8.4.4:443",
@@ -66,7 +71,15 @@ async fn rotation_returns_only_public_replacements_and_permanently_retires_the_o
     };
     assert_eq!(
         candidates.sockets,
-        ["8.8.8.8:443", "8.8.4.4:443"].map(|s| s.parse::<SocketAddr>().unwrap())
+        [
+            "127.0.0.1:443",
+            "[::1]:443",
+            "192.168.1.1:443",
+            "[fd00::1]:443",
+            "8.8.8.8:443",
+            "8.8.4.4:443"
+        ]
+        .map(|s| s.parse::<SocketAddr>().unwrap())
     );
     assert!(candidates.until <= Instant::now() + Duration::from_secs(5));
     assert!(matches!(

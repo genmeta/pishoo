@@ -57,11 +57,26 @@ domains = ["www.baidu.com"]
 ```
 
 - 省略整个 `[network]` 会保留旧版 DHttp 寻址。普通主机名可能被解释成 DHttp 身份。空列表 `domains = []` 才表示显式寻址且没有预先声明的域名。
-- 最多声明 100 个目标。每个子域名单独列出。不要填裸 IP、通配符、DHttp 保留名、凭据、路径、查询或片段。大小写、IDNA 和末尾根点规范化后不能重复。
+- 最多声明 100 个精确来源。每个子域名单独列出。不要填裸 IP、通配符、DHttp 保留名、凭据、路径、查询或片段。大小写、IDNA、默认端口和末尾根点规范化后不能重复。
 - 源项目只写 `domains`。打包工具在 [WAZ v2 清单](../WAZ.md#network-declaration-pishoo-095-and-later)中生成 `network.version = 1` 和 `package.pishoo-version`。不要手改已签名的包。
-- 裸域名仅允许公网 HTTPS 443。明文 HTTP、其他端口或直接 IP 必须写成完整来源，例如 `http://192.168.1.20:8080`、`https://[fd00::8]:8443`。端口为 1–65535，不含路径。内网和回环服务可直接声明 IP。HTTPS 按域名或 IP 校验证书，明文 HTTP 不提供传输加密。
+- 裸域名仅允许 HTTPS 443。明文 HTTP、其他端口或直接 IP 必须写成完整来源，例如 `http://api.internal:8080`、`https://[fd00::8]:8443`。端口范围为 1–65535。HTTPS 按原始域名或 IP 校验证书，明文 HTTP 不提供传输加密。
 - 正式版和开发版各自使用当前执行版本的声明。升级、回退或开发版同版本替换后，以实际执行的包为准。安装和部署权限应只交给可信主体。入站 ACL 继续决定谁可以调用 Lib。
 - 域名声明覆盖该主机的不同路径和常规 HTTP 方法。示例只发 GET 是组件自身的选择。不要把它做成接收任意 URL 的转发接口。
+
+### 访问内网和本机服务
+
+例如，多个集群可以在同一份 WAZ 中使用同一个服务名。
+
+```toml
+[network]
+domains = ["https://policy.default.svc.cluster.local:8443"]
+```
+
+宿主所在网络要能解析并连接这个服务，服务证书须匹配声明的域名。升级宿主后，新旧包中已声明的域名均可解析到公网、RFC 1918 私网 IPv4、IPv6 ULA（`fc00::/7`）或回环（`127.0.0.0/8`、`::1`）。已发布的 0.9.6 仍会过滤普通域名的私网和回环解析结果。
+
+例如，已声明的 `http://api.internal:8080` 在开发环境可由系统解析到 `127.0.0.1`，在集群内可解析到 `10.43.12.8`。两处都使用同一份 WAZ 和相同的 `Host: api.internal:8080`，无需添加 Pishoo 配置。显式 `http://localhost:8080` 仍只接受回环地址。链路本地、未指定和多播地址仍被拒绝。
+
+已有域名的解析结果也可能变为本机地址。升级前请检查已安装 Lib 的域名，并确保本机服务独立校验调用凭据。
 
 ### 修改真实出站请求
 
@@ -102,6 +117,6 @@ cargo build --locked --manifest-path wasm/Cargo.toml --release --target wasm32-w
 |---|---|
 | `403 host_denied` | 核对实际运行版本的域名、请求协议和端口。未声明时改包并重新部署 |
 | `403 upstream=403` | 已经收到上游拒绝，检查上游服务的调用条件 |
-| `502 dns_error` 或 `502 ip_prohibited` | 检查宿主 DNS 及解析结果是否包含可用的公网地址 |
+| `502 dns_error` 或 `502 ip_prohibited` | 检查宿主版本、宿主所在网络的 DNS 和解析结果是否符合[地址规则](../WAZ.md#network-declaration-pishoo-095-and-later) |
 | `502 tls_error` 或 `502 transport_error` | 检查证书链、系统信任根和直连能力。宿主进程需移除 `SSL_CERT_FILE` 和 `SSL_CERT_DIR` 两个覆盖变量 |
 | `502 upstream=200 body_too_large` | 上游正文超过示例的 2 MiB 上限 |

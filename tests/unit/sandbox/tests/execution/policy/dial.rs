@@ -1,4 +1,4 @@
-//! Scripted DNS answers test public address filtering in memory. Only
+//! Scripted DNS answers test address filtering in memory. Only
 //! dedicated test-only loopback peers create actual sockets.
 use std::{
     io,
@@ -39,11 +39,12 @@ fn check(url: &str, method: Method, declared: &[String]) -> Result<Checked> {
     )
 }
 
-fn approved() -> Checked {
+fn approved(port: u16) -> Checked {
+    let origin = format!("https://api.invalid:{port}");
     check(
-        "https://api.invalid/exchange?a=1&a=%2F",
+        &format!("{origin}/exchange?a=1&a=%2F"),
         Method::POST,
-        &["api.invalid".into()],
+        &[origin],
     )
     .unwrap()
 }
@@ -80,12 +81,12 @@ fn answer(port: u16, ips: &[&str], ttl: Option<Duration>) -> Answer {
 
 fn local_dns(address: SocketAddr, ttl: Duration) -> impl Resolver {
     dns(move |call, port| {
-        assert_eq!(port, 443);
+        assert_eq!(port, address.port());
         match call {
             0 => Ok(Answer {
-                addresses: vec![],
+                addresses: vec![address],
                 ttl: Some(ttl),
-                test_peer: Some(address),
+                test_peer: None,
             }),
             1 => Err(io::ErrorKind::NotFound.into()),
             _ => panic!("retired connection looked up again"),
@@ -148,6 +149,7 @@ async fn explicit_origins_bind_scheme_address_and_port() {
         ("http://10.0.0.12", "10.0.0.12:80"),
         ("https://172.16.0.1:80", "172.16.0.1:80"),
         ("http://[fd12::1]:65535", "[fd12::1]:65535"),
+        ("http://127.0.0.1:8080", "127.0.0.1:8080"),
         ("https://[::1]", "[::1]:443"),
         ("https://8.8.8.8:443", "8.8.8.8:443"),
     ] {
@@ -185,7 +187,8 @@ async fn explicit_origins_bind_scheme_address_and_port() {
     .unwrap();
     assert_eq!(
         checked.resolve(&resolver).await.unwrap().sockets,
-        ["8.8.8.8:8443".parse::<SocketAddr>().unwrap()]
+        ["8.8.8.8:8443", "192.168.1.1:8443", "127.0.0.1:8443"]
+            .map(|s| s.parse::<SocketAddr>().unwrap())
     );
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
 }
@@ -256,7 +259,41 @@ fn ordinary_paths_reject_bad_escapes_controls_and_non_path_characters() {
 }
 
 #[tokio::test]
-async fn filters_each_candidate_by_port_family_and_global_unicast() {
+async fn private_and_loopback_dns_answers_keep_the_declared_origin() {
+    for (origin, port) in [
+        ("https://api.invalid", 443),
+        ("http://api.invalid:8080", 8080),
+        ("https://api.invalid:8443", 8443),
+    ] {
+        let declaration = jade_waz::archive::network_target(origin).unwrap();
+        let url = format!("{origin}/exchange");
+        let request = check(&url, Method::POST, &[declaration]).unwrap();
+        for (answer_ip, expected) in [
+            ("10.43.12.8", "10.43.12.8"),
+            ("172.16.0.1", "172.16.0.1"),
+            ("192.168.1.20", "192.168.1.20"),
+            ("::ffff:10.43.12.8", "10.43.12.8"),
+            ("fc00::1", "fc00::1"),
+            ("fdff::1", "fdff::1"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("127.1.2.3", "127.1.2.3"),
+            ("::1", "::1"),
+            ("::ffff:127.0.0.1", "127.0.0.1"),
+        ] {
+            let resolver = dns(|_, p| Ok(answer(p, &[answer_ip], None)));
+            assert_eq!(
+                request.resolve(&resolver).await.unwrap().sockets,
+                [SocketAddr::new(expected.parse().unwrap(), port)],
+                "{url} via {answer_ip}"
+            );
+        }
+        assert_eq!(request.uri().to_string(), url);
+        assert_eq!(request.server_name().unwrap().to_str(), "api.invalid");
+    }
+}
+
+#[tokio::test]
+async fn filters_each_dns_candidate_by_port_and_address_after_normalization() {
     let request = check("https://api.invalid/", Method::GET, &["api.invalid".into()]).unwrap();
     let mixed = dns(|_, port| {
         let mut result = answer(
@@ -280,6 +317,7 @@ async fn filters_each_candidate_by_port_family_and_global_unicast() {
                 "::",
                 "::1",
                 "::ffff:127.0.0.1",
+                "127.0.0.1",
                 "::ffff:10.0.0.1",
                 "64:ff9b::7f00:1",
                 "2001:db8::1",
@@ -296,6 +334,9 @@ async fn filters_each_candidate_by_port_family_and_global_unicast() {
             None,
         );
         result.addresses.push("1.1.1.1:80".parse().unwrap());
+        result.addresses.push("10.0.0.2:80".parse().unwrap());
+        result.addresses.push("127.0.0.1:80".parse().unwrap());
+        result.addresses.push("[fd00::1%2]:443".parse().unwrap());
         result
             .addresses
             .push("[2001:4860:4860::8888%2]:443".parse().unwrap());
@@ -304,12 +345,22 @@ async fn filters_each_candidate_by_port_family_and_global_unicast() {
     let approved = request.resolve(&mixed).await.unwrap();
     assert_eq!(
         approved.sockets,
-        ["8.8.8.8:443", "[2606:4700:4700::1111]:443"]
-            .map(|addr| addr.parse::<SocketAddr>().unwrap())
+        [
+            "10.0.0.1:443",
+            "127.255.255.255:443",
+            "172.31.1.1:443",
+            "192.168.0.1:443",
+            "[::1]:443",
+            "127.0.0.1:443",
+            "[fc00::1]:443",
+            "8.8.8.8:443",
+            "[2606:4700:4700::1111]:443"
+        ]
+        .map(|addr| addr.parse::<SocketAddr>().unwrap())
     );
-    let denied = dns(|_, port| Ok(answer(port, &["::ffff:127.0.0.1", "fc00::1"], None)));
+    let denied = dns(|_, port| Ok(answer(port, &["::ffff:169.254.1.1", "::", "fe80::1"], None)));
     assert!(matches!(
-        request.connect(&denied, LIMIT).await,
+        request.resolve(&denied).await,
         Err(Error::DestinationIpProhibited)
     ));
     let empty = dns(|_, port| Ok(answer(port, &[], None)));
@@ -320,24 +371,33 @@ async fn filters_each_candidate_by_port_family_and_global_unicast() {
 }
 
 #[tokio::test]
-async fn even_a_declared_localhost_cannot_reach_loopback() {
+async fn bare_and_explicit_localhost_accept_loopback() {
     let checked = check("https://localhost/", Method::GET, &["localhost".into()]).unwrap();
     struct Local;
     impl Resolver for Local {
         async fn lookup(&self, name: &str, port: u16) -> io::Result<Answer> {
             assert_eq!(name, "localhost");
-            assert_eq!(port, 443);
-            Ok(answer(
-                port,
-                &["127.0.0.1", "::1", "::ffff:127.0.0.1"],
-                None,
-            ))
+            let mut ips = vec!["127.0.0.1", "::1", "::ffff:127.0.0.1"];
+            if port == 8080 {
+                ips.extend(["10.0.0.1", "fd00::1", "8.8.8.8"]);
+            }
+            Ok(answer(port, &ips, None))
         }
     }
-    assert!(matches!(
-        checked.resolve(&Local).await,
-        Err(Error::DestinationIpProhibited)
-    ));
+    assert_eq!(
+        checked.resolve(&Local).await.unwrap().sockets,
+        ["127.0.0.1:443", "[::1]:443"].map(|s| s.parse::<SocketAddr>().unwrap())
+    );
+    let explicit = check(
+        "http://localhost:8080/",
+        Method::GET,
+        &["http://localhost:8080".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        explicit.resolve(&Local).await.unwrap().sockets,
+        ["127.0.0.1:8080", "[::1]:8080"].map(|s| s.parse::<SocketAddr>().unwrap())
+    );
 }
 
 #[tokio::test]
@@ -348,16 +408,12 @@ async fn reuse_does_not_extend_the_window_and_rebinding_retires_the_peer() {
         let resolver = dns(move |count, port| {
             let ttl = ttl.map(Duration::from_secs);
             match count {
-                0 | 1 => Ok(Answer {
-                    addresses: vec![],
-                    ttl,
-                    test_peer: Some(address),
-                }),
-                2 => Ok(answer(port, &["10.0.0.2"], ttl)),
+                0 | 1 => Ok(answer(port, &["127.0.0.1"], ttl)),
+                2 => Ok(answer(port, &["169.254.1.1", "fe80::1"], ttl)),
                 _ => panic!("resurrected old peer"),
             }
         });
-        let request = approved();
+        let request = approved(address.port());
         let (socket, mut peer) = request.connect(&resolver, LIMIT).await.unwrap();
         assert_eq!(socket.peer_addr().unwrap(), address);
         tokio::time::pause();
@@ -388,7 +444,7 @@ async fn reuse_does_not_extend_the_window_and_rebinding_retires_the_peer() {
 async fn checks_the_actual_socket_on_every_use_and_fails_closed_on_dns_error() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let request = approved();
+    let request = approved(address.port());
     for mismatch in [false, true] {
         let resolver = local_dns(address, Duration::ZERO);
         let (_socket, mut peer) = request.connect(&resolver, LIMIT).await.unwrap();
@@ -421,7 +477,7 @@ async fn a_timed_out_or_cancelled_refresh_never_reopens_the_old_peer() {
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let request = approved();
+    let request = approved(address.port());
     for cancel in [true, false] {
         let resolver = local_dns(address, Duration::ZERO);
         let (_socket, mut peer) = request.connect(&resolver, LIMIT).await.unwrap();

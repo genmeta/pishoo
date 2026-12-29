@@ -44,7 +44,7 @@ async fn exchange() {
     let redirect = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let location = format!("https://{}/other", redirect.local_addr().unwrap());
     let address = listener.local_addr().unwrap();
-    let checked = approved();
+    let checked = approved(address.port());
     let dns = local_dns(address, Duration::ZERO);
     let (socket, mut peer) = checked.connect(&dns, LIMIT).await.unwrap();
     let actual = socket.peer_addr().unwrap();
@@ -65,7 +65,8 @@ async fn exchange() {
         let (request, mut respond) = connection.accept().await.unwrap().unwrap();
         assert_eq!(request.method(), Method::POST);
         assert_eq!(request.uri().scheme_str(), Some("https"));
-        assert_eq!(request.uri().authority().unwrap().as_str(), NAME);
+        assert_eq!(request.uri().host(), Some(NAME));
+        assert_eq!(request.uri().port_u16(), Some(address.port()));
         assert_eq!(
             request.uri().path_and_query().unwrap().as_str(),
             "/exchange?a=1&a=%2F"
