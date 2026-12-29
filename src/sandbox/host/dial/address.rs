@@ -10,26 +10,22 @@ pub(super) fn canonical_socket(socket: SocketAddr) -> Option<SocketAddr> {
     Some(SocketAddr::new(socket.ip().to_canonical(), socket.port()))
 }
 
-// IANA IPv4/IPv6 Special-Purpose Address Registries. Exclude whole
-// protocol-assignment blocks, including anycast exceptions. Restrict IPv6
-// to global unicast 2000::/3.
-pub(super) fn public(ip: IpAddr) -> bool {
+// DNS answers and IP literals share the same address policy, including
+// loopback. Keep the other special-purpose exclusions after normalization.
+pub(super) fn allowed(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(addr) => {
-            !addr.is_private()
-                && !addr.is_loopback()
-                && !matches!(
-                    addr.octets(),
-                    [0 | 224..=255, ..]
-                        | [100, 64..=127, ..]
-                        | [169, 254, ..]
-                        | [192, 0, 0 | 2, _]
-                        | [192, 88, 99, _]
-                        | [198, 18 | 19, ..]
-                        | [198, 51, 100, _]
-                        | [203, 0, 113, _]
-                )
-        }
+        IpAddr::V4(addr) => !matches!(
+            addr.octets(),
+            [0 | 224..=255, ..]
+                | [100, 64..=127, ..]
+                | [169, 254, ..]
+                | [192, 0, 0 | 2, _]
+                | [192, 88, 99, _]
+                | [198, 18 | 19, ..]
+                | [198, 51, 100, _]
+                | [203, 0, 113, _]
+        ),
+        IpAddr::V6(addr) if addr.is_loopback() || addr.is_unique_local() => true,
         IpAddr::V6(addr) => {
             let [first, second, ..] = addr.segments();
             (0x2000..=0x3fff).contains(&first)
@@ -39,15 +35,4 @@ pub(super) fn public(ip: IpAddr) -> bool {
                 )
         }
     }
-}
-
-// An exact IP origin can name a LAN or loopback service. Link-local,
-// unspecified, broadcast and multicast addresses are never dialed.
-pub(super) fn literal(ip: IpAddr) -> bool {
-    public(ip)
-        || ip.is_loopback()
-        || match ip {
-            IpAddr::V4(v4) => v4.is_private(),
-            IpAddr::V6(v6) => v6.is_unique_local(),
-        }
 }

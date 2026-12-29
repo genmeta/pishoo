@@ -4,7 +4,9 @@
 
 - **Upgrade notice for HTTP and WebSocket mounts.** Existing and new mounts send the verified DHttp domain as `Host` on external requests. Check upstream host allowlists and virtual host routing before upgrading. The loopback connection address and `X-Forwarded-Host` behavior are unchanged.
 
-- Accept explicitly declared HTTP and HTTPS origins with custom ports, IPv4 and IPv6, including private and loopback services. Bare domains retain public HTTPS on port 443.
+- Accept explicitly declared HTTP and HTTPS origins with custom ports, IPv4 and IPv6, including private and loopback services. Bare domains retain HTTPS on port 443.
+
+- **WASI HTTP upgrade notice.** DNS for existing and new WAZ declarations can now reach loopback (`127.0.0.0/8` and `::1`), private IPv4 and unique-local IPv6 on the declared port. Review installed Libs, their DNS providers and local service authentication before upgrading. Other special address restrictions are unchanged. No new settings or package changes are required.
 
 - Allow local calls between trusted standard Libs for all business methods. The selected Lib checks the caller and origin. The host ignores the former OpenAPI service authorization flag.
 - Keep WAZ v1 dependencies exact across installation and restart. Interpret bare WAZ v2 requirements, including historical releases, using Cargo compatibility rules.

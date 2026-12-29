@@ -20,7 +20,7 @@ use Error::{
     DestinationIpProhibited as Prohibited, HttpRequestDenied as Denied,
     HttpRequestUriInvalid as Invalid,
 };
-use address::{canonical_socket, public};
+use address::canonical_socket;
 
 mod address;
 
@@ -110,7 +110,7 @@ impl Checked {
         let name = match &self.host {
             Host::Domain(name) => name,
             Host::Ip(ip) => {
-                if !address::literal(*ip) {
+                if !address::allowed(*ip) {
                     return Err(Prohibited);
                 }
                 return Ok(Candidates {
@@ -144,11 +144,11 @@ impl Checked {
             .into_iter()
             .filter_map(canonical_socket)
             .filter(|addr| {
-                // A DNS answer cannot turn a public name into LAN access.
+                // Explicit localhost origins remain confined to loopback.
                 let allowed = if name == "localhost" && self.domain.contains("://") {
                     addr.ip().is_loopback()
                 } else {
-                    public(addr.ip())
+                    address::allowed(addr.ip())
                 };
                 addr.port() == self.port && allowed && seen.insert(*addr)
             })

@@ -260,11 +260,20 @@ certificate and key, restart the host or disable and re-enable that identity.
 Pishoo 0.9.5 introduces [explicit WASI HTTP addressing](WAZ.md#network-declaration-pishoo-095-and-later).
 Legacy packages keep DHttp addressing. An installed Lib with a network
 declaration can reach the exact origins listed in its own version. Bare
-domains allow public HTTPS on port 443. For plain HTTP, IP addresses or
-custom ports declare an explicit origin such as `http://192.168.1.20:8080`.
-An empty list blocks ordinary
-outbound requests. To change the list, deploy a new build. Workspace
-shows each version's declaration in its package details.
+domains allow HTTPS on port 443. For plain HTTP, IP addresses or custom
+ports declare an exact origin such as `http://api.internal:8080`.
+An empty list blocks ordinary outbound requests. To change the list,
+deploy a new build. Workspace shows each version's declaration in its
+package details.
+
+**DNS and local services.** After a host upgrade, existing and new WAZ
+declarations allow DNS to return public addresses, private IPv4 (RFC 1918),
+IPv6 ULA (`fc00::/7`) and loopback (`127.0.0.0/8` and `::1`). No rebuild
+or extra setting is required. DNS changes can direct requests to a service
+listening only on loopback in Pishoo's network namespace. Review installed
+Libs' domains before upgrading and require authentication on local services.
+The declared scheme, host and port still apply. HTTPS verifies the original
+name. See the [address rules](WAZ.md#network-declaration-pishoo-095-and-later).
 
 The ordinary WASI HTTPS client requires read access to the
 system trust store. Unset both `SSL_CERT_FILE` and `SSL_CERT_DIR` in the
