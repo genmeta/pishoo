@@ -4,6 +4,8 @@
 
 - **Upgrade notice for HTTP and WebSocket mounts.** Existing and new mounts send the verified DHttp domain as `Host` on external requests. Check upstream host allowlists and virtual host routing before upgrading. The loopback connection address and `X-Forwarded-Host` behavior are unchanged.
 
+- Move Wasmtime, WASI and WASI HTTP from 49.0.4 to the [48.0.12 LTS security release](https://github.com/bytecodealliance/wasmtime/releases/tag/v48.0.12). This keeps HTTP fuel replenishment and Rust 1.96 support. Pishoo validates DHttp certificate sequences separately from TCP ports.
+
 - Accept explicitly declared HTTP and HTTPS origins with custom ports, IPv4 and IPv6, including private and loopback services. Bare domains retain HTTPS on port 443.
 
 - **WASI HTTP upgrade notice.** DNS for existing and new WAZ declarations can now reach loopback (`127.0.0.0/8` and `::1`), private IPv4 and unique-local IPv6 on the declared port. Review installed Libs, their DNS providers and local service authentication before upgrading. Other special address restrictions are unchanged. No new settings or package changes are required.

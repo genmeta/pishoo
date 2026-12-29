@@ -1,5 +1,10 @@
 //! Read, validate and manage identity service configuration.
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -18,6 +23,28 @@ mod identity;
 #[cfg(test)]
 pub(crate) use identity::LEGACY_SETTING;
 pub(crate) use identity::{IDENTITY_DATABASE, initialize_config, legacy_listen, open_config};
+
+const PROXY_TIMEOUT_ENV: &str = "PISHOO_PROXY_RESPONSE_HEADER_TIMEOUT_SECS";
+
+fn parse_proxy_response_timeout(value: Option<&std::ffi::OsStr>) -> Option<Duration> {
+    let Some(value) = value else {
+        return Some(Duration::from_secs(30));
+    };
+    let seconds = value.to_str()?.parse::<std::num::NonZeroU32>().ok()?;
+    Some(Duration::from_secs(seconds.get().into()))
+}
+
+// Validate once at service startup. All identities share the process environment.
+pub(crate) fn proxy_response_timeout() -> Result<Duration> {
+    static TIMEOUT: LazyLock<Option<Duration>> = LazyLock::new(|| {
+        parse_proxy_response_timeout(std::env::var_os(PROXY_TIMEOUT_ENV).as_deref())
+    });
+    TIMEOUT.ok_or_else(|| {
+        Error::InvalidConfig(format!(
+            "{PROXY_TIMEOUT_ENV} must be a positive 32-bit integer in seconds"
+        ))
+    })
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ServerConfig {

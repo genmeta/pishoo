@@ -95,7 +95,7 @@ request.set_path_with_query(Some("/"))
 
 `report()` 先保存上游状态，`body_size()` 分块统计正文，最多读 2 MiB 加 1 字节。释放子输入流后才调用 `IncomingBody::finish`，并检查尾部结果。JSON 等短响应适合有界读取。大文件、SSE 和模型流应逐段消费，不要把整条流放进内存。宿主不会自动跟随重定向。
 
-使用 DHttp 时，当前身份写成 `~`，对端使用 `team.lab~` 或 `team.lab.dhttp.net`。显式模式下 `team.lab:443` 是普通主机和 TCP 端口，`team.lab.dhttp.net:443` 中的 443 是证书序列。标准 P2 接口拒绝大于 65535 的序列，不能去掉序列重试。DHttp 专用头不能用于普通 HTTP 请求。
+使用 DHttp 时，当前身份写成 `~`，对端使用 `team.lab~` 或 `team.lab.dhttp.net`。显式模式下 `team.lab:443` 是普通主机和 TCP 端口，`team.lab.dhttp.net:443` 中的 443 是证书序列。当前宿主按原值校验证书序列，范围为 0–2147483647。部分旧宿主在设置地址时就拒绝大于 65535 的序列，不能去掉序列重试。DHttp 专用头不能用于普通 HTTP 请求。
 
 ### 编译自己的组件
 

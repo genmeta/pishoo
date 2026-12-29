@@ -172,7 +172,7 @@ pub(crate) fn ha_request<B>(uri: &str, body: B) -> Request<B> {
         .unwrap()
 }
 
-pub(crate) async fn ha_exchange<I>(ws: &mut WebSocketStream<I>)
+pub(crate) async fn ha_exchange<I>(ws: &mut WebSocketStream<I>, binary_delays_secs: &[u64])
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -229,6 +229,20 @@ where
         assert_eq!(
             reply.to_text().unwrap(),
             format!(r#"{{"id":{id},"type":"pong"}}"#)
+        );
+    }
+    // Use the same authenticated socket across idle and periodic traffic.
+    for (index, &delay) in binary_delays_secs.iter().enumerate() {
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        let message = Message::Binary(vec![index as u8; 13]);
+        ws.send(message.clone()).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            message
         );
     }
     ws.send(Message::Ping(vec![1, 2, 3])).await.unwrap();
@@ -353,7 +367,7 @@ async fn extended_connect_proxies_ha_auth_events_heartbeat_close_and_reconnect()
         let mut ws =
             WebSocketStream::from_raw_socket(tokio::io::join(reader, writer), Role::Client, None)
                 .await;
-        ha_exchange(&mut ws).await;
+        ha_exchange(&mut ws, &[]).await;
     }
 }
 
