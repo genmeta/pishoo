@@ -212,6 +212,20 @@ async fn sdk_blocked_upload_reads_rejection_without_waiting_for_a_reset() {
 
 #[tokio::test]
 #[ignore = "build tests/fixtures/lib-http-probe for wasm32-wasip2 first"]
+async fn closed_upload_waits_for_the_early_http_response() {
+    for status in [403, 413] {
+        let host = sdk(Some(HOST), HOST).await;
+        let bytes = streams::reset_after_reply(&host, "/sdk/early", &[42], status, true).await;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"status":status,"bytes":b"deny"})
+        );
+        host.released(0).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "build tests/fixtures/lib-http-probe for wasm32-wasip2 first"]
 async fn sdk_host_timeouts_keep_only_an_observed_status() {
     for headers in [false, true] {
         let host = HostTest::with_probe(

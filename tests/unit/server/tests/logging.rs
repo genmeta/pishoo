@@ -211,6 +211,47 @@ async fn forwarded_504_is_access_logged_without_a_second_host_failure() {
 }
 
 #[tokio::test]
+async fn mount_acl_denial_omits_the_path_ticket_and_referer_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_fixture(dir.path(), "alice", false).await;
+    let local = server.endpoint.local_authority().unwrap().unwrap();
+    server
+        .access
+        .set_rule(
+            access_control::Method::Unspecified,
+            "/query",
+            access_control::Effect::Deny,
+            access_control::Grantee::Anony,
+        )
+        .await
+        .unwrap();
+    for (location, expected) in [("/query/", "/query/"), ("= /query/secret-path", "/[exact]")] {
+        *server.proxy_locations.write().unwrap() = vec![ProxyLocation {
+            location: location.into(),
+            proxy_pass: "http://127.0.0.1:18084"
+                .parse::<http::Uri>()
+                .unwrap()
+                .into_parts(),
+        }];
+        let log = std::sync::Mutex::new(Vec::new());
+        let request = Request::get(format!("https://{}/query/secret-path", local.name()))
+            .header(http::header::REFERER, "https://example.org/secret-referrer")
+            .extension(dhttp::HandshakeSummary {
+                alpn: None,
+                local: Some(local.clone()),
+                remote: None,
+            })
+            .body(Body::default())
+            .unwrap();
+        let response = serve_request(server.router.clone(), request, "alice", &log).await;
+        assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+        let line = String::from_utf8(log.into_inner().unwrap()).unwrap();
+        assert!(line.contains(&format!("GET {expected} HTTP/1.1")));
+        assert!(!line.contains("secret-"));
+    }
+}
+
+#[tokio::test]
 async fn mount_logs_use_only_the_matched_prefix_even_for_a_local_timeout() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tracing::instrument::WithSubscriber;

@@ -232,10 +232,9 @@ async fn finishing_chunked_upload_with_trailers_does_not_restart_the_clock() {
     expired(pending).await;
 }
 
-#[tokio::test]
-async fn upstream_backpressure_expires_even_when_the_client_has_more_data() {
+async fn blocked_upload() -> (mpsc::Sender<Bytes>, TcpStream, Pending) {
     let (tx, request) = upload(1 << 31);
-    let (_peer, pending) = start(request).await;
+    let (peer, pending) = start(request).await;
     // The upstream never reads past the headers. Wait for the one-frame
     // channel to stop draining, without assuming a particular TCP buffer size.
     let chunk = Bytes::from_static(&[0; 65536]);
@@ -246,9 +245,36 @@ async fn upstream_backpressure_expires_even_when_the_client_has_more_data() {
     })
     .await
     .unwrap();
+    (tx, peer, pending)
+}
+
+#[tokio::test]
+async fn upstream_backpressure_expires_even_when_the_client_has_more_data() {
+    let (tx, _peer, pending) = blocked_upload().await;
     advance(301).await;
     expired(pending).await;
     timeout(LIMIT, tx.closed()).await.unwrap();
+}
+
+#[tokio::test]
+async fn rejection_releases_a_blocked_upload_before_the_response_body_arrives() {
+    let (tx, mut peer, pending) = blocked_upload().await;
+    timeout(LIMIT, async {
+        peer.write_all(b"HTTP/1.1 413 Rejected\r\nContent-Length: 4\r\n\r\n")
+            .await
+            .unwrap();
+        let response = pending.await.unwrap().unwrap();
+        assert_eq!(response.status(), 413);
+        // Do not drain the TCP receive buffer or finish the response first.
+        tx.closed().await;
+        peer.write_all(b"deny").await.unwrap();
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "deny"
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

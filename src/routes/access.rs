@@ -191,16 +191,6 @@ fn check_appointment(request: &axum::extract::Request) -> crate::Result<()> {
     Ok(())
 }
 
-// Authorization failures must not outlive the policy decision in a cache.
-// Successful guest/proxy responses retain their own cache semantics.
-fn reject(error: Error) -> Response {
-    (
-        [(http::header::CACHE_CONTROL, "no-store")],
-        super::reject(error),
-    )
-        .into_response()
-}
-
 type Routes = Arc<std::sync::RwLock<crate::sandbox::Sandbox>>;
 
 pub(crate) async fn authorize(
@@ -208,6 +198,30 @@ pub(crate) async fn authorize(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    // ACL decisions can return before proxy_pass, even after a long review.
+    // Snapshot only the safe log path. Dispatch still selects its own route.
+    let path = request.uri().path();
+    let mount = request
+        .extensions()
+        .get::<super::HostRoutes>()
+        .filter(|_| !super::reserved(path))
+        .and_then(|host| {
+            let proxies = host.proxies.read().unwrap();
+            super::proxy_route(&proxies, path)
+                .map(|(route, _)| super::MountLogPath(route.log_path().to_owned()))
+        });
+    // ACL decisions must not be cached. Leave downstream responses unchanged.
+    let early = |mut response: Response| {
+        if let Some(mount) = &mount {
+            response.extensions_mut().insert(mount.clone());
+        }
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+        response
+    };
+    let reject = |error| early(super::reject(error));
     if request.uri().path().starts_with("/std/contact")
         && !matches!(*request.method(), http::Method::HEAD | http::Method::GET)
         && request
@@ -417,11 +431,7 @@ pub(crate) async fn authorize(
                         ..
                     })),
                 ) if sandbox.declares_standard_operation(source, request.method(), path) => {
-                    return (
-                        [(http::header::CACHE_CONTROL, "no-store")],
-                        rejection.into_response(),
-                    )
-                        .into_response();
+                    return early(rejection.into_response());
                 }
                 Err(LibraryRejection::Other(
                     error @ Error::PackagePolicy {
@@ -546,11 +556,7 @@ pub(crate) async fn authorize(
             })
             .await;
         if let Some(error) = rejection {
-            return (
-                [(http::header::CACHE_CONTROL, "no-store")],
-                error.into_response(),
-            )
-                .into_response();
+            return early(error.into_response());
         }
         result
     } else if let Some(wire) = wire.clone() {
@@ -568,10 +574,6 @@ pub(crate) async fn authorize(
             let body = PendingReviewResponse::from(review);
             let location = body.status_url.clone();
             let mut response = (StatusCode::ACCEPTED, axum::Json(body)).into_response();
-            response.headers_mut().insert(
-                http::header::CACHE_CONTROL,
-                http::HeaderValue::from_static("no-store"),
-            );
             response
                 .headers_mut()
                 .insert(http::header::LOCATION, location.parse().unwrap());
@@ -582,7 +584,7 @@ pub(crate) async fn authorize(
                 http::header::RETRY_AFTER,
                 http::HeaderValue::from_static("3"),
             );
-            return response;
+            return early(response);
         }
         Ok(AuthResult::Waiting(review)) => {
             let (status, error) =
@@ -593,16 +595,11 @@ pub(crate) async fn authorize(
                     Err(_) => (StatusCode::GATEWAY_TIMEOUT, "review_timeout"),
                 };
             if status != StatusCode::OK {
-                let mut response = crate::error::failure(
+                return early(crate::error::failure(
                     status,
                     error,
                     status.canonical_reason().unwrap_or("Review failed"),
-                );
-                response.headers_mut().insert(
-                    http::header::CACHE_CONTROL,
-                    http::HeaderValue::from_static("no-store"),
-                );
-                return response;
+                ));
             }
             true
         }
@@ -616,11 +613,7 @@ pub(crate) async fn authorize(
         return reject(Error::Denied);
     }
     if probe {
-        return (
-            StatusCode::NO_CONTENT,
-            [(http::header::CACHE_CONTROL, "no-store")],
-        )
-            .into_response();
+        return early(StatusCode::NO_CONTENT.into_response());
     }
     let owner_subject = if app_head {
         local_authority(&request)

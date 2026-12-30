@@ -12,35 +12,9 @@ use super::Destination;
 use crate::sandbox::host::target::{Target, classify};
 use Error::{HttpProtocolError as Invalid, HttpRequestDenied as Denied};
 
-fn control(name: &str) -> bool {
-    matches!(
-        name,
-        "pishoo-expect-subject"
-            | "if-reviewed"
-            | "pishoo-sign-request"
-            | "pishoo-as"
-            | "pishoo-operation-proof"
-            | "pishoo-verified-request"
-            | "pishoo-source-lib"
-            | "pishoo-member-history"
-            | "pishoo-stream-response"
-    )
-}
-
-fn hop(name: &str) -> bool {
-    matches!(
-        name,
-        "connection"
-            | "keep-alive"
-            | "proxy-connection"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "transfer-encoding"
-            | "upgrade"
-            | "http2-settings"
-    )
-}
+#[path = "../../../../wit/src/http/field_names.rs"]
+mod field_names;
+use field_names::{control, hop};
 
 fn validate(fields: &HeaderMap, trailer: bool) -> Result<()> {
     for name in fields.keys() {

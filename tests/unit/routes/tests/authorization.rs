@@ -464,6 +464,19 @@ fn reviewed_request(mode: &str) -> Request<AxumBody> {
     request
 }
 
+fn reviewed_mount_request(mode: &str) -> Request<AxumBody> {
+    let mut request = reviewed_request(mode);
+    let route = ProxyLocation {
+        location: "= /protected".into(),
+        proxy_pass: http::uri::Parts::default(),
+    };
+    request.extensions_mut().insert(HostRoutes {
+        native: Default::default(),
+        proxies: Arc::new(std::sync::RwLock::new(vec![route])),
+    });
+    request
+}
+
 #[tokio::test]
 async fn business_requests_trigger_break_and_waiting_reviews_without_a_permission_preflight() {
     use tower::ServiceExt;
@@ -488,10 +501,14 @@ async fn business_requests_trigger_break_and_waiting_reviews_without_a_permissio
         ));
     let response = app
         .clone()
-        .oneshot(reviewed_request("break"))
+        .oneshot(reviewed_mount_request("break"))
         .await
         .unwrap();
     assert_eq!(response.status(), 202);
+    assert_eq!(
+        response.extensions().get::<MountLogPath>().unwrap().0,
+        "/[exact]"
+    );
     assert_eq!(response.headers()["retry-after"], "3");
     let pending: serde_json::Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -628,7 +645,7 @@ async fn waiting_timeout_cleans_up_without_granting_acl() {
             authorize,
         ));
     tokio::time::pause();
-    let task = tokio::spawn(app.oneshot(reviewed_request("waiting")));
+    let task = tokio::spawn(app.oneshot(reviewed_mount_request("waiting")));
     let management = access_router(&mut Default::default(), access.clone());
     loop {
         let response = management
@@ -655,6 +672,10 @@ async fn waiting_timeout_cleans_up_without_granting_acl() {
     tokio::time::advance(std::time::Duration::from_secs(301)).await;
     let response = task.await.unwrap().unwrap();
     assert_eq!(response.status(), 504);
+    assert_eq!(
+        response.extensions().get::<MountLogPath>().unwrap().0,
+        "/[exact]"
+    );
     let body: serde_json::Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["error"], "review_timeout");

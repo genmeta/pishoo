@@ -2,7 +2,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -14,12 +14,12 @@ use futures::{FutureExt, future::FusedFuture};
 use http::{HeaderValue, Method, Request, StatusCode, Version, header};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::{BodyExt, StreamBody};
+use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use sha1::{Digest, Sha1};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::{oneshot, watch},
     time::{Instant, timeout_at},
 };
 use tokio_util::task::AbortOnDropHandle;
@@ -29,12 +29,22 @@ use crate::{Body, Error, Result, setup::ProxyLocation};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const RESPONSE_IDLE: Duration = Duration::from_secs(300);
 
-// Hyper owns the request body. The header waiter only observes progress
-// and can signal a final refusal, without locking the body across polls.
-struct TrackedUpload {
+// Share the body only while waiting for headers. A refusal must release the
+// incoming stream even when a blocked socket keeps Hyper from polling it.
+struct Upload {
     body: Option<Body>,
-    progress: watch::Sender<Instant>,
-    reject: Option<oneshot::Receiver<()>>,
+    deadline: Instant,
+}
+
+struct TrackedUpload(Arc<Mutex<Upload>>);
+
+impl Drop for TrackedUpload {
+    fn drop(&mut self) {
+        // Hyper can finish the upload before the header waiter is done.
+        if let Ok(mut upload) = self.0.lock() {
+            upload.body.take();
+        }
+    }
 }
 
 impl HttpBody for TrackedUpload {
@@ -42,18 +52,11 @@ impl HttpBody for TrackedUpload {
     type Error = dhttp::BoxError;
 
     fn poll_frame(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
-        if let Some(reject) = &mut self.reject
-            && let Poll::Ready(result) = Pin::new(reject).poll(cx)
-        {
-            self.reject = None;
-            if result.is_ok() {
-                self.body.take();
-            }
-        }
-        let Some(body) = self.body.as_mut() else {
+        let mut upload = self.0.lock().unwrap();
+        let Some(body) = upload.body.as_mut() else {
             // Faking EOF on an incomplete fixed-length request truncates
             // the rejection. Its response owns the driver until EOF/drop.
             return Poll::Pending;
@@ -61,78 +64,27 @@ impl HttpBody for TrackedUpload {
         let next = Pin::new(body).poll_frame(cx);
         if let Poll::Ready(Some(Ok(frame))) = &next
             && frame.data_ref().is_some_and(|data| !data.is_empty())
-            && self.reject.is_some()
         {
             let now = Instant::now();
-            if now < *self.progress.borrow() + RESPONSE_IDLE {
-                self.progress.send_replace(now);
+            if now < upload.deadline {
+                upload.deadline = now + RESPONSE_IDLE;
             }
         }
         next
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.as_ref().is_some_and(HttpBody::is_end_stream)
+        let upload = self.0.lock().unwrap();
+        upload.body.as_ref().is_some_and(HttpBody::is_end_stream)
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body
+        let upload = self.0.lock().unwrap();
+        upload
+            .body
             .as_ref()
             .map(HttpBody::size_hint)
             .unwrap_or_default()
-    }
-}
-
-// A clean response EOF and a downstream cancellation are different events.
-// Only an early success may leave a live upload after the response ends.
-struct ForwardBody {
-    inner: hyper::body::Incoming,
-    driver: Option<AbortOnDropHandle<()>>,
-    continue_upload: bool,
-}
-
-impl ForwardBody {
-    fn finish(&mut self) {
-        if let Some(driver) = self.driver.take()
-            && self.continue_upload
-        {
-            // The one-shot connection exits on upload EOF, disconnect or error.
-            drop(driver.detach());
-        }
-    }
-}
-
-impl HttpBody for ForwardBody {
-    type Data = bytes::Bytes;
-    type Error = dhttp::BoxError;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
-        let next = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
-        match next {
-            Some(Err(error)) => {
-                self.driver.take();
-                Poll::Ready(Some(Err(Box::new(error))))
-            }
-            frame => {
-                if frame.is_none()
-                    || self.inner.is_end_stream()
-                    || matches!(&frame, Some(Ok(frame)) if frame.is_trailers())
-                {
-                    self.finish();
-                }
-                Poll::Ready(frame.map(|item| item.map_err(Into::into)))
-            }
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-    fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
     }
 }
 
@@ -147,12 +99,7 @@ impl ProxyLocation {
     }
 }
 
-struct ExternalAuthority {
-    host: HeaderValue,
-    forwarded_host: HeaderValue,
-}
-
-fn external_authority(request: &Request<Body>) -> Result<Option<ExternalAuthority>> {
+fn external_authority(request: &Request<Body>) -> Result<Option<(HeaderValue, HeaderValue)>> {
     // A local service invocation has no external origin to advertise.
     let Some(handshake) = request.extensions().get::<dhttp::HandshakeSummary>() else {
         return Ok(None);
@@ -187,10 +134,7 @@ fn external_authority(request: &Request<Body>) -> Result<Option<ExternalAuthorit
     } else {
         host.clone()
     };
-    Ok(Some(ExternalAuthority {
-        host,
-        forwarded_host,
-    }))
+    Ok(Some((host, forwarded_host)))
 }
 
 fn is_forwarding_field(name: &http::HeaderName) -> bool {
@@ -243,10 +187,11 @@ fn prepare_proxy_headers(request: &mut Request<Body>) -> Result<Option<HeaderVal
     for name in forwarded {
         headers.remove(name);
     }
-    Ok(external.map(|authority| {
-        headers.insert("x-forwarded-host", authority.forwarded_host);
+
+    Ok(external.map(|(host, forwarded_host)| {
+        headers.insert("x-forwarded-host", forwarded_host);
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        authority.host
+        host
     }))
 }
 
@@ -272,18 +217,15 @@ pub(crate) async fn proxy(
         ));
     }
     let external_host = prepare_proxy_headers(&mut request)?;
-    let offered = websocket.then(|| request.headers().clone());
-    let upload = websocket.then(|| std::mem::take(request.body_mut()));
-    *request.uri_mut() = proxy_uri(&route, request.uri())?;
-    let authority = request
-        .uri()
+    let upstream = proxy_uri(&route, request.uri())?;
+    let authority = upstream
         .authority()
         .ok_or_else(|| Error::BadRequest("invalid proxy authority".into()))?;
     let address = authority
         .as_str()
         .parse::<SocketAddr>()
         .map_err(|_| Error::BadRequest("invalid proxy address".into()))?;
-    if request.uri().scheme_str() != Some("http") || !address.ip().is_loopback() {
+    if upstream.scheme_str() != Some("http") || !address.ip().is_loopback() {
         return Err(Error::BadRequest(
             "proxy target must be local HTTP/TCP".into(),
         ));
@@ -295,22 +237,21 @@ pub(crate) async fn proxy(
             .parse()
             .map_err(|_| Error::BadRequest("invalid proxy authority".into()))?,
     };
-    let path = request
-        .uri()
+    *request.uri_mut() = upstream
         .path_and_query()
-        .map(|path| path.as_str())
-        .unwrap_or("/")
+        .map_or("/", |path| path.as_str())
         .parse()
         .map_err(|_| Error::BadRequest("invalid upstream path".into()))?;
-    *request.uri_mut() = path;
     *request.version_mut() = Version::HTTP_11;
     request.extensions_mut().clear();
     request.headers_mut().insert(header::HOST, host);
 
-    let key = if websocket {
+    let upgrade = if websocket {
+        let offered = request.headers().clone();
+        let upload = std::mem::take(request.body_mut());
         *request.method_mut() = Method::GET;
         let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        getrandom::fill(&mut nonce).map_err(std::io::Error::other)?;
         let key = STANDARD.encode(nonce);
         let headers = request.headers_mut();
         headers.remove(header::CONTENT_LENGTH);
@@ -319,30 +260,30 @@ pub(crate) async fn proxy(
         headers.insert(header::UPGRADE, "websocket".parse().unwrap());
         headers.insert("sec-websocket-version", "13".parse().unwrap());
         headers.insert("sec-websocket-key", key.parse().unwrap());
-        Some(key)
+        Some((key, offered, upload))
     } else {
         None
     };
 
     // The configured mount prefix is safe to report locally. Never log the
     // request URI, which can contain credentials in its suffix or query.
-    let deadline = |stage: &'static str, since: Instant, limit: Duration| {
+    let handshake_timeout = |stage: &'static str, since: Instant| {
         tracing::warn!(%address, mount = route.log_path(), stage,
-            elapsed_ms = since.elapsed().as_millis(), limit_ms = limit.as_millis(),
+            elapsed_ms = since.elapsed().as_millis(), limit_ms = HANDSHAKE_TIMEOUT.as_millis(),
             status = 504, "local proxy timeout");
         Error::Deadline
     };
     let connecting = Instant::now();
     let connect = async {
         let stream = TcpStream::connect(address).await?;
-        hyper::client::conn::http1::Builder::new()
+        http1::Builder::new()
             .handshake(TokioIo::new(stream))
             .await
             .map_err(std::io::Error::other)
     };
     let (mut sender, connection) = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
         .await
-        .map_err(|_| deadline("connect", connecting, HANDSHAKE_TIMEOUT))??;
+        .map_err(|_| handshake_timeout("connect", connecting))??;
     let driver = AbortOnDropHandle::new(tokio::spawn(async move {
         if let Err(error) = connection.with_upgrades().await {
             tracing::debug!(%error, "local proxy connection ended");
@@ -351,131 +292,146 @@ pub(crate) async fn proxy(
 
     let started = Instant::now();
     let upgrade_by = started + HANDSHAKE_TIMEOUT;
-    let progress = (!websocket && !request.body().is_end_stream()).then(|| {
-        let (progress, observed) = watch::channel(started);
-        let (reject, signal) = oneshot::channel();
-        *request.body_mut() = TrackedUpload {
-            body: Some(std::mem::take(request.body_mut())),
-            progress,
-            reject: Some(signal),
-        }
-        .boxed_unsync();
-        (observed, reject)
-    });
-    let (stage, limit) = if websocket {
-        ("websocket_handshake", HANDSHAKE_TIMEOUT)
+    let (mut response, continue_upload) = if upgrade.is_some() {
+        let response = timeout_at(upgrade_by, sender.send_request(request))
+            .await
+            .map_err(|_| handshake_timeout("websocket_handshake", started))?
+            .map_err(std::io::Error::other)?;
+        (response, false)
     } else {
-        ("response_headers", RESPONSE_IDLE)
+        send_http(sender, request, address, route.log_path()).await?
     };
-    let pending = sender.send_request(request);
-    tokio::pin!(pending);
-    // Recheck the timestamp only on expiry, without waking the waiter
-    // for every frame. Keep the original request future throughout.
-    let mut expires = started + limit;
-    let mut response = loop {
-        if let Ok(result) = timeout_at(expires, &mut pending).await {
-            break result.map_err(|error| Error::Io(std::io::Error::other(error)))?;
-        }
-        if let Some((observed, _)) = &progress {
-            expires = *observed.borrow() + limit;
-        }
-        if expires <= Instant::now() {
-            if websocket {
-                return Err(deadline(stage, started, limit));
-            }
-            tracing::warn!(%address, mount = route.log_path(), stage,
-                idle_ms = (expires - limit).elapsed().as_millis(), limit_ms = limit.as_millis(),
-                status = 504, "local proxy timeout");
-            return Err(Error::Deadline);
-        }
-    };
-    let continue_upload = response.status().is_success() && progress.is_some();
     if response.status().is_client_error() || response.status().is_server_error() {
-        if let Some((_, reject)) = progress {
-            let _ = reject.send(());
-        }
         tracing::debug!(%address, mount = route.log_path(), stage = "upstream_response",
             status = response.status().as_u16(), elapsed_ms = started.elapsed().as_millis(),
             "local proxy received upstream response");
     }
-    let forward = move |inner| {
-        let mut body = ForwardBody {
-            inner,
-            driver: Some(driver),
-            continue_upload,
-        };
-        if body.is_end_stream() {
-            body.finish();
-        }
-        body.boxed_unsync()
-    };
-    if let (Some(key), Some(offered), Some(upload)) = (key, offered, upload) {
-        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-            if response.status().is_success() {
-                return Err(Error::Io(std::io::Error::other(
-                    "upstream did not upgrade WebSocket",
-                )));
-            }
-            // A rejected handshake remains an ordinary HTTP response, including its body.
-            clean_hop_headers(response.headers_mut());
-            return Ok(response.map(forward));
-        }
-        let accept = STANDARD.encode(Sha1::digest(format!(
-            "{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-        )));
-        if !header_token(response.headers(), header::CONNECTION, "upgrade")
-            || !header_token(response.headers(), header::UPGRADE, "websocket")
-            || response
-                .headers()
-                .get_all("sec-websocket-accept")
-                .iter()
-                .count()
-                != 1
-            || response
-                .headers()
-                .get("sec-websocket-accept")
-                .is_none_or(|v| v.as_bytes() != accept.as_bytes())
-        {
+    if let Some((key, offered, upload)) = upgrade {
+        if response.status().is_success() {
             return Err(Error::Io(std::io::Error::other(
-                "invalid upstream WebSocket handshake",
+                "upstream did not upgrade WebSocket",
             )));
         }
-        if let Some(protocol) = response.headers().get("sec-websocket-protocol") {
-            let protocol = protocol
-                .to_str()
-                .map_err(|e| Error::Io(std::io::Error::other(e)))?;
-            if protocol.is_empty()
-                || protocol.contains(',')
-                || response
-                    .headers()
-                    .get_all("sec-websocket-protocol")
-                    .iter()
-                    .count()
-                    != 1
-                || !offered
-                    .get_all("sec-websocket-protocol")
-                    .iter()
-                    .filter_map(|v| v.to_str().ok())
-                    .flat_map(|v| v.split(','))
-                    .any(|value| value.trim() == protocol)
-            {
-                return Err(Error::Io(std::io::Error::other(
-                    "unoffered upstream WebSocket protocol",
-                )));
-            }
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            validate_upgrade(response.headers(), &key, &offered)?;
+            let upstream = timeout_at(upgrade_by, hyper::upgrade::on(&mut response))
+                .await
+                .map_err(|_| handshake_timeout("websocket_upgrade", started))?
+                .map_err(std::io::Error::other)?;
+            clean_hop_headers(response.headers_mut());
+            response.headers_mut().remove("sec-websocket-accept");
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+            *response.status_mut() = StatusCode::OK;
+            return Ok(response.map(|_| websocket_body(upstream, upload, address)));
         }
-        let upstream = timeout_at(upgrade_by, hyper::upgrade::on(&mut response))
-            .await
-            .map_err(|_| deadline("websocket_upgrade", started, HANDSHAKE_TIMEOUT))?
-            .map_err(|e| Error::Io(std::io::Error::other(e)))?;
-        clean_hop_headers(response.headers_mut());
-        response.headers_mut().remove("sec-websocket-accept");
-        response.headers_mut().remove(header::CONTENT_LENGTH);
-        *response.status_mut() = StatusCode::OK;
-        return Ok(response.map(|_| websocket_body(upstream, upload, address)));
     }
+    // An upstream handshake rejection is also an ordinary HTTP response.
     clean_hop_headers(response.headers_mut());
-    Ok(response.map(forward))
+    Ok(response.map(|mut body| {
+        // HEAD and 204 may never be polled.
+        if body.is_end_stream() {
+            if continue_upload {
+                drop(driver.detach());
+            }
+            return Body::default();
+        }
+        // Dropping the stream aborts the driver. Only detach after a clean
+        // end, before handing off a final data frame or trailers.
+        let frames = async_stream::stream! {
+            let last = loop {
+                match body.frame().await {
+                    Some(Ok(frame)) if !body.is_end_stream() && !frame.is_trailers() => yield Ok(frame),
+                    last => break last,
+                }
+            };
+            if continue_upload && !matches!(last, Some(Err(_))) {
+                drop(driver.detach());
+            } else {
+                drop(driver);
+            }
+            if let Some(frame) = last {
+                yield frame;
+            }
+        };
+        StreamBody::new(frames).map_err(Into::into).boxed_unsync()
+    }))
+}
+
+async fn send_http(
+    mut sender: http1::SendRequest<Body>,
+    mut request: Request<Body>,
+    address: SocketAddr,
+    mount: &str,
+) -> Result<(http::Response<hyper::body::Incoming>, bool)> {
+    let mut expires = Instant::now() + RESPONSE_IDLE;
+    let tracked = (!request.body().is_end_stream()).then(|| {
+        let upload = Arc::new(Mutex::new(Upload {
+            body: Some(std::mem::take(request.body_mut())),
+            deadline: expires,
+        }));
+        *request.body_mut() = TrackedUpload(upload.clone()).boxed_unsync();
+        upload
+    });
+    let pending = sender.send_request(request);
+    tokio::pin!(pending);
+    // Recheck progress only on expiry. Never dispatch the request twice.
+    let response = loop {
+        if let Ok(result) = timeout_at(expires, &mut pending).await {
+            break result.map_err(std::io::Error::other)?;
+        }
+        if let Some(upload) = &tracked {
+            expires = upload.lock().unwrap().deadline;
+        }
+        if expires <= Instant::now() {
+            tracing::warn!(%address, mount, stage = "response_headers",
+                idle_ms = (expires - RESPONSE_IDLE).elapsed().as_millis(),
+                limit_ms = RESPONSE_IDLE.as_millis(), status = 504, "local proxy timeout");
+            return Err(Error::Deadline);
+        }
+    };
+    let status = response.status();
+    let continue_upload = status.is_success() && tracked.is_some();
+    if (status.is_client_error() || status.is_server_error())
+        && let Some(upload) = tracked
+    {
+        upload.lock().unwrap().body.take();
+    }
+    Ok((response, continue_upload))
+}
+
+fn validate_upgrade(headers: &http::HeaderMap, key: &str, offered: &http::HeaderMap) -> Result<()> {
+    let accept = STANDARD.encode(Sha1::digest(format!(
+        "{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    )));
+    if !header_token(headers, header::CONNECTION, "upgrade")
+        || !header_token(headers, header::UPGRADE, "websocket")
+        || headers.get_all("sec-websocket-accept").iter().count() != 1
+        || headers
+            .get("sec-websocket-accept")
+            .is_none_or(|v| v.as_bytes() != accept.as_bytes())
+    {
+        return Err(Error::Io(std::io::Error::other(
+            "invalid upstream WebSocket handshake",
+        )));
+    }
+    if let Some(protocol) = headers.get("sec-websocket-protocol") {
+        let protocol = protocol.to_str().map_err(std::io::Error::other)?;
+        if protocol.is_empty()
+            || protocol.contains(',')
+            || headers.get_all("sec-websocket-protocol").iter().count() != 1
+            || !offered
+                .get_all("sec-websocket-protocol")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .any(|value| value.trim() == protocol)
+        {
+            return Err(Error::Io(std::io::Error::other(
+                "unoffered upstream WebSocket protocol",
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn header_token(headers: &http::HeaderMap, name: http::HeaderName, token: &str) -> bool {
@@ -494,7 +450,7 @@ fn websocket_body(
 ) -> Body {
     static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
     let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     tracing::debug!(session, %address, "WebSocket tunnel opened");
     let mut end = scopeguard::guard("response_dropped", move |reason| {
         tracing::debug!(
@@ -527,22 +483,20 @@ fn websocket_body(
         tokio::pin!(sending);
         let mut buffer = [0u8; 16 * 1024];
         loop {
-            let event = tokio::select! {
-                result = &mut sending, if !sending.is_terminated() => result
-                    .inspect_err(|_| *end = "upload_error")
-                    .map(|_| None),
+            let count = tokio::select! {
+                result = &mut sending, if !sending.is_terminated() => match result {
+                    Ok(()) => continue,
+                    Err(error) => { *end = "upload_error"; Err(error) }
+                },
                 result = reader.read(&mut buffer) => result
-                    .inspect_err(|_| *end = "upstream_read_error")
-                    .map(Some).map_err(|e| Box::new(e) as dhttp::BoxError),
-            };
-            if let Some(count) = event? {
-                if count == 0 {
-                    *end = "upstream_eof";
-                    break;
-                }
-                tracing::trace!(session, bytes = count, "WebSocket from upstream");
-                yield Frame::data(bytes::Bytes::copy_from_slice(&buffer[..count]));
+                    .inspect_err(|_| *end = "upstream_read_error").map_err(Into::into),
+            }?;
+            if count == 0 {
+                *end = "upstream_eof";
+                break;
             }
+            tracing::trace!(session, bytes = count, "WebSocket from upstream");
+            yield Frame::data(bytes::Bytes::copy_from_slice(&buffer[..count]));
         }
     };
     StreamBody::new(stream).boxed_unsync()

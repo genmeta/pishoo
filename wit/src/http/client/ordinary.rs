@@ -1,5 +1,6 @@
 //! Blocking HTTP(S) requests for releases with explicit network addressing.
 use super::{ExchangeError, PendingBody, PendingExchange, Upload};
+use crate::http::field_names::{control, hop};
 use http::{HeaderName, HeaderValue, Uri};
 use serde::{Serialize, de::DeserializeOwned};
 use wasip2::http::types::{ErrorCode, Fields, IncomingResponse, Method, Scheme};
@@ -213,30 +214,15 @@ impl Request {
             HeaderName::from_bytes(name.as_bytes()).map_err(|_| INVALID)?;
             HeaderValue::from_bytes(value).map_err(|_| INVALID)?;
             // Reject aliases accepted by CGI-style upstreams as well.
-            match name.replace('_', "-").as_str() {
-                "host"
-                | "connection"
-                | "keep-alive"
-                | "proxy-connection"
-                | "proxy-authenticate"
-                | "proxy-authorization"
-                | "te"
-                | "trailer"
-                | "content-length"
-                | "transfer-encoding"
-                | "upgrade"
-                | "http2-settings"
-                | "expect"
-                | "if-reviewed"
-                | "pishoo-expect-subject"
-                | "pishoo-sign-request"
-                | "pishoo-as"
-                | "pishoo-operation-proof"
-                | "pishoo-verified-request"
-                | "pishoo-source-lib"
-                | "pishoo-member-history"
-                | "pishoo-stream-response" => return Err(INVALID),
-                _ => {}
+            let key = name.replace('_', "-");
+            if control(&key)
+                || hop(&key)
+                || matches!(
+                    key.as_str(),
+                    "host" | "expect" | "trailer" | "content-length"
+                )
+            {
+                return Err(INVALID);
             }
         }
         Ok(())

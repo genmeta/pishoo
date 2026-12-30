@@ -2,8 +2,6 @@
 
 pub(super) mod ordinary;
 
-use std::ops::ControlFlow;
-
 use serde::{Serialize, de::DeserializeOwned};
 use wasip2::{
     http::{outgoing_handler, types::*},
@@ -291,33 +289,38 @@ struct Upload {
     offset: usize,
 }
 
-enum UploadProgress<P> {
-    Pending(P),
-    Written,
-    Complete,
-}
-
 impl Upload {
-    fn write(&mut self) -> Result<UploadProgress<Pollable>, StreamError> {
-        if self.offset == self.bytes.len() {
-            return Ok(UploadProgress::Complete);
+    // Advance at most one chunk before checking the response again.
+    fn advance(pending: &mut Option<Self>) -> Result<Step<()>, ExchangeError> {
+        let Some(mut upload) = pending.take() else {
+            return Ok(Step::Ready(()));
+        };
+        if upload.offset == upload.bytes.len() {
+            drop(upload.stream);
+            OutgoingBody::finish(upload.body, None)?;
+            return Ok(Step::Ready(()));
         }
+        match upload.write() {
+            Ok(step) => {
+                *pending = Some(upload);
+                Ok(step)
+            }
+            // The peer may have closed its reader before the final headers arrive.
+            Err(StreamError::Closed) => Ok(Step::Ready(())),
+            Err(error) => Err(stream_error(error)),
+        }
+    }
+
+    fn write(&mut self) -> Result<Step<()>, StreamError> {
         let capacity = self.stream.check_write()?;
         if capacity == 0 {
-            return Ok(UploadProgress::Pending(self.stream.subscribe()));
+            return Ok(Step::Pending(self.stream.subscribe()));
         }
         let length = (capacity.min(16 * 1024) as usize).min(self.bytes.len() - self.offset);
         self.stream
             .write(&self.bytes[self.offset..self.offset + length])?;
         self.offset += length;
-        Ok(UploadProgress::Written)
-    }
-
-    fn finish(self) -> Result<(), ErrorCode> {
-        let Upload { stream, body, .. } = self;
-        drop(stream);
-        OutgoingBody::finish(body, None)?;
-        Ok(())
+        Ok(Step::Ready(()))
     }
 }
 
@@ -389,60 +392,20 @@ impl PendingExchange {
     }
 
     fn poll(&mut self) -> Result<Step<IncomingResponse>, ExchangeError> {
-        match poll_exchange(
-            &mut self.upload,
-            || self.response.get(),
-            || self.response.subscribe(),
-            Upload::write,
-            Upload::finish,
-        )? {
-            ControlFlow::Break(result) => {
+        loop {
+            if let Some(result) = self.response.get() {
                 let response = result
                     .map_err(|()| ExchangeError::InvalidResponse("response already consumed"))??;
-                Ok(Step::Ready(response))
+                return Ok(Step::Ready(response));
             }
-            ControlFlow::Continue(wait) => Ok(Step::Pending(wait)),
+            if self.upload.is_none() {
+                return Ok(Step::Pending(self.response.subscribe()));
+            }
+            if let Step::Pending(writable) = Upload::advance(&mut self.upload)? {
+                return Ok(Step::Pending(writable));
+            }
         }
     }
-}
-
-fn poll_exchange<U, R, P>(
-    upload: &mut Option<U>,
-    mut response: impl FnMut() -> Option<R>,
-    wait_response: impl FnOnce() -> P,
-    mut write: impl FnMut(&mut U) -> Result<UploadProgress<P>, StreamError>,
-    mut finish: impl FnMut(U) -> Result<(), ErrorCode>,
-) -> Result<ControlFlow<R, P>, ExchangeError> {
-    loop {
-        if let Some(result) = response() {
-            return Ok(ControlFlow::Break(result));
-        }
-        if upload.is_none() {
-            return Ok(ControlFlow::Continue(wait_response()));
-        }
-        if let Some(wait) = advance_upload(upload, &mut write, &mut finish)? {
-            return Ok(ControlFlow::Continue(wait));
-        }
-    }
-}
-
-// Both the header and body readers give a ready response priority. A closed
-// writer can accompany an early final response, so leave its outcome to them.
-fn advance_upload<U, P>(
-    upload: &mut Option<U>,
-    write: impl FnOnce(&mut U) -> Result<UploadProgress<P>, StreamError>,
-    finish: impl FnOnce(U) -> Result<(), ErrorCode>,
-) -> Result<Option<P>, ExchangeError> {
-    match write(upload.as_mut().unwrap()) {
-        Ok(UploadProgress::Pending(wait)) => return Ok(Some(wait)),
-        Ok(UploadProgress::Written) => {}
-        Ok(UploadProgress::Complete) => finish(upload.take().unwrap())?,
-        Err(StreamError::Closed) => {
-            upload.take();
-        }
-        Err(error) => return Err(stream_error(error)),
-    }
-    Ok(None)
 }
 
 pub struct PendingBody {
@@ -479,9 +442,7 @@ impl PendingBody {
             };
             if upload.is_none() {
                 readable.block();
-            } else if let Some(writable) =
-                advance_upload(&mut upload, Upload::write, Upload::finish)?
-            {
+            } else if let Step::Pending(writable) = Upload::advance(&mut upload)? {
                 wasip2::io::poll::poll(&[&readable, &writable]);
             }
         }

@@ -62,50 +62,62 @@ async fn blocked_wasi_upload_preserves_complete_rejections_and_reports_interrupt
         (413, false, "413:deny:body-error"),
     ] {
         let host = HostTest::new().await;
-        timeout(LIMIT, async {
-            let peer = async {
-                let mut peer = host.tls.accept(host.listener.accept().await.unwrap().0).await.unwrap();
-                let mut preface = [0; 24];
-                peer.read_exact(&mut preface).await.unwrap();
-                assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-                assert_eq!(read_frame(&mut peer).await.0, 4);
-                let mut settings = vec![];
-                append(&mut settings, 4, 0, 0, &[]);
-                append(&mut settings, 4, 1, 0, &[]);
-                peer.write_all(&settings).await.unwrap();
-                peer.flush().await.unwrap();
-                let mut n = 0;
-                while n < 65535 {
-                    let (kind, flags, id, bytes) = read_frame(&mut peer).await;
-                    match (kind, flags, id) {
-                        (4,1,0) | (1,4,1) => (),
-                        (0,0,1) => {
-                            if n == 0 { assert!(bytes.starts_with(b"first")); }
-                            n += bytes.len();
-                        }
-                        unexpected => panic!("unexpected HTTP/2 frame {unexpected:?}"),
-                    }
-                }
-                assert_eq!(n, 65535);
-                // Neither connection nor stream has any send window left.
-                let mut frames = vec![];
-                let mut headers = vec![8, 3];
-                headers.extend_from_slice(status.to_string().as_bytes());
-                append(&mut frames, 1, 4, 1, &headers);
-                append(&mut frames, 0, u8::from(complete), 1, b"deny");
-                append(&mut frames, 3, 0, 1, &[0; 4]);
-                peer.write_all(&frames).await.unwrap();
-                peer.flush().await.unwrap();
-                std::future::pending::<()>().await;
-            };
-            tokio::select! {
-                _ = peer => unreachable!(),
-                result = host.call("/network/early") => {
-                    assert_eq!(result, expected);
-                    eprintln!("WASI blocked upload, 65535 bytes, status={status}, END_STREAM={complete}: {result:?}");
-                }
-            }
-        }).await.unwrap();
+        let result = reset_after_reply(&host, "/network/early", b"first", status, complete).await;
+        assert_eq!(result, expected);
         host.released(0).await;
+    }
+}
+
+pub(super) async fn reset_after_reply(
+    host: &HostTest,
+    path: &str,
+    prefix: &[u8],
+    status: u16,
+    complete: bool,
+) -> Bytes {
+    let peer = async {
+        let mut peer = host
+            .tls
+            .accept(host.listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let mut preface = [0; 24];
+        peer.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        assert_eq!(read_frame(&mut peer).await.0, 4);
+        let mut settings = vec![];
+        append(&mut settings, 4, 0, 0, &[]);
+        append(&mut settings, 4, 1, 0, &[]);
+        peer.write_all(&settings).await.unwrap();
+        peer.flush().await.unwrap();
+        let mut n = 0;
+        while n < 65535 {
+            let (kind, flags, id, bytes) = read_frame(&mut peer).await;
+            match (kind, flags, id) {
+                (4, 1, 0) | (1, 4, 1) => (),
+                (0, 0, 1) => {
+                    if n == 0 {
+                        assert!(bytes.starts_with(prefix));
+                    }
+                    n += bytes.len();
+                }
+                unexpected => panic!("unexpected HTTP/2 frame {unexpected:?}"),
+            }
+        }
+        assert_eq!(n, 65535);
+        // Neither connection nor stream has any send window left.
+        let mut frames = vec![];
+        let mut headers = vec![8, 3];
+        headers.extend_from_slice(status.to_string().as_bytes());
+        append(&mut frames, 1, 4, 1, &headers);
+        append(&mut frames, 0, u8::from(complete), 1, b"deny");
+        append(&mut frames, 3, 0, 1, &[0; 4]);
+        peer.write_all(&frames).await.unwrap();
+        peer.flush().await.unwrap();
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        _ = peer => unreachable!(),
+        result = timeout(LIMIT, host.call(path)) => result.unwrap(),
     }
 }
