@@ -218,10 +218,22 @@ async fn serve_request<W: std::io::Write>(
     let elapsed = started.elapsed();
     let status = response.status();
     let bytes = response_bytes(&response);
-    if status.is_server_error() {
+    // Use the selected mount for both logs, including local timeouts. A
+    // Referer can carry the same path ticket even after removing its query.
+    let (path, referer) = match response.extensions().get::<crate::routes::MountLogPath>() {
+        Some(mount) => (mount.0.as_str(), None),
+        None => (path.as_str(), referer.as_deref()),
+    };
+    // Upstream errors are already attributed by the forwarding route.
+    if status.is_server_error()
+        && response
+            .extensions()
+            .get::<crate::routes::Upstream>()
+            .is_none()
+    {
         let request_line = format!(
             "\"{}\"",
-            crate::log::format_request_line(&method, &path, version)
+            crate::log::format_request_line(&method, path, version)
         );
         tracing::error!(
             server = name,
@@ -234,11 +246,11 @@ async fn serve_request<W: std::io::Write>(
     let line = crate::log::format_access_line(&crate::log::AccessEntry {
         peer: peer.as_deref(),
         method: &method,
-        path: &path,
+        path,
         version,
         status,
         bytes,
-        referer: referer.as_deref(),
+        referer,
         user_agent: user_agent.as_deref(),
         elapsed,
     });

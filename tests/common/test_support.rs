@@ -7,6 +7,18 @@ pub(crate) mod identity;
 pub(crate) const SELECT_VERSION: &str = "accept-version";
 pub(crate) const EXECUTED_VERSION: &str = "version";
 
+/// Capture only the events in the caller's scoped subscriber, using the real log format.
+pub(crate) fn diagnostics(
+    path: &std::path::Path,
+) -> impl tracing::Subscriber + Send + Sync + 'static {
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .event_format(crate::log::NginxErrorFormat)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(std::sync::Mutex::new(std::fs::File::create(path).unwrap()))
+        .finish()
+}
+
 /// Open daccess against a temporary test identity database.
 pub(crate) async fn access(
     uri: &str,

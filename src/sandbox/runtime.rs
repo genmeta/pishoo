@@ -455,7 +455,8 @@ impl Lib {
             migrate_profile_database(&data, &database)?;
         }
         let mut builder = WasiCtx::builder();
-        if !host_db && !host_fs {
+        let db_preopened = !host_db && !host_fs;
+        if db_preopened {
             builder
                 .preopened_dir(&data, "/db", wasmtime_wasi::FsPerms::ReadWrite)
                 .map_err(Error::Guest)?;
@@ -469,6 +470,13 @@ impl Lib {
         } else {
             None
         };
+        tracing::debug!(
+            stage = "lib_storage",
+            package = super::package_name(&id),
+            version = %openapi.info.version,
+            host_db, host_fs, db_preopened,
+            "Lib storage capabilities"
+        );
         Ok(Self {
             groups: crate::routes::release_groups(&id, &openapi),
             id,

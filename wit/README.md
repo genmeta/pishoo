@@ -4,9 +4,62 @@ The SDK provides guest bindings for the `guest` world in `pishoo:host@1.0.0`.
 Build components for `wasm32-wasip2` and export the standard WASI HTTP incoming
 handler for HTTP services.
 
-For ordinary HTTPS, see [写一个能发 HTTP 请求的 Pishoo Lib](../docs/wasi-http-lib.md).
-The example uses standard WASI bindings on a temporary identity and sends
-a real HTTPS request to the declared domain www.baidu.com.
+## Ordinary HTTP and HTTPS
+
+Use `http::get`, `http::post` or `http::request(method, url)` only with
+explicit WAZ v2 network addressing. Before sending credentials, check that
+`jade build --json` reports `result.addressing.mode` as `explicit` and that
+the deployed version declares the exact origin in `network.domains`.
+An empty list denies ordinary HTTP. Omitting the declaration retains legacy
+addressing, which can interpret an HTTPS hostname as a DHttp identity.
+When Jade builds Rust sources with this SDK, it passes the selected
+addressing mode to Cargo. A known legacy build returns `HttpErrorKind::Denied`
+for ordinary URLs before dispatch. DHttp requests remain available. This
+build-time check cannot inspect the running release. Older builders,
+standalone Cargo builds and prebuilt components still require explicit
+verification of the final WAZ.
+
+For a controlled loopback example, declare `http://127.0.0.1:18084` in
+`network.domains`. The application supplies authentication as appropriate.
+
+```rust,no_run
+use pishoo_sdk::http;
+use serde_json::Value;
+
+fn exchange(input: &Value) -> Result<(u16, Option<Value>), http::HttpError> {
+    let response = http::post("http://127.0.0.1:18084/session-exchange")?
+        .json(input)?
+        .send()?;
+    let status = response.status();
+    if status != 200 {
+        return Ok((status, None));
+    }
+    Ok((status, Some(response.json(64 * 1024)?)))
+}
+```
+
+Use `.header(name, value)` for application headers and `.body(bytes)` for
+raw bytes. Set the body once. The SDK sets Content-Length from the encoded
+bytes so the host can reject oversized requests before connecting.
+Check `status()` and `headers()` before consuming
+the response with `bytes(limit)` or `json(limit)`. Both reject oversized bodies.
+`HttpError::kind()` distinguishes transport, TLS, timeout, permission, size
+and format failures. `HttpError::status()` preserves a received status on
+read or decode failure. Reading an early success response can continue the
+upload. Reading an early refusal stops producing request data while keeping
+the response readable. Requests use host limits without automatic redirects
+or retries. For direct streaming access see the
+[WASI HTTP example](../docs/wasi-http-lib.md).
+
+## Private storage
+
+The host preopens the Lib's private volume at `/db` only when the final
+component imports neither `pishoo:host/db` nor `pishoo:host/fs`. Transitive
+imports count. Identity and HTTP alone leave the directory available. A
+different version may lose path access while its data remains intact.
+See the [import table and bounded configuration reader](../docs/lib-storage.md).
+
+## Identity and host services
 
 - `identity::current()` returns one host-verified invocation context. Direct
   callers, delegates, local services and anonymous requests have distinct
@@ -32,8 +85,7 @@ a real HTTPS request to the declared domain www.baidu.com.
   Ordinary TCP ports remain limited to 1–65535. Some hosts, including those
   using 49.0.4, reject larger sequences in `set_authority`. Never retry
   without the sequence.
-  Use standard WASI HTTP bindings for ordinary URLs on hosts and packages
-  that support them. The SDK's TLS subject mismatch mapping is DHttp-specific.
+  The SDK's TLS subject mismatch mapping is DHttp-specific.
 
 ```rust,no_run
 use pishoo_sdk::{db::{self, MigrationPlan}, identity};

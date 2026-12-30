@@ -183,3 +183,91 @@ async fn server_errors_and_access_log_write_failures_are_tracing_errors() {
     assert!(errors.contains("cannot write access.log"));
     assert_eq!(errors.matches("server: alice").count(), 2);
 }
+
+#[tokio::test]
+async fn forwarded_504_is_access_logged_without_a_second_host_failure() {
+    use tracing::instrument::WithSubscriber;
+    let dir = tempfile::tempdir().unwrap();
+    let error_log = dir.path().join("error.log");
+    let access_log = std::sync::Mutex::new(Vec::new());
+    let app = Router::new().fallback(|| async {
+        http::Response::builder()
+            .status(504)
+            .extension(crate::routes::Upstream)
+            .body(AxumBody::from("upstream response"))
+            .unwrap()
+    });
+    let request = Request::get("/query?token=secret-test")
+        .body(Body::default())
+        .unwrap();
+    let response = serve_request(app, request, "alice", &access_log)
+        .with_subscriber(crate::test_support::diagnostics(&error_log))
+        .await;
+    assert_eq!(response.status(), 504);
+    let access = String::from_utf8(access_log.into_inner().unwrap()).unwrap();
+    assert!(access.contains(" 504 ") && !access.contains("secret-test"));
+    let errors = std::fs::read_to_string(error_log).unwrap();
+    assert!(!errors.contains("request failed") && !errors.contains("secret-test"));
+}
+
+#[tokio::test]
+async fn mount_logs_use_only_the_matched_prefix_even_for_a_local_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tracing::instrument::WithSubscriber;
+    let dir = tempfile::tempdir().unwrap();
+    for (location, expected, upstream) in [
+        ("/query/", "/query/", false),
+        ("/query/", "/query/", true),
+        ("= /query/secret-path", "/[exact]", true),
+    ] {
+        let log = dir.path().join("trace.log");
+        let access = std::sync::Mutex::new(Vec::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let route = ProxyLocation {
+            location: location.into(),
+            proxy_pass: format!("http://{addr}")
+                .parse::<http::Uri>()
+                .unwrap()
+                .into_parts(),
+        };
+        let app = Router::new().fallback(move |request: Request<AxumBody>| {
+            crate::routes::proxy_pass(vec![route.clone()], request)
+        });
+        let request = Request::get("/query/secret-path?ticket=secret-query")
+            .header("authorization", "Bearer secret-header")
+            .header("referer", "https://example.org/query/secret-referer")
+            .body(Body::default())
+            .unwrap();
+        let peer = async {
+            let mut sock = listener.accept().await.unwrap().0;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(sock.read_u8().await.unwrap());
+            }
+            assert!(String::from_utf8(head).unwrap().contains("secret-query"));
+            if upstream {
+                sock.write_all(b"HTTP/1.1 504 Timeout\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(std::time::Duration::from_secs(301)).await;
+                tokio::time::resume();
+                assert_eq!(sock.read(&mut [0]).await.unwrap(), 0);
+            }
+        };
+        let (response, ()) = tokio::join!(
+            serve_request(app, request, "alice", &access)
+                .with_subscriber(crate::test_support::diagnostics(&log)),
+            peer
+        );
+        assert_eq!(response.status(), 504);
+        let access = String::from_utf8(access.into_inner().unwrap()).unwrap();
+        let errors = std::fs::read_to_string(log).unwrap();
+        assert!(access.contains(&format!("GET {expected} HTTP/1.1")));
+        assert!(errors.contains(&format!("mount: {expected}")));
+        assert!(!errors.contains("secret-") && !access.contains("secret-"));
+        assert_eq!(errors.contains("request failed"), !upstream);
+    }
+}

@@ -51,6 +51,7 @@ async fn rotation_accepts_loopback_and_private_addresses_and_retires_the_old_pee
         &Method::POST,
         &"/request".parse().unwrap(),
         &["api.invalid".into()],
+        |_| {},
     )
     .unwrap();
     let actual = "1.1.1.1:443".parse().unwrap();

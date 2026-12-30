@@ -42,6 +42,8 @@ sh tests/scripts/try-wasi-http.sh ../http-demo
 | [wasm/openapi.json](../tests/fixtures/lib-http-demo/wasm/openapi.json) | 对调用者公开的接口。填写相对路径 `/fetch`，普通包由宿主加上 `/http-demo` 前缀 |
 | [wasm/src/lib.rs](../tests/fixtures/lib-http-demo/wasm/src/lib.rs) | 处理入站请求，构造出站请求，读取并转换上游响应 |
 
+如果服务地址来自本地文件，先检查[私有卷导入表和配置读取示例](lib-storage.md)。读取配置与授权出站相互独立。
+
 ### 声明要访问的域名
 
 下面是示例 `jade.toml` 的关键字段。改已有项目时合并进原来的表，保留其他必填字段。换服务时，清单中的域名与代码发起请求时的主机名要一致。
@@ -105,11 +107,11 @@ request.set_path_with_query(Some("/"))
 cargo build --locked --manifest-path wasm/Cargo.toml --release --target wasm32-wasip2
 ```
 
-产物通常是 `wasm/target/wasm32-wasip2/release/http_demo.wasm`。它还需要打包步骤才能部署。示例采用 `wasm/openapi.json`，其 `info.version` 必须等于包版本。用 Jade 0.1.6 执行 `jade create my-service --template api` 时，模板会生成 `pishoo = ">=0.9.5"` 和空的 `domains`，按需填写目标即可。可保留模板的 `jade:routes` 并更新路由，或者删掉该段改用这个 JSON 文件。两种来源只能选一个。
+产物通常是 `wasm/target/wasm32-wasip2/release/http_demo.wasm`。它还需要打包步骤才能部署。示例采用 `wasm/openapi.json`，其 `info.version` 必须等于包版本。用 Jade 0.1.6 执行 `jade create my-service --template api` 时，模板会生成 `pishoo = ">=0.9.5"` 和空的 `domains`，按需填写目标即可。旧项目迁移前先核对手写的 DHttp 短名。可保留模板的 `jade:routes` 并更新路由，或者删掉该段改用这个 JSON 文件。两种来源只能选一个。
 
 ## 3. 核对结果
 
-在自己的 Jade 项目里执行 `jade build --json`，核对 `result.addressing.domains`。使用已在 Pishoo 上监听的开发身份执行 `jade deploy`。如果从教学副本开始，先把示例作者 `alice` 改成自己的开发身份，并为自己的应用选用唯一包名。修改后的项目直接使用 Jade，教学脚本只接受原来的固定示例。
+在自己的 Jade 项目里执行 `jade build --json`，确认 `result.addressing.mode` 为 `"explicit"`，再核对 `result.addressing.domains`。使用已在 Pishoo 上监听的开发身份执行 `jade deploy`。如果从教学副本开始，先把示例作者 `alice` 改成自己的开发身份，并为自己的应用选用唯一包名。修改后的项目直接使用 Jade，教学脚本只接受原来的固定示例。
 
 在 Workspace 的已安装包详情里查看对应版本的声明域名。实际部署前还要核对运行中的宿主版本和安装回执中的包身份、版本、`package_sha256`。已有兼容的未签名开发 WAZ 时，参照[开发部署说明](jade-deploy.md)使用 `jade deploy --path`。上面的脚本只在临时身份中运行。
 
@@ -120,3 +122,17 @@ cargo build --locked --manifest-path wasm/Cargo.toml --release --target wasm32-w
 | `502 dns_error` 或 `502 ip_prohibited` | 检查宿主版本、宿主所在网络的 DNS 和解析结果是否符合[地址规则](../WAZ.md#network-declaration-pishoo-095-and-later) |
 | `502 tls_error` 或 `502 transport_error` | 检查证书链、系统信任根和直连能力。宿主进程需移除 `SSL_CERT_FILE` 和 `SSL_CERT_DIR` 两个覆盖变量 |
 | `502 upstream=200 body_too_large` | 上游正文超过示例的 2 MiB 上限 |
+
+## 4. 根据本机日志区分 403 和 504
+
+用 `RUST_LOG=warn,pishoo::sandbox=debug,pishoo::routes::access=debug,pishoo::routes::proxy=debug` 启动测试宿主。核对目标身份的实际包和版本，按 `stage` 排查。含上游地址的日志只供本机使用。
+
+| 日志 | 含义与下一步 |
+|---|---|
+| `inbound_acl` | 入站 ACL 已拒绝，先核对访客、操作和有效规则。等待审批的 202 仍在处理中 |
+| `egress_policy` | `origin_not_declared` 表示所选版本没有声明目标来源。遇到 `control_header_denied` 检查控制头，遇到 `release_check_failed` 核对版本登记。仅凭 SDK 的通用拒绝不能推断缺少域名 |
+| `egress_response` | Lib 已取得上游响应。403 应检查业务认证和权限 |
+| `connect`、`response_headers`、`websocket_handshake` 或 `websocket_upgrade` | 挂载代理自身超时。普通 HTTP 的 `idle_ms` 从派发或最近一次有效上传进展算起 |
+| `upstream_response` | 挂载上游自己返回了错误状态。即使是 504 也应查看上游处理结果 |
+
+写操作没有收到响应时，执行结果仍未确认。不要自动重放请求或扩大权限。

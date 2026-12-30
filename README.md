@@ -204,18 +204,20 @@ Database SQL stays with its owning module: related runtime statements use named 
 
 Listening is stored in `<identity>/.volume/sys/database` as the `setting` key `listen`; an absent key keeps the identity stopped across discovery and restarts. `genmeta listen --id NAME internal` opts in, `all` selects both internal and external scopes, and `genmeta listen --id NAME off` deletes the key after confirmation. Proxy rows use `proxy_location`. Legacy `db/config.db` is preserved but ignored. Valid v3 settings are retained.
 
-For ordinary HTTP mounts, Pishoo waits up to 30 seconds from the start of
-request forwarding until the upstream returns response headers. This includes
-upload time before the headers arrive. For slow handlers or large uploads,
-set `PISHOO_PROXY_RESPONSE_HEADER_TIMEOUT_SECS=120` in the service environment
-and restart Pishoo. The setting applies to all mounts in the process. It takes
-a positive whole number of seconds (1 to 4294967295). Invalid values stop
-startup. Expiry returns 504. Once headers arrive, this timer no longer runs.
+Local mounts allow 30 seconds for TCP connection and HTTP setup together.
+For ordinary HTTP, a 300-second idle timer starts at dispatch. Each nonempty
+request body chunk consumed by the HTTP sender restarts the timer. Empty
+frames, the end of the upload, trailers and informational responses leave
+the deadline unchanged. A continuous upload can take longer than 300 seconds.
+The timer stops at the final response headers. Response bodies stream without
+a total time limit. A successful response can finish while an upload continues.
+An early rejection stops the upload and preserves the upstream response.
+Proxy timeouts return 504. The proxy never retries a write.
 
 Local proxies support HTTP/3 WebSocket extended CONNECT (`:protocol=websocket`,
 version 13). Pishoo translates the upstream HTTP/1.1 upgrade into an H3 200.
-TCP connection, HTTP handshake and WebSocket handshake stages each retain
-their own 30-second limit. An established tunnel has no such timer. Pishoo
+The upstream upgrade request and handoff share a separate 30-second
+deadline. An established tunnel has no proxy idle timer. Pishoo
 forwards frames, including Ping and Pong, unchanged in both directions.
 For disconnects, set `RUST_LOG=warn,pishoo::routes::proxy=debug` and restart.
 The global `log/error.log` records a session number, the loopback address,
@@ -327,7 +329,7 @@ Per-identity loading, configuration and listener failures are logged.
 The next reconciliation can retry the affected identity while healthy
 identities continue serving.
 
-The `pishoo` executable appends Nginx-style runtime diagnostics (`YYYY/MM/DD HH:MM:SS.mmm [level] pid#tid: target: message, key: value`) to `<identity-home>/log/error.log` and also writes them to stderr. Linux root uses `/etc/dhttp/log/error.log` by default. This process-wide log includes shared network diagnostics and identity failures. The default level is `warn`; set `RUST_LOG=debug` for more detail in the same file. New log directories and files use permissions 0700 and 0600 on Unix. Failure to open the log stops startup with a stderr diagnostic. Each listening identity appends Nginx-combined style request records (`<peer|-> - [<time>] "<method> <path> <version>" <status> <bytes|-> "<referer|->" "<user-agent|->" <request_time>`) to its own `log/access.log`, recording the verified DHTTP peer identity (or `-` when anonymous) instead of a client IP. Both `error.log` and `access.log` rotate automatically at 10 MiB, keeping up to 5 historical files (`*.1`..`*.5`). Access records are written when response headers are ready, independently of `RUST_LOG`; request bodies and query strings (including `Referer` queries) are not logged. HTTP 5xx responses and access-log write failures also produce diagnostics in the global `error.log`. Failure to open an identity’s access log fails its listener setup. Per-identity `log/cert.log` remains the certificate-operation history written by gmutils.
+The `pishoo` executable appends Nginx-style runtime diagnostics (`YYYY/MM/DD HH:MM:SS.mmm [level] pid#tid: target: message, key: value`) to `<identity-home>/log/error.log` and also writes them to stderr. Linux root uses `/etc/dhttp/log/error.log` by default. This process-wide log includes shared network diagnostics and identity failures. The default level is `warn`; set `RUST_LOG=debug` for more detail in the same file. New log directories and files use permissions 0700 and 0600 on Unix. Failure to open the log stops startup with a stderr diagnostic. Each listening identity appends Nginx-combined style request records (`<peer|-> - [<time>] "<method> <path> <version>" <status> <bytes|-> "<referer|->" "<user-agent|->" <request_time>`) to its own `log/access.log`, recording the verified DHTTP peer identity (or `-` when anonymous) instead of a client IP. Both `error.log` and `access.log` rotate automatically at 10 MiB, keeping up to 5 historical files (`*.1`..`*.5`). Access records are written when response headers are ready, independently of `RUST_LOG`; request bodies and query strings (including `Referer` queries) are not logged. For matched mounts, both logs use the configured prefix or `/[exact]` for an exact match. The access log omits the Referer for these requests. Host-generated 5xx responses and access-log write failures also produce diagnostics in the global `error.log`. See [HTTP diagnostics](docs/wasi-http-lib.md) for upstream errors. Failure to open an identity’s access log fails its listener setup. Per-identity `log/cert.log` remains the certificate-operation history written by gmutils.
 
 For an interactive Echo over QUIC, use an already running Pishoo endpoint and a configured local DHTTP identity:
 

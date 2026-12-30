@@ -33,6 +33,12 @@ jobs:
         # Limit test parallelism to 1 thread to avoid resource contention
         # GitHub runners have limited cores (ubuntu/windows=2, macos=3)
         run: cargo test --locked --workspace --verbose -- --test-threads=1
+      - name: Exercise the local HTTP SDK in a real WASI component
+        run: |
+          rustup target add wasm32-wasip2
+          JADE_NETWORK_ADDRESSING=legacy cargo test --locked --manifest-path wit/Cargo.toml --lib legacy_jade_build -- --ignored
+          JADE_NETWORK_ADDRESSING=explicit cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/lib-http-probe/Cargo.toml
+          cargo test --locked --lib transport::wasi::sdk -- --ignored --test-threads=1
       - name: Verify root ownership repair in isolated fixtures
         shell: bash
         run: |

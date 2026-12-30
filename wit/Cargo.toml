@@ -13,6 +13,7 @@ include = ["/src/", "/tests/", "/pishoo.wit", "/deps/", "/README.md", "/Cargo.lo
 path = "src/pishoo_sdk.rs"
 
 [dependencies]
+http = "1"
 serde = "1"
 serde_json = "1"
 wasip2 = "=1.0.4"

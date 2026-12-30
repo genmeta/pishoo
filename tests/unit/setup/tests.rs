@@ -6,21 +6,6 @@ use rusqlite::Connection;
 use super::*;
 use crate::identity::IdentityProfile;
 
-#[test]
-fn proxy_response_timeout_defaults_only_when_absent() {
-    assert_eq!(
-        parse_proxy_response_timeout(None),
-        Some(Duration::from_secs(30))
-    );
-    assert_eq!(
-        parse_proxy_response_timeout(Some("120".as_ref())),
-        Some(Duration::from_secs(120))
-    );
-    for invalid in ["", "0", "-1", "1.5", "30s", "4294967296"] {
-        assert_eq!(parse_proxy_response_timeout(Some(invalid.as_ref())), None);
-    }
-}
-
 fn profile(root: &Path) -> IdentityProfile {
     let profile = IdentityProfile::try_from(root.join("alice")).unwrap();
     std::fs::create_dir_all(profile.join(".volume/sys")).unwrap();

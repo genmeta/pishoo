@@ -62,6 +62,19 @@ impl Source {
         }))
     }
 
+    pub(super) fn rejection(&self, origin: &str, reason: &'static str) {
+        tracing::debug!(
+            stage = "egress_policy",
+            identity = self.profile.name(),
+            package = self.package,
+            version = self.version,
+            channel = self.channel,
+            origin,
+            reason,
+            "ordinary HTTP request denied"
+        );
+    }
+
     pub(super) fn prepare(
         self: &Arc<Self>,
         subject: &str,
@@ -75,7 +88,10 @@ impl Source {
         if self.retired.is_cancelled() || !digest(subject) {
             return Err(HttpError::HttpRequestDenied);
         }
-        let checked = Checked::new(origin.clone(), method, resource, domains)?;
+        // Only the declaration check knows whether this exact origin is absent.
+        let checked = Checked::new(origin.clone(), method, resource, domains, |origin| {
+            self.rejection(origin, "origin_not_declared");
+        })?;
         Ok(Destination {
             source: self.clone(),
             subject: subject.to_owned(),
@@ -122,7 +138,11 @@ impl Destination {
         })
         .await
         .map_err(|_| HttpError::HttpRequestDenied)?
-        .map_err(|_| HttpError::HttpRequestDenied)
+        .map_err(|_| {
+            self.source
+                .rejection(self.checked.declaration(), "release_check_failed");
+            HttpError::HttpRequestDenied
+        })
     }
 
     pub fn before_lookup(&self) -> impl Future<Output = HttpResult<Registration>> {

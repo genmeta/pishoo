@@ -31,12 +31,22 @@ impl HostTest {
     }
 
     async fn with(alpn: &[u8], configure: impl FnOnce(&mut Limits)) -> Self {
+        Self::with_probe(alpn, configure, PROBE, Some(HOST), HOST).await
+    }
+
+    async fn with_probe(
+        alpn: &[u8],
+        configure: impl FnOnce(&mut Limits),
+        probe: &[u8],
+        declaration: Option<&str>,
+        cert_name: &str,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let profile = IdentityProfile::try_from(dir.path().join("alice")).unwrap();
         initialize_config(&profile).unwrap();
         let db = database(&profile);
-        let bytes = execution::component(PROBE);
+        let bytes = execution::component(probe);
         let digest = crate::sandbox::runtime::component_digest(&bytes);
         std::fs::create_dir(profile.join("lib")).unwrap();
         std::fs::write(profile.join("lib/test.wasm.1.0.0"), bytes).unwrap();
@@ -45,8 +55,15 @@ impl HostTest {
               VALUES('test','alice.dhttp.net','{PUBLISHER}',1,'1.0.0');
             INSERT INTO package_release(name,version,has_lib,has_app,installed_at,updated_at,network_version,package_sha256,component_sha256,signer_fp,meta_json)
               VALUES('test','1.0.0',1,0,1,1,1,'{BUILD}','{digest}','{OWNER}','{{"pishoo_version":">=0.9.5"}}');
-            INSERT INTO package_network_domain VALUES('test','1.0.0','{HOST}');
-            COMMIT;"#)).unwrap();
+            "#)).unwrap();
+        if let Some(domain) = declaration {
+            db.execute(
+                "INSERT INTO package_network_domain VALUES('test','1.0.0',?1)",
+                [domain],
+            )
+            .unwrap();
+        }
+        db.execute_batch("COMMIT;").unwrap();
         let mut runtime = WasmRuntime::new().unwrap();
         runtime.test_limits().max_concurrent = 1;
         configure(runtime.test_limits());
@@ -57,7 +74,7 @@ impl HostTest {
             "{:?}",
             sandbox.load_errors(ID, "1.0.0")
         );
-        let tls = tls(&sandbox.runtime.network, &listener, HOST, alpn);
+        let tls = tls(&sandbox.runtime.network, &listener, cert_name, alpn);
         Self {
             _dir: dir,
             profile,
@@ -157,6 +174,9 @@ impl HostTest {
         });
     }
 }
+
+#[path = "wasi/sdk.rs"]
+mod sdk;
 
 #[path = "wasi/streams.rs"]
 mod streams;

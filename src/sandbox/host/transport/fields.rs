@@ -78,7 +78,15 @@ pub(super) fn validate_request(
     {
         return Err(Denied);
     }
-    let framing = framing(req)?;
+    let framing = framing(req).inspect_err(|error| {
+        // Framing only returns Denied for a reserved control field. Never
+        // include field names or values from the untrusted guest.
+        if matches!(error, Denied) {
+            destination
+                .source
+                .rejection(checked.declaration(), "control_header_denied");
+        }
+    })?;
     *req.uri_mut() = checked.uri().clone();
     let exchange = req
         .extensions_mut()

@@ -1,3 +1,4 @@
+pub use client::ordinary::{HttpError, HttpErrorKind, Request, Response, get, post, request};
 pub use response::{ApiError, sse_event};
 pub use router::ParsedPath;
 

@@ -1,27 +1,151 @@
 use std::{
     net::SocketAddr,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::{FutureExt, future::FusedFuture};
 use http::{HeaderValue, Method, Request, StatusCode, Version, header};
-use http_body::Frame;
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::{BodyExt, StreamBody};
 use hyper_util::rt::TokioIo;
 use sha1::{Digest, Sha1};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    sync::{oneshot, watch},
+    time::{Instant, timeout_at},
 };
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::{Body, Error, Result, setup::ProxyLocation};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const RESPONSE_IDLE: Duration = Duration::from_secs(300);
+
+// Hyper owns the request body. The header waiter only observes progress
+// and can signal a final refusal, without locking the body across polls.
+struct TrackedUpload {
+    body: Option<Body>,
+    progress: watch::Sender<Instant>,
+    reject: Option<oneshot::Receiver<()>>,
+}
+
+impl HttpBody for TrackedUpload {
+    type Data = bytes::Bytes;
+    type Error = dhttp::BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(reject) = &mut self.reject
+            && let Poll::Ready(result) = Pin::new(reject).poll(cx)
+        {
+            self.reject = None;
+            if result.is_ok() {
+                self.body.take();
+            }
+        }
+        let Some(body) = self.body.as_mut() else {
+            // Faking EOF on an incomplete fixed-length request truncates
+            // the rejection. Its response owns the driver until EOF/drop.
+            return Poll::Pending;
+        };
+        let next = Pin::new(body).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &next
+            && frame.data_ref().is_some_and(|data| !data.is_empty())
+            && self.reject.is_some()
+        {
+            let now = Instant::now();
+            if now < *self.progress.borrow() + RESPONSE_IDLE {
+                self.progress.send_replace(now);
+            }
+        }
+        next
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.as_ref().is_some_and(HttpBody::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body
+            .as_ref()
+            .map(HttpBody::size_hint)
+            .unwrap_or_default()
+    }
+}
+
+// A clean response EOF and a downstream cancellation are different events.
+// Only an early success may leave a live upload after the response ends.
+struct ForwardBody {
+    inner: hyper::body::Incoming,
+    driver: Option<AbortOnDropHandle<()>>,
+    continue_upload: bool,
+}
+
+impl ForwardBody {
+    fn finish(&mut self) {
+        if let Some(driver) = self.driver.take()
+            && self.continue_upload
+        {
+            // The one-shot connection exits on upload EOF, disconnect or error.
+            drop(driver.detach());
+        }
+    }
+}
+
+impl HttpBody for ForwardBody {
+    type Data = bytes::Bytes;
+    type Error = dhttp::BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        let next = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        match next {
+            Some(Err(error)) => {
+                self.driver.take();
+                Poll::Ready(Some(Err(Box::new(error))))
+            }
+            frame => {
+                if frame.is_none()
+                    || self.inner.is_end_stream()
+                    || matches!(&frame, Some(Ok(frame)) if frame.is_trailers())
+                {
+                    self.finish();
+                }
+                Poll::Ready(frame.map(|item| item.map_err(Into::into)))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl ProxyLocation {
+    pub(super) fn log_path(&self) -> &str {
+        // An exact match would otherwise record the entire request path.
+        if self.location.starts_with("= ") {
+            "/[exact]"
+        } else {
+            &self.location
+        }
+    }
+}
 
 struct ExternalAuthority {
     host: HeaderValue,
@@ -128,15 +252,7 @@ fn prepare_proxy_headers(request: &mut Request<Body>) -> Result<Option<HeaderVal
 
 pub(crate) async fn proxy(
     route: ProxyLocation,
-    request: Request<Body>,
-) -> Result<http::Response<Body>> {
-    proxy_with_timeout(route, request, crate::setup::proxy_response_timeout()?).await
-}
-
-pub(super) async fn proxy_with_timeout(
-    route: ProxyLocation,
     mut request: Request<Body>,
-    response_timeout: Duration,
 ) -> Result<http::Response<Body>> {
     // h3x carries the validated :protocol pseudo-header in this native extension.
     let websocket = request.method() == Method::CONNECT
@@ -208,36 +324,91 @@ pub(super) async fn proxy_with_timeout(
         None
     };
 
-    let deadline = |stage: &'static str, limit: Duration| {
-        tracing::warn!(%address, stage, seconds = limit.as_secs(), "local proxy timeout");
+    // The configured mount prefix is safe to report locally. Never log the
+    // request URI, which can contain credentials in its suffix or query.
+    let deadline = |stage: &'static str, since: Instant, limit: Duration| {
+        tracing::warn!(%address, mount = route.log_path(), stage,
+            elapsed_ms = since.elapsed().as_millis(), limit_ms = limit.as_millis(),
+            status = 504, "local proxy timeout");
         Error::Deadline
     };
-    let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(address))
+    let connecting = Instant::now();
+    let connect = async {
+        let stream = TcpStream::connect(address).await?;
+        hyper::client::conn::http1::Builder::new()
+            .handshake(TokioIo::new(stream))
+            .await
+            .map_err(std::io::Error::other)
+    };
+    let (mut sender, connection) = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
         .await
-        .map_err(|_| deadline("connect", HANDSHAKE_TIMEOUT))??;
-    let (mut sender, connection) = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        hyper::client::conn::http1::Builder::new().handshake(TokioIo::new(stream)),
-    )
-    .await
-    .map_err(|_| deadline("http_handshake", HANDSHAKE_TIMEOUT))?
-    .map_err(|error| Error::Io(std::io::Error::other(error)))?;
-    tokio::spawn(async move {
+        .map_err(|_| deadline("connect", connecting, HANDSHAKE_TIMEOUT))??;
+    let driver = AbortOnDropHandle::new(tokio::spawn(async move {
         if let Err(error) = connection.with_upgrades().await {
             tracing::debug!(%error, "local proxy connection ended");
         }
+    }));
+
+    let started = Instant::now();
+    let upgrade_by = started + HANDSHAKE_TIMEOUT;
+    let progress = (!websocket && !request.body().is_end_stream()).then(|| {
+        let (progress, observed) = watch::channel(started);
+        let (reject, signal) = oneshot::channel();
+        *request.body_mut() = TrackedUpload {
+            body: Some(std::mem::take(request.body_mut())),
+            progress,
+            reject: Some(signal),
+        }
+        .boxed_unsync();
+        (observed, reject)
     });
-    // send_request includes upload time until the upstream returns headers.
-    // A WebSocket's CONNECT body carries tunnel bytes only after the upgrade.
     let (stage, limit) = if websocket {
         ("websocket_handshake", HANDSHAKE_TIMEOUT)
     } else {
-        ("response_headers", response_timeout)
+        ("response_headers", RESPONSE_IDLE)
     };
-    let mut response = tokio::time::timeout(limit, sender.send_request(request))
-        .await
-        .map_err(|_| deadline(stage, limit))?
-        .map_err(|error| Error::Io(std::io::Error::other(error)))?;
+    let pending = sender.send_request(request);
+    tokio::pin!(pending);
+    // Recheck the timestamp only on expiry, without waking the waiter
+    // for every frame. Keep the original request future throughout.
+    let mut expires = started + limit;
+    let mut response = loop {
+        if let Ok(result) = timeout_at(expires, &mut pending).await {
+            break result.map_err(|error| Error::Io(std::io::Error::other(error)))?;
+        }
+        if let Some((observed, _)) = &progress {
+            expires = *observed.borrow() + limit;
+        }
+        if expires <= Instant::now() {
+            if websocket {
+                return Err(deadline(stage, started, limit));
+            }
+            tracing::warn!(%address, mount = route.log_path(), stage,
+                idle_ms = (expires - limit).elapsed().as_millis(), limit_ms = limit.as_millis(),
+                status = 504, "local proxy timeout");
+            return Err(Error::Deadline);
+        }
+    };
+    let continue_upload = response.status().is_success() && progress.is_some();
+    if response.status().is_client_error() || response.status().is_server_error() {
+        if let Some((_, reject)) = progress {
+            let _ = reject.send(());
+        }
+        tracing::debug!(%address, mount = route.log_path(), stage = "upstream_response",
+            status = response.status().as_u16(), elapsed_ms = started.elapsed().as_millis(),
+            "local proxy received upstream response");
+    }
+    let forward = move |inner| {
+        let mut body = ForwardBody {
+            inner,
+            driver: Some(driver),
+            continue_upload,
+        };
+        if body.is_end_stream() {
+            body.finish();
+        }
+        body.boxed_unsync()
+    };
     if let (Some(key), Some(offered), Some(upload)) = (key, offered, upload) {
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
             if response.status().is_success() {
@@ -247,10 +418,7 @@ pub(super) async fn proxy_with_timeout(
             }
             // A rejected handshake remains an ordinary HTTP response, including its body.
             clean_hop_headers(response.headers_mut());
-            return Ok(response.map(|body| {
-                body.map_err(|e| Box::new(e) as dhttp::BoxError)
-                    .boxed_unsync()
-            }));
+            return Ok(response.map(forward));
         }
         let accept = STANDARD.encode(Sha1::digest(format!(
             "{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -296,9 +464,9 @@ pub(super) async fn proxy_with_timeout(
                 )));
             }
         }
-        let upstream = tokio::time::timeout(HANDSHAKE_TIMEOUT, hyper::upgrade::on(&mut response))
+        let upstream = timeout_at(upgrade_by, hyper::upgrade::on(&mut response))
             .await
-            .map_err(|_| deadline("websocket_upgrade", HANDSHAKE_TIMEOUT))?
+            .map_err(|_| deadline("websocket_upgrade", started, HANDSHAKE_TIMEOUT))?
             .map_err(|e| Error::Io(std::io::Error::other(e)))?;
         clean_hop_headers(response.headers_mut());
         response.headers_mut().remove("sec-websocket-accept");
@@ -307,10 +475,7 @@ pub(super) async fn proxy_with_timeout(
         return Ok(response.map(|_| websocket_body(upstream, upload, address)));
     }
     clean_hop_headers(response.headers_mut());
-    Ok(response.map(|body| {
-        body.map_err(|error| Box::new(error) as dhttp::BoxError)
-            .boxed_unsync()
-    }))
+    Ok(response.map(forward))
 }
 
 fn header_token(headers: &http::HeaderMap, name: http::HeaderName, token: &str) -> bool {

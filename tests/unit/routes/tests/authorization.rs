@@ -298,6 +298,9 @@ async fn frontend_pages_assets_and_head_share_the_root_get_rule_without_opening_
 #[tokio::test]
 async fn authorization_uses_current_library_allow_and_deny_results() {
     use tower::ServiceExt;
+    use tracing::instrument::WithSubscriber;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("acl.log");
     for (effect, expected) in [
         (access_control::Effect::Allow, StatusCode::NO_CONTENT),
         (access_control::Effect::Deny, StatusCode::FORBIDDEN),
@@ -308,8 +311,19 @@ async fn authorization_uses_current_library_allow_and_deny_results() {
             request
                 .headers_mut()
                 .insert("if-reviewed", mode.parse().unwrap());
-            let response = app.clone().oneshot(request).await.unwrap();
+            let response = app
+                .clone()
+                .oneshot(request)
+                .with_subscriber(crate::test_support::diagnostics(&log))
+                .await
+                .unwrap();
             assert_eq!(response.status(), expected);
+            let events = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(
+                events.contains("stage: inbound_acl"),
+                expected == StatusCode::FORBIDDEN
+            );
+            assert!(!events.contains("x=1"));
         }
         assert!(access.list_pending_reviews().await.unwrap().is_empty());
     }

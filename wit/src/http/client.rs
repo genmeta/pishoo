@@ -1,5 +1,7 @@
 //! Bounded WASI HTTP exchanges for blocking callers and Pollable event loops.
 
+pub(super) mod ordinary;
+
 use std::ops::ControlFlow;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -96,29 +98,60 @@ impl std::fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
-impl From<ErrorCode> for ClientError {
-    fn from(error: ErrorCode) -> Self {
-        match error {
-            // This helper handles DHttp targets only.
-            ErrorCode::TlsCertificateError => Self::TlsSubjectMismatch,
-            ErrorCode::HttpRequestDenied => Self::Denied,
-            ErrorCode::DnsTimeout
+// Keep WASI errors intact until the entry point chooses the public error.
+// A certificate failure has a different meaning for a DHttp identity.
+fn timeout(error: &ErrorCode) -> bool {
+    matches!(
+        error,
+        ErrorCode::DnsTimeout
             | ErrorCode::ConnectionTimeout
             | ErrorCode::ConnectionReadTimeout
             | ErrorCode::ConnectionWriteTimeout
-            | ErrorCode::HttpResponseTimeout => Self::Timeout,
+            | ErrorCode::HttpResponseTimeout
+    )
+}
+
+impl From<ErrorCode> for ClientError {
+    fn from(error: ErrorCode) -> Self {
+        match error {
+            ErrorCode::TlsCertificateError => Self::TlsSubjectMismatch,
+            ErrorCode::HttpRequestDenied => Self::Denied,
             ErrorCode::HttpResponseBodySize(_) => Self::BodyTooLarge,
+            error if timeout(&error) => Self::Timeout,
             error => Self::Network(format!("{error:?}")),
         }
     }
 }
 
-fn stream_error(error: StreamError) -> ClientError {
+#[derive(Debug)]
+enum ExchangeError {
+    Wasi(ErrorCode),
+    InvalidResponse(&'static str),
+    Network(String),
+}
+
+impl From<ErrorCode> for ExchangeError {
+    fn from(error: ErrorCode) -> Self {
+        Self::Wasi(error)
+    }
+}
+
+impl From<ExchangeError> for ClientError {
+    fn from(error: ExchangeError) -> Self {
+        match error {
+            ExchangeError::Wasi(code) => code.into(),
+            ExchangeError::InvalidResponse(message) => Self::InvalidResponse(message.into()),
+            ExchangeError::Network(message) => Self::Network(message),
+        }
+    }
+}
+
+fn stream_error(error: StreamError) -> ExchangeError {
     match error {
         StreamError::LastOperationFailed(error) => http_error_code(&error)
-            .map(ClientError::from)
-            .unwrap_or_else(|| ClientError::Network(error.to_debug_string())),
-        StreamError::Closed => ClientError::Network("HTTP output closed".into()),
+            .map(ExchangeError::Wasi)
+            .unwrap_or_else(|| ExchangeError::Network(error.to_debug_string())),
+        StreamError::Closed => ExchangeError::Network("HTTP output closed".into()),
     }
 }
 
@@ -211,17 +244,6 @@ impl<'a> RequestBuilder<'a> {
                 .set("content-type", &[b"application/json".to_vec()])
                 .map_err(|_| invalid())?;
         }
-        let request = OutgoingRequest::new(fields);
-        request
-            .set_scheme(Some(&Scheme::Https))
-            .map_err(|_| invalid())?;
-        request
-            .set_authority(Some(&authority))
-            .map_err(|_| invalid())?;
-        request.set_method(&self.method).map_err(|_| invalid())?;
-        request
-            .set_path_with_query(Some(self.path))
-            .map_err(|_| invalid())?;
         let options = RequestOptions::new();
         let [connect, first, between] = self
             .timeouts
@@ -236,47 +258,29 @@ impl<'a> RequestBuilder<'a> {
             .set_between_bytes_timeout(between)
             .map_err(|_| invalid())?;
 
-        let upload = self
-            .body
-            .map(|bytes| {
-                let body = request.body().map_err(|_| invalid())?;
-                let stream = body.write().map_err(|_| invalid())?;
-                Ok::<_, ClientError>(Upload {
-                    stream,
-                    body,
-                    bytes,
-                    offset: 0,
-                })
-            })
-            .transpose()?;
-        let response = outgoing_handler::handle(request, Some(options))?;
-        Ok(PendingExchange { upload, response })
+        PendingExchange::start(
+            fields,
+            &self.method,
+            Scheme::Https,
+            &authority,
+            self.path,
+            self.body,
+            Some(options),
+        )
+        .map_err(ClientError::from)
     }
 
     pub fn send_raw(self) -> Result<IncomingResponse, ClientError> {
-        let mut exchange = self.start()?;
-        loop {
-            match exchange.poll_response()? {
-                Step::Pending(wait) => wait.block(),
-                Step::Ready(response) => return Ok(response),
-            }
-        }
+        self.start()?.wait().map_err(Into::into)
     }
 
     pub fn send_json<T: DeserializeOwned>(self, max_bytes: usize) -> Result<(u16, T), ClientError> {
         let response = self.send_raw()?;
         let status = response.status();
-        let mut body = PendingBody::new(response, max_bytes)?;
-        loop {
-            match body.poll_bytes()? {
-                Step::Pending(wait) => wait.block(),
-                Step::Ready(bytes) => {
-                    let value = serde_json::from_slice(&bytes)
-                        .map_err(|error| ClientError::InvalidResponse(error.to_string()))?;
-                    return Ok((status, value));
-                }
-            }
-        }
+        let bytes = PendingBody::new(response, max_bytes)?.wait(None)?;
+        let value = serde_json::from_slice(&bytes)
+            .map_err(|error| ClientError::InvalidResponse(error.to_string()))?;
+        Ok((status, value))
     }
 }
 
@@ -309,7 +313,7 @@ impl Upload {
         Ok(UploadProgress::Written)
     }
 
-    fn finish(self) -> Result<(), ClientError> {
+    fn finish(self) -> Result<(), ErrorCode> {
         let Upload { stream, body, .. } = self;
         drop(stream);
         OutgoingBody::finish(body, None)?;
@@ -323,7 +327,68 @@ pub struct PendingExchange {
 }
 
 impl PendingExchange {
+    fn start(
+        fields: Fields,
+        method: &Method,
+        scheme: Scheme,
+        authority: &str,
+        path: &str,
+        bytes: Option<Vec<u8>>,
+        options: Option<RequestOptions>,
+    ) -> Result<Self, ErrorCode> {
+        let request = OutgoingRequest::new(fields);
+        request
+            .set_scheme(Some(&scheme))
+            .map_err(|_| ErrorCode::HttpRequestUriInvalid)?;
+        request
+            .set_authority(Some(authority))
+            .map_err(|_| ErrorCode::HttpRequestUriInvalid)?;
+        request
+            .set_method(method)
+            .map_err(|_| ErrorCode::HttpRequestMethodInvalid)?;
+        request
+            .set_path_with_query(Some(path))
+            .map_err(|_| ErrorCode::HttpRequestUriInvalid)?;
+        let upload = bytes
+            .map(|bytes| {
+                let body = request.body().map_err(|_| ErrorCode::HttpProtocolError)?;
+                let stream = body.write().map_err(|_| ErrorCode::HttpProtocolError)?;
+                Ok::<_, ErrorCode>(Upload {
+                    stream,
+                    body,
+                    bytes,
+                    offset: 0,
+                })
+            })
+            .transpose()?;
+        let response = outgoing_handler::handle(request, options)?;
+        Ok(PendingExchange { upload, response })
+    }
+
+    fn wait(&mut self) -> Result<IncomingResponse, ExchangeError> {
+        loop {
+            match self.poll()? {
+                Step::Ready(response) => return Ok(response),
+                Step::Pending(writable) if self.upload.is_some() => {
+                    // The peer may reject the upload without reopening its write window.
+                    let response = self.response.subscribe();
+                    wasip2::io::poll::poll(&[&response, &writable]);
+                }
+                Step::Pending(response) => response.block(),
+            }
+        }
+    }
+
     pub fn poll_response(&mut self) -> Result<Step<IncomingResponse>, ClientError> {
+        let step = self.poll()?;
+        if matches!(step, Step::Ready(_)) {
+            // The original Pollable API hands off a bare WASI response.
+            self.upload.take();
+        }
+        Ok(step)
+    }
+
+    fn poll(&mut self) -> Result<Step<IncomingResponse>, ExchangeError> {
         match poll_exchange(
             &mut self.upload,
             || self.response.get(),
@@ -332,9 +397,8 @@ impl PendingExchange {
             Upload::finish,
         )? {
             ControlFlow::Break(result) => {
-                let response = result.map_err(|()| {
-                    ClientError::InvalidResponse("response already consumed".into())
-                })??;
+                let response = result
+                    .map_err(|()| ExchangeError::InvalidResponse("response already consumed"))??;
                 Ok(Step::Ready(response))
             }
             ControlFlow::Continue(wait) => Ok(Step::Pending(wait)),
@@ -347,28 +411,38 @@ fn poll_exchange<U, R, P>(
     mut response: impl FnMut() -> Option<R>,
     wait_response: impl FnOnce() -> P,
     mut write: impl FnMut(&mut U) -> Result<UploadProgress<P>, StreamError>,
-    mut finish: impl FnMut(U) -> Result<(), ClientError>,
-) -> Result<ControlFlow<R, P>, ClientError> {
+    mut finish: impl FnMut(U) -> Result<(), ErrorCode>,
+) -> Result<ControlFlow<R, P>, ExchangeError> {
     loop {
         if let Some(result) = response() {
-            upload.take();
             return Ok(ControlFlow::Break(result));
         }
-        let Some(writer) = upload else {
+        if upload.is_none() {
             return Ok(ControlFlow::Continue(wait_response()));
-        };
-        match write(writer) {
-            Ok(UploadProgress::Pending(wait)) => return Ok(ControlFlow::Continue(wait)),
-            Ok(UploadProgress::Written) => {}
-            Ok(UploadProgress::Complete) => finish(upload.take().unwrap())?,
-            // An early final response may close the upload before its headers
-            // are available. The response future still owns the outcome.
-            Err(StreamError::Closed) => {
-                upload.take();
-            }
-            Err(error) => return Err(stream_error(error)),
+        }
+        if let Some(wait) = advance_upload(upload, &mut write, &mut finish)? {
+            return Ok(ControlFlow::Continue(wait));
         }
     }
+}
+
+// Both the header and body readers give a ready response priority. A closed
+// writer can accompany an early final response, so leave its outcome to them.
+fn advance_upload<U, P>(
+    upload: &mut Option<U>,
+    write: impl FnOnce(&mut U) -> Result<UploadProgress<P>, StreamError>,
+    finish: impl FnOnce(U) -> Result<(), ErrorCode>,
+) -> Result<Option<P>, ExchangeError> {
+    match write(upload.as_mut().unwrap()) {
+        Ok(UploadProgress::Pending(wait)) => return Ok(Some(wait)),
+        Ok(UploadProgress::Written) => {}
+        Ok(UploadProgress::Complete) => finish(upload.take().unwrap())?,
+        Err(StreamError::Closed) => {
+            upload.take();
+        }
+        Err(error) => return Err(stream_error(error)),
+    }
+    Ok(None)
 }
 
 pub struct PendingBody {
@@ -381,7 +455,11 @@ pub struct PendingBody {
 
 impl PendingBody {
     pub fn new(response: IncomingResponse, max_bytes: usize) -> Result<Self, ClientError> {
-        let invalid = || ClientError::InvalidResponse("invalid HTTP response body".into());
+        Self::open(response, max_bytes).map_err(Into::into)
+    }
+
+    fn open(response: IncomingResponse, max_bytes: usize) -> Result<Self, ExchangeError> {
+        let invalid = || ExchangeError::InvalidResponse("invalid HTTP response body");
         let body = response.consume().map_err(|_| invalid())?;
         let stream = body.stream().map_err(|_| invalid())?;
         Ok(Self {
@@ -393,7 +471,27 @@ impl PendingBody {
         })
     }
 
+    fn wait(mut self, mut upload: Option<Upload>) -> Result<Vec<u8>, ExchangeError> {
+        loop {
+            let readable = match self.poll()? {
+                Step::Ready(bytes) => return Ok(bytes),
+                Step::Pending(wait) => wait,
+            };
+            if upload.is_none() {
+                readable.block();
+            } else if let Some(writable) =
+                advance_upload(&mut upload, Upload::write, Upload::finish)?
+            {
+                wasip2::io::poll::poll(&[&readable, &writable]);
+            }
+        }
+    }
+
     pub fn poll_bytes(&mut self) -> Result<Step<Vec<u8>>, ClientError> {
+        self.poll().map_err(Into::into)
+    }
+
+    fn poll(&mut self) -> Result<Step<Vec<u8>>, ExchangeError> {
         while let Some(stream) = &self.stream {
             let amount = (self.max_bytes - self.bytes.len())
                 .saturating_add(1)
@@ -403,7 +501,7 @@ impl PendingBody {
                 Ok(bytes) if bytes.len() > self.max_bytes - self.bytes.len() => {
                     self.stream.take();
                     self.body.take();
-                    return Err(ClientError::BodyTooLarge);
+                    return Err(ErrorCode::HttpResponseBodySize(Some(self.max_bytes as u64)).into());
                 }
                 Ok(bytes) => self.bytes.extend(bytes),
                 Err(StreamError::Closed) => {
@@ -416,14 +514,15 @@ impl PendingBody {
         let trailers = self
             .trailers
             .as_ref()
-            .ok_or_else(|| ClientError::InvalidResponse("response body already consumed".into()))?;
+            .ok_or(ExchangeError::InvalidResponse(
+                "response body already consumed",
+            ))?;
         match trailers.get() {
             None => Ok(Step::Pending(trailers.subscribe())),
             Some(result) => {
                 self.trailers.take();
-                result.map_err(|()| {
-                    ClientError::InvalidResponse("trailers already consumed".into())
-                })??;
+                result
+                    .map_err(|()| ExchangeError::InvalidResponse("trailers already consumed"))??;
                 Ok(Step::Ready(std::mem::take(&mut self.bytes)))
             }
         }

@@ -36,6 +36,7 @@ fn check(url: &str, method: Method, declared: &[String]) -> Result<Checked> {
         &method,
         uri.path_and_query().unwrap(),
         declared,
+        |_| {},
     )
 }
 

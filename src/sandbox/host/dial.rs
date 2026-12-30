@@ -47,6 +47,7 @@ impl Checked {
         method: &Method,
         resource: &PathAndQuery,
         domains: &[String],
+        on_undeclared: impl FnOnce(&str),
     ) -> Result<Self> {
         let default = match origin.scheme.as_str() {
             "https" => 443,
@@ -63,9 +64,10 @@ impl Checked {
         } else {
             format!("{host}:{}", origin.port)
         };
-        let domain = jade_waz::archive::network_target(&format!("{}://{authority}", origin.scheme))
-            .map_err(|_| Denied)?;
+        let origin_name = format!("{}://{authority}", origin.scheme);
+        let domain = jade_waz::archive::network_target(&origin_name).map_err(|_| Denied)?;
         if !domains.contains(&domain) {
+            on_undeclared(&origin_name);
             return Err(Denied);
         }
         if method == Method::CONNECT {

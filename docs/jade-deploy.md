@@ -58,6 +58,9 @@ validation.
 The development release is active for unversioned requests, even when a higher
 store release exists. Explicit pins and ranges still use normal version selection.
 All versions keep their usual versioned paths and share one business volume.
+Importing either host db or fs removes the WASI `/db` preopen for that component.
+Check the [private volume rules and configuration example](lib-storage.md)
+before changing storage APIs.
 Every retained Lib must satisfy the database compatibility requirements. Use
 an isolated test identity if a development build needs an incompatible schema.
 

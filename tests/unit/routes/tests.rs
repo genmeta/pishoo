@@ -86,6 +86,8 @@ mod authorization;
 mod capabilities;
 #[path = "tests/routing.rs"]
 mod routing;
+#[path = "tests/timeouts.rs"]
+mod timeouts;
 
 #[path = "tests/websocket.rs"]
 pub(crate) mod websocket;

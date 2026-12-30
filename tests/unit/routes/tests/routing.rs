@@ -216,77 +216,6 @@ async fn proxy_rejects_authorities_that_do_not_match_the_handshake_before_dialin
 }
 
 #[tokio::test]
-async fn proxy_response_timeout_covers_upload_and_headers_but_keeps_websocket_handshake_bounded() {
-    use std::time::Duration;
-
-    use futures::TryStreamExt;
-    use http_body::Frame;
-    use http_body_util::StreamBody;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_util::io::ReaderStream;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let route = ProxyLocation {
-        location: "/".into(),
-        proxy_pass: format!("http://{}", listener.local_addr().unwrap())
-            .parse::<http::Uri>()
-            .unwrap()
-            .into_parts(),
-    };
-    let uri = "https://receiver.dhttp.net/slow";
-    for (websocket, seconds) in [(false, 30), (false, 120), (true, 120)] {
-        let (mut writer, upload) = tokio::io::duplex(16);
-        let upload = ReaderStream::new(upload)
-            .map_ok(Frame::data)
-            .map_err(|e| Box::new(e) as dhttp::BoxError);
-        let body = StreamBody::new(upload).boxed_unsync();
-        let request = if websocket {
-            websocket::ha_request(uri, body)
-        } else {
-            Request::post(uri)
-                .header(header::CONTENT_LENGTH, 1)
-                .body(body)
-                .unwrap()
-        };
-        let pending = tokio::spawn(proxy::proxy_with_timeout(
-            route.clone(),
-            request,
-            Duration::from_secs(seconds),
-        ));
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.push(socket.read_u8().await.unwrap());
-        }
-        // Start the simulated delay only after send_request is in flight.
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(31)).await;
-        tokio::time::resume();
-        if websocket || seconds == 30 {
-            let error = tokio::time::timeout(Duration::from_secs(2), pending)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap_err();
-            assert!(matches!(error, Error::Deadline));
-            assert_eq!(error.status(), StatusCode::GATEWAY_TIMEOUT);
-            continue;
-        }
-        writer.write_all(b"x").await.unwrap();
-        assert_eq!(socket.read_u8().await.unwrap(), b'x');
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(31)).await;
-        tokio::time::resume();
-        socket
-            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
-            .await
-            .unwrap();
-        let response = pending.await.unwrap().unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    }
-}
-
-#[tokio::test]
 async fn proxy_streams_response_chunks_before_upload_finishes() {
     use std::{convert::Infallible, time::Duration};
 
@@ -371,7 +300,7 @@ async fn proxy_streams_response_chunks_before_upload_finishes() {
         assert_eq!(frame.into_data().unwrap(), chunk);
         if chunk == "first\n" {
             tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::time::advance(Duration::from_secs(301)).await;
             tokio::time::resume();
         }
     }

@@ -34,7 +34,11 @@ pub(crate) const SERVER: http::HeaderValue =
 
 // A forwarded response belongs to the upstream, including when it omits Server.
 #[derive(Clone)]
-struct Upstream;
+pub(crate) struct Upstream;
+
+// Internal only. Unlike Upstream this also marks locally generated failures.
+#[derive(Clone)]
+pub(crate) struct MountLogPath(pub String);
 
 pub(crate) async fn identify_server(
     request: Request<AxumBody>,
@@ -343,9 +347,11 @@ pub(crate) async fn proxy_pass(
     proxies: Vec<ProxyLocation>,
     request: Request<AxumBody>,
 ) -> Response {
+    let mut mount = None;
     let result: Result<Response> = async {
         let path = request.uri().path();
         let (route, redirect) = proxy_route(&proxies, path).ok_or(Error::RouteNotFound)?;
+        mount = Some(MountLogPath(route.log_path().to_owned()));
         if request
             .extensions()
             .get::<ReviewedProxy>()
@@ -377,14 +383,18 @@ pub(crate) async fn proxy_pass(
         })
     }
     .await;
-    match result {
+    let mut response = match result {
         Ok(response) => response,
         Err(Error::Io(error)) => {
             tracing::warn!(%error, "local proxy upstream failed");
             crate::error::status_failure(StatusCode::BAD_GATEWAY, "Local proxy upstream failed")
         }
         Err(error) => reject(error),
+    };
+    if let Some(mount) = mount {
+        response.extensions_mut().insert(mount);
     }
+    response
 }
 
 #[cfg(test)]

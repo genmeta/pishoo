@@ -128,9 +128,38 @@ async fn identity_import_keeps_the_wasi_database_preopen() {
         },
     };
 
-    let component = wat::parse_str(
-        r#"
+    let directory = tempfile::tempdir().unwrap();
+    let profile =
+        crate::identity::IdentityProfile::try_from(directory.path().join("alice")).unwrap();
+    crate::setup::initialize_config(&profile).unwrap();
+    let volume = profile.join(".volume/test");
+    std::fs::create_dir_all(&volume).unwrap();
+    let file = volume.join("config.json");
+    let config = br#"{"policy_origin":"private-config-placeholder"}"#;
+    std::fs::write(&file, config).unwrap();
+    let runtime = Arc::new(WasmRuntime::new().unwrap());
+    // Return to the first component to verify that loss of access was temporary.
+    for (db, fs) in [
+        (false, false),
+        (true, false),
+        (false, true),
+        (true, true),
+        (false, false),
+    ] {
+        let db_import = if db {
+            r#"(import "pishoo:host/db@1.0.0" (instance))"#
+        } else {
+            ""
+        };
+        let fs_import = if fs {
+            r#"(import "pishoo:host/fs@1.0.0" (instance))"#
+        } else {
+            ""
+        };
+        let wasm = wat::parse_str(format!(
+            r#"
         (component
+            {db_import} {fs_import}
             (import "pishoo:host/identity@1.0.0" (instance))
             (import "wasi:http/types@0.2.12" (instance $types
                 (export "incoming-request" (type (sub resource)))
@@ -148,31 +177,51 @@ async fn identity_import_keeps_the_wasi_database_preopen() {
             (export "wasi:http/incoming-handler@0.2.12" (instance $handler))
         )
     "#,
-    )
-    .unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let lib = load(&component, directory.path());
-    std::fs::write(directory.path().join("database"), b"business data").unwrap();
-    let mut table = ResourceTable::new();
-    let mut filesystem = lib.filesystem.clone();
-    let mut view = WasiFilesystemCtxView {
-        ctx: &mut filesystem,
-        table: &mut table,
-    };
-    let directories = Host::get_directories(&mut view).unwrap();
-    let (descriptor, mount) = directories.into_iter().next().unwrap();
-    assert_eq!(mount, "/db");
-    let file = view
-        .open_at(
-            descriptor,
-            PathFlags::empty(),
-            "database".into(),
-            OpenFlags::empty(),
-            DescriptorFlags::READ,
-        )
-        .await
+        ))
         .unwrap();
-    assert_eq!(view.read(file, 100, 0).await.unwrap().0, b"business data");
+        let log = directory.path().join("storage.log");
+        let bytes = component(&wasm);
+        let lib = tracing::subscriber::with_default(crate::test_support::diagnostics(&log), || {
+            Lib::load(runtime.clone(), "test".into(), &bytes, &volume).unwrap()
+        });
+        let preopened = !db && !fs;
+        let events = std::fs::read_to_string(&log).unwrap();
+        let event = events
+            .lines()
+            .find(|line| line.contains("stage: lib_storage"))
+            .unwrap();
+        assert!(event.contains("package: test"), "{event}");
+        assert!(event.contains(&format!("version: {}", lib.openapi.info.version)));
+        assert!(event.contains(&format!("host_db: {db}")));
+        assert!(event.contains(&format!("host_fs: {fs}")));
+        assert!(event.contains(&format!("db_preopened: {preopened}")));
+        assert!(!event.contains("private-config-placeholder") && !event.contains(".volume"));
+        assert_eq!(lib.files.is_some(), fs);
+
+        let mut table = ResourceTable::new();
+        let mut filesystem = lib.filesystem.clone();
+        let mut view = WasiFilesystemCtxView {
+            ctx: &mut filesystem,
+            table: &mut table,
+        };
+        let directories = Host::get_directories(&mut view).unwrap();
+        assert_eq!(directories.len(), usize::from(preopened));
+        if let Some((descriptor, mount)) = directories.into_iter().next() {
+            assert_eq!(mount, "/db");
+            let handle = view
+                .open_at(
+                    descriptor,
+                    PathFlags::empty(),
+                    "config.json".into(),
+                    OpenFlags::empty(),
+                    DescriptorFlags::READ,
+                )
+                .await
+                .unwrap();
+            assert_eq!(view.read(handle, 100, 0).await.unwrap().0, config);
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), config);
+    }
 }
 
 #[test]

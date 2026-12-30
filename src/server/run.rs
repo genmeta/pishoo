@@ -14,7 +14,6 @@ use crate::{
 };
 
 pub async fn run() -> Result<()> {
-    crate::setup::proxy_response_timeout()?;
     let mut signals = Signals::new()?;
     let scope = service_home_scope();
     let home =

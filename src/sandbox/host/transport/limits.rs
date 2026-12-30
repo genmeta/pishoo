@@ -235,12 +235,7 @@ impl Pool {
             .ok_or(Error::HttpRequestUriInvalid)?;
         let method = request.method().clone();
         let channel = source.channel;
-        let destination = source.prepare(&context.subject, origin.clone(), &method, resource)
-            .inspect_err(|_| {
-                tracing::debug!(identity = source.profile.name(), package = source.package, version = source.version,
-                    channel, target = ?origin, %method, elapsed_ms = started.elapsed().as_millis(),
-                    "ordinary request rejected before DNS");
-            })?;
+        let destination = source.prepare(&context.subject, origin, &method, resource)?;
         let exchange = self.slots.reserve(&destination, &self.limits)?;
         let guard = scopeguard::guard(exchange.clone(), |e| e.release(false));
         let idle = options.between_bytes_timeout;
@@ -261,7 +256,8 @@ impl Pool {
             }
         };
         tracing::debug!(identity = source.profile.name(), package = source.package, version = source.version,
-            channel, target = ?origin, %method, status = response.status().as_u16(),
+            stage = "egress_response", channel, origin = destination.checked.declaration(),
+            %method, status = response.status().as_u16(),
             elapsed_ms = started.elapsed().as_millis(), "ordinary response");
         let (parts, mut body) = response.into_parts();
         let cancelled = context.cancelled.clone();

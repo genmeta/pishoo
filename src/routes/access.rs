@@ -612,6 +612,7 @@ pub(crate) async fn authorize(
         Err(error) => return reject(Error::from(error)),
     };
     if !allowed {
+        tracing::debug!(stage = "inbound_acl", method = %request.method(), status = 403, "request denied by access policy");
         return reject(Error::Denied);
     }
     if probe {

@@ -299,3 +299,89 @@ async fn control_fields_and_stale_declarations_fail_before_dns() {
 
 #[path = "transport/wasi.rs"]
 mod wasi;
+
+#[tokio::test]
+async fn diagnostics_attribute_egress_to_the_selected_release_without_logging_inputs() {
+    use tracing::instrument::WithSubscriber;
+    let (dir, permit, listener) = setup().await;
+    let log = dir.path().join("egress.log");
+    let pool = Pool::default();
+    let tls = tls(&pool, &listener, HOST, b"h2");
+    let active = source(&permit.source.profile, "1.1.0");
+    let attempt = |host: &str, control| {
+        let uri = format!("https://{host}/secret-path?key=secret-query");
+        let mut req = Request::post(&uri)
+            .header("authorization", "Bearer secret-header")
+            .header("cookie", "sid=secret-cookie")
+            .body(
+                http_body_util::Full::new(Bytes::from_static(b"secret-body"))
+                    .map_err(Error::from)
+                    .boxed_unsync(),
+            )
+            .unwrap();
+        if control {
+            req.headers_mut()
+                .insert("if-reviewed", "secret-control".parse().unwrap());
+        }
+        pool.outgoing(
+            &active,
+            Arc::new(crate::sandbox::HttpInvocation {
+                subject: OWNER.to_owned(),
+                cancelled: CancellationToken::new(),
+            }),
+            origin(&uri),
+            req,
+            RequestOptions::default(),
+            Box::new(async { Ok(()) }),
+        )
+    };
+    let client = async {
+        for denied in [attempt("undeclared.example", false), attempt(HOST, true)] {
+            tokio::select! {
+                _ = listener.accept() => panic!("dialed a rejected origin"),
+                result = denied => assert!(matches!(result, Err(Error::HttpRequestDenied))),
+            }
+        }
+        let (response, _done) = attempt(HOST, false).await.unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "secret-reply"
+        );
+        assert_eq!(pool.exchanges(), 0);
+    };
+    let peer = async {
+        let socket = tls
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let mut conn = h2::server::handshake(socket).await.unwrap();
+        let (_request, mut respond) = conn.accept().await.unwrap().unwrap();
+        let mut send = respond
+            .send_response(Response::builder().status(403).body(()).unwrap(), false)
+            .unwrap();
+        send.send_data(Bytes::from_static(b"secret-reply"), true)
+            .unwrap();
+        assert!(conn.accept().await.is_none());
+    };
+    tokio::select! {
+        _ = peer => panic!("unexpected second request or closed connection"),
+        result = timeout(LIMIT, client.with_subscriber(crate::test_support::diagnostics(&log))) => result.unwrap(),
+    }
+    let text = std::fs::read_to_string(&log).unwrap();
+    let events: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("stage: egress_"))
+        .collect();
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert!(
+        events[0].contains("origin_not_declared")
+            && events[0].contains("https://undeclared.example")
+    );
+    assert!(events[1].contains("control_header_denied"));
+    assert!(events[2].contains("egress_response") && events[2].contains("status: 403"));
+    for event in events {
+        assert!(event.contains("package: agent") && event.contains("version: 1.1.0"));
+        assert!(!event.contains("secret-"));
+    }
+}
